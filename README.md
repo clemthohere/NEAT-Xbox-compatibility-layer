@@ -32,18 +32,24 @@ The split is decided from the CPU's own topology, on any PC: the game keeps the 
 
 On 6 + 6 alike, no single complex holds the 14 processors the console gives the game, so neither 0.1.1 nor this fork binds anything there. The rule is covered by a unit test for each layout above (`crates/larp-hle/src/modules/placement.rs`).
 
-## Measured so far
+## Measured: the same drive on both builds
 
-One PC: Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, DLSS frame generation 2×.
+One PC: Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, DLSS frame generation 2×. The same high-speed drive between the same two points of the map, back to back: first on this fork (4.8 min in the world), then on 0.1.1 (4.0 min). 0.1.1 drove second, on the shader cache the first drive had just warmed, which favours it.
 
-| | Whiskey 0.1.1 | Whiskey-multithread |
-| --- | --- | --- |
-| Processors 16–31 while playing | 0–17% each, nearly idle | Whiskey's threads and compiles run here (load not sampled yet) |
-| Game threads | Shared processors 0–15 with Whiskey's 8 translators; peaks of 100% | Processors 0–15 to themselves |
-| In-game frame rate, median | 27.4 fps (136 min) | 27.3 fps (3.5 min) |
-| Hitches per minute | 7.8 (169 min) | 2.3 (10 min) |
+| | Whiskey 0.1.1 | Whiskey-multithread | Change |
+| --- | --- | --- | --- |
+| Hitches (frames over 65 ms) per minute | 20.1 | 10.2 | **−49%** |
+| Time lost to those hitches per minute (beyond 33 ms a frame) | 1.16 s | 0.51 s | **−56%** |
+| Frame time, 95th / 99th percentile | 50.5 / 62.5 ms | 48.8 / 59.4 ms | −3% / −5% |
+| Frame rate, median / 10th percentile | 26.5 / 22.8 fps | 26.3 / 22.7 fps | Same |
+| Freezes over 1 s | 1: 5.1 s | 1: 4.9 s | Same |
+| Processors 16–31 while playing | 0–17% each, nearly idle | Whiskey's frame threads, compiles and the driver's background threads | |
 
-The multithread column is the first split build, before the compile-worker and driver-thread changes. The average frame rate does not change on this PC, because it is set by the game's own main thread (100% of one core running game code) and the GPU (86%). Whiskey can't shorten either. The aim is fewer and shorter hitches. The hitch figures above come from two different sessions with a warmer shader cache in the second, so they are **not** a controlled comparison yet. A same-scene A/B is pending.
+The first two rows leave out the one freeze each build had. Frame time percentiles are the median of the 5-second windows Whiskey logs. These are one drive per build; more drives will tighten the figures.
+
+The frame rate does not change on this PC: it is set by the game's own main thread (100% of one core running game code) and the GPU (86%), and Whiskey can't shorten either. What changes is how often a frame comes late.
+
+Both builds froze once for about 5 s. Each time, one new depth-pass pipeline took the NVIDIA driver 4.5 to 5 s to compile, and the draw must wait for it to keep the image identical. This fork does not change that yet.
 
 ## Settings
 
