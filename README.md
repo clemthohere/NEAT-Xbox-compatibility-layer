@@ -1,3 +1,68 @@
+# Whiskey-multithread
+
+A fork of [Whiskey 0.1.1](https://github.com/nerofrizzy/Whiskey) by [@frizzynero](https://x.com/frizzynero), built on [VODKA](https://github.com/skuza-oss/vodka). It changes **where Whiskey's own work runs on your CPU**, so the game's threads keep their cores to themselves. Rendering is not touched: nothing is skipped, and every draw still waits for its pipeline exactly as in 0.1.1, so the image is identical.
+
+Source: branch [`multithread`](https://github.com/clemthohere/Whiskey-multithread/tree/multithread). Its first commit is the 0.1.1 release source, unmodified; every change is a commit after it.
+
+## What changes
+
+| | Whiskey 0.1.1 | Whiskey-multithread |
+| --- | --- | --- |
+| Game threads | The CPU's best core complex (largest L3), e.g. processors 0–15 | Same |
+| Whiskey's frame threads: the 8 list translators, relay, pacer, texture workers | Same cores as the game | The other complex(es) of the same core type, e.g. 16–31 |
+| In-world pipeline compiles and storage decompression | Any core, or E-cores on hybrid CPUs | Whiskey's cores |
+| Driver's background shader threads ("D3D Background Thread") | Any idle processor, including the other half of a core the game is using | Whiskey's cores; Windows still picks the idlest one |
+| Pipelines compiled at once in game | Up to 3, at below-normal priority | Every steady worker, at normal priority, when Whiskey has its own cores |
+| Compile workers by installed RAM (≤16 / 24 / 32 / 64 GB) | 4 / 6 / 8 / 16 | 6 / 8 / 12 / 20, capped by free RAM at launch and throttled live when Windows runs low (now also in game) |
+| F9 overlay | Busiest thread's load | Also its name |
+
+## Who benefits
+
+The split is decided from the CPU's own topology, on any PC: the game keeps the best complex, and Whiskey gets the rest of the cores of the same type when there are at least eight processors left. Whiskey's threads never move to slower E-cores, because the game waits on the list translators.
+
+| CPU layout | Examples | Game | Whiskey | Effect |
+| --- | --- | --- | --- | --- |
+| Two 8-core complexes | Ryzen 9 7950X, 9950X, 7945HX, 8940HX | One complex | The other | **Largest**: in 0.1.1 one complex sat nearly idle |
+| Two 8-core complexes, one with 3D V-Cache | Ryzen 9 7950X3D, 9950X3D | The V-Cache complex | The other | Large |
+| 6 + 6 cores, one with 3D V-Cache | Ryzen 9 7900X3D, 9900X3D | The V-Cache complex | The other | Large: 0.1.1 put both on the same 12 processors |
+| Four complexes, up to 64 processors | Threadripper 7970X | One complex | The other three | Large |
+| 6 + 6 cores alike | Ryzen 9 7900X, 9900X, 5900X | Not bound, as in 0.1.1 | Not bound | Only the compile-worker changes |
+| One complex | Ryzen 7 7800X3D, 9700X, 5800X3D | Not bound, as in 0.1.1 | Not bound | Only the compile-worker changes |
+| Intel hybrid | Core i9-12900K, 13900K, 14700K | P-cores | P-cores; compiles and streaming on E-cores, as in 0.1.1 | Only the compile-worker changes |
+
+On 6 + 6 alike, no single complex holds the 14 processors the console gives the game, so neither 0.1.1 nor this fork binds anything there. The rule is covered by a unit test for each layout above (`crates/larp-hle/src/modules/placement.rs`).
+
+## Measured so far
+
+One PC: Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, DLSS frame generation 2×.
+
+| | Whiskey 0.1.1 | Whiskey-multithread |
+| --- | --- | --- |
+| Processors 16–31 while playing | 0–17% each, nearly idle | Whiskey's threads and compiles run here (load not sampled yet) |
+| Game threads | Shared processors 0–15 with Whiskey's 8 translators; peaks of 100% | Processors 0–15 to themselves |
+| In-game frame rate, median | 27.4 fps (136 min) | 27.3 fps (3.5 min) |
+| Hitches per minute | 7.8 (169 min) | 2.3 (10 min) |
+
+The multithread column is the first split build, before the compile-worker and driver-thread changes. The average frame rate does not change on this PC, because it is set by the game's own main thread (100% of one core running game code) and the GPU (86%). Whiskey can't shorten either. The aim is fewer and shorter hitches. The hitch figures above come from two different sessions with a warmer shader cache in the second, so they are **not** a controlled comparison yet. A same-scene A/B is pending.
+
+## Settings
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `LARP_CORES` | `split`, `fast` (the 0.1.1 placement), `title`, `free` | `split` |
+| `LARP_PIPELINE_WORKERS` | Number of compile workers | From installed and free RAM |
+| `LARP_IN_WORLD_PIPELINE_WORKERS` | Compiles at once in game | All steady workers when split |
+
+`LARP_CORES=fast` restores the 0.1.1 behaviour for comparison.
+
+## Install
+
+This fork publishes no release yet. Build `whiskey.exe` from the `multithread` branch as described under *Build from source* below, then copy it over the one in an existing Whiskey 0.1.1 folder after keeping the original. Turn off **Automatic updates** in the launcher: an official update would replace the file.
+
+Licensed under GPL-3.0-or-later, like Whiskey. All credit for Whiskey goes to its authors; the original README follows.
+
+---
+
 # Whiskey 0.1.1
 
 **Windows x64 · NVIDIA RTX · Direct3D 12**  
