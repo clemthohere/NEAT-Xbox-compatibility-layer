@@ -1082,6 +1082,7 @@ fn promote_pending(
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Thin);
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let mut priority = None;

@@ -11,8 +11,14 @@
 //! with it, and the stage goes on after it: zones end in the order they
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
+//!
+//! In every build, the same places and stages are timed too, on every
+//! thread, and [`say`] logs the time in each a frame beside the frame line:
+//! a place entered inside a stage stops the stage's time while it is in it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -68,6 +74,9 @@ pub(crate) enum Place {
     Signal,
     /// The title's queue `Wait`.
     Wait,
+    /// Waiting for the threads that translate deferred lists, or
+    /// translating on this thread (`crate::list::thin::submitted`).
+    Thin,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
 }
@@ -87,6 +96,87 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// The place or stage this thread is timed in, and since when.
+    static TIMED: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
+}
+
+/// The places and stages, timed.
+const PLACES: usize = Place::FrameWait as usize + 1;
+
+/// Nanoseconds in each place or stage since the last [`say`], summed over
+/// the threads.
+static SPENT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// Frames presented since the last [`say`].
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Ends this thread's timing of the place or stage it is in, at `now`:
+/// which it was.
+fn stop(now: Instant) -> Option<Place> {
+    let (place, since) = TIMED.with(Cell::take)?;
+    SPENT[place as usize].fetch_add(now.saturating_duration_since(since).as_nanos() as u64, Relaxed);
+    Some(place)
+}
+
+/// This thread is timed in `place` from `now`.
+fn time(place: Place, now: Instant) {
+    TIMED.with(|t| t.set(Some((place, now))));
+}
+
+/// A frame presented.
+pub(crate) fn frame() {
+    FRAMES.fetch_add(1, Relaxed);
+}
+
+/// Frames presented since the last [`say`].
+pub(crate) fn frames() -> u64 {
+    FRAMES.load(Relaxed)
+}
+
+/// Logs the milliseconds a frame in each place and stage since the last
+/// call (summed over the threads; those under 0.05 left out).
+pub(crate) fn say() {
+    const NAMES: [&str; PLACES] = [
+        "lock",
+        "plan",
+        "blocked",
+        "sweep",
+        "begin",
+        "ask once",
+        "steps",
+        "preludes",
+        "flush",
+        "snapshots",
+        "pieces send",
+        "texture send",
+        "small send",
+        "card before",
+        "execute",
+        "after",
+        "sync",
+        "title execute",
+        "join",
+        "most",
+        "land",
+        "release",
+        "present",
+        "signal",
+        "wait",
+        "deferred lists",
+        "frame wait",
+    ];
+    let frames = FRAMES.swap(0, Relaxed);
+    if frames == 0 {
+        return;
+    }
+    let mut parts = Vec::with_capacity(PLACES);
+    for (spent, name) in SPENT.iter().zip(NAMES) {
+        let ms = spent.swap(0, Relaxed) as f64 / 1e6 / frames as f64;
+        if ms >= 0.05 {
+            parts.push(format!("{name} {ms:.2}"));
+        }
+    }
+    tracing::info!("submit path, ms a frame over {frames} frames (summed over threads): {}", parts.join(", "));
 }
 
 fn of(place: Place) -> Zone {
@@ -120,39 +210,53 @@ fn of(place: Place) -> Zone {
         Place::Present => at!("the title's present"),
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
+        Place::Thin => at!("deferred lists' translation"),
         Place::FrameWait => at!("frame event wait"),
     })
 }
 
-/// A place's zone and the stage it interrupts, until the guard goes.
+/// A place's zone and the stage it interrupts, until the guard goes; and
+/// the place or stage this thread was timed in before it.
 #[must_use]
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    timed: Option<Place>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let now = Instant::now();
+    let timed = stop(now);
+    time(place, now);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let now = Instant::now();
+    let timed = stop(now);
+    time(Place::Lock, now);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        let now = Instant::now();
+        stop(now);
+        if let Some(outer) = self.timed {
+            time(outer, now);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +271,10 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    let now = Instant::now();
+    if stop(now).is_some() {
+        time(place, now);
+    }
     if !larp_tracy::ON {
         return;
     }

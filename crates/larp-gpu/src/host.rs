@@ -15540,6 +15540,7 @@ impl Meter {
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::submitzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -15721,7 +15722,9 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            // Its counts are of the frames since the last of these lines,
+            // not of the last second's `frames`.
+            crate::submitahead::line(crate::submitzones::frames() as f64);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -15829,6 +15832,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::submitzones::say();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
