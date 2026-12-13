@@ -1,8 +1,12 @@
 //! Issue #2806: the shadow-mask atlas of the constant-cost local shadows is
-//! written and read as `round(63 sqrt(v)) << 2 | min(class, 3)` by every
-//! program of it, so that the tiled lighting's byte / 255 reads the
-//! visibility. The translated writers' rules store the value above the class,
-//! and no replacement of the atlas keeps the console's `class << 6 | value`.
+//! written and read as `round(63 v) << 2 | min(class, 3)` by every program of
+//! it, so that the tiled lighting's byte / 255 reads the visibility as it reads
+//! the table's constant tiles (round(255 v)). The console stores
+//! `class << 6 | round(63 sqrt(v))`: the class above the value, and the value
+//! as a square root, which lit paged tiles of soft shadow edges brighter than
+//! the constant tiles beside them (blocky local shadows). The translated
+//! writers' rules store the value linear and above the class; the replacements
+//! store `shadow_atlas_q(v)` and read the value back as sqrt(q / 63).
 //!
 //! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and
 //! a test added to it would change the key of every kept translation. The rules
@@ -123,23 +127,33 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect();
-        let stores = code.iter().filter(|l| l.contains("mad(63.0f")).count();
-        let ours = code
+        assert!(
+            !code.iter().any(|l| l.contains("mad(63.0f")),
+            "{hash}: a store of round(63 x) past shadow_atlas_q"
+        );
+        let store = "shadow_atlas_q(";
+        let quantized: Vec<&&str> = code
             .iter()
-            .filter(|l| l.contains("mad(63.0f") && l.contains("<< 2u) |"))
-            .count();
+            .filter(|l| l.contains(store) && !l.starts_with("float shadow_atlas_q("))
+            .collect();
+        let stores = quantized.len();
+        let ours = quantized.iter().filter(|l| l.contains("<< 2u) |")).count();
         assert!(
             stores > 0 && stores == ours,
             "{hash}: {ours} of {stores} stores ours"
         );
         let class_at_6 = code.iter().any(|l| l.contains(">> 6u) & 3u"));
         assert!(!class_at_6, "{hash} reads the class at bit 6");
-        // The value is linear, round(63 v): no square root in a store's
-        // `mad(63.0f, ..)`, and every read takes it back, sqrt(q / 63).
-        for l in code.iter().filter(|l| l.contains("mad(63.0f")) {
-            let (_, store) = l.split_once("mad(63.0f").unwrap();
-            let store = store.split_once(", 0.5f)").unwrap().0;
-            assert!(!store.contains("sqrt("), "{hash}: a square-root store: {l}");
+        // The value is linear, round(63 v) with its ends snapped (so that the
+        // history blend reaches 0 and 63): no square root in what a store
+        // quantizes, and every read takes it back, sqrt(q / 63).
+        let helper = "float shadow_atlas_q(float v)\n{\n    float s = 63.0f * v;\n    \
+                      return (s < 0.9f) ? 0.0f : ((s > 62.1f) ? 63.0f : (s + 0.5f));\n}";
+        assert_eq!(text.replace("\r\n", "\n").matches(helper).count(), 1, "{hash}: shadow_atlas_q");
+        for l in &quantized {
+            let (_, value) = l.split_once(store).unwrap();
+            let value = value.split_once("<< 2u)").unwrap().0;
+            assert!(!value.contains("sqrt("), "{hash}: a square-root store: {l}");
         }
         let inv63 = "0.01587301678955554962158203125f * ";
         let reads = code.iter().filter(|l| l.contains(inv63)).count();

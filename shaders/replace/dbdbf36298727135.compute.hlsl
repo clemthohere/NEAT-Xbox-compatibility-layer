@@ -46,7 +46,7 @@
 //
 // 7ae3094cbc131d25: the content hash of the patched program the starting text is the translation of.
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
+// round(63 v) << 2 | min(class, 3) (below), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
@@ -54,7 +54,16 @@
 // The tiled lighting reads the byte as a plain visibility, as it reads the 8x8 table's constant tiles
 // (round(255 v)), so a square-root value lit the paged tiles of a soft shadow edge brighter than the constant
 // tiles beside them: 16x16 screen-pixel squares. Every read of the value here takes the square root back,
-// sqrt(q / 63), so the program's own arithmetic is the console's.
+// sqrt(q / 63), so the program's own arithmetic is the console's. The stored value is shadow_atlas_q's: round(63 v)
+// but 0 below 0.9 / 63 and 63 above 62.1 / 63. The history blend that reads the value back (h + (new - h) / 3 at
+// three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
+// stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
+// fully lit one at 62/63, beside constant tiles at 0 and 255.
+float shadow_atlas_q(float v)
+{
+    float s = 63.0f * v;
+    return (s < 0.9f) ? 0.0f : ((s > 62.1f) ? 63.0f : (s + 0.5f));
+}
 
 static uint _141;
 static bool _35296;
@@ -8443,7 +8452,7 @@ void comp_main()
                     uint _33744 = (_33708 <= WaveReadLaneFirst(_33736 ? (_33735 - _33708) : _33735)) ? (_33738 + 1u) : _33738;
                     uint _33747 = (_33744 << 3u) + _230;
                     uint _33750 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33744 * _33708))) + _409;
-                    float _33751 = asfloat((uint(mad(63.0f, ((_33660 == 0.0f) ? 0.0f : _33668), 0.5f)) << 2u) | ((3u < _33678) ? 3u : _33678));
+                    float _33751 = asfloat((uint(shadow_atlas_q(((_33660 == 0.0f) ? 0.0f : _33668))) << 2u) | ((3u < _33678) ? 3u : _33678));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), 999999u))[uint2(_33750, _33747)] = _33751.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), 999999u))[uint2(_33750, _33747)] = _33751.xxxx;
                 }
@@ -8467,7 +8476,7 @@ void comp_main()
                     uint _33841 = (_33805 <= WaveReadLaneFirst(_33833 ? (_33832 - _33805) : _33832)) ? (_33835 + 1u) : _33835;
                     uint _33844 = (_33841 << 3u) + _230;
                     uint _33847 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33841 * _33805))) + (1u | _409);
-                    float _33848 = asfloat((uint(mad(63.0f, ((_33772 == 0.0f) ? 0.0f : _33774), 0.5f)) << 2u) | ((3u < _33779) ? 3u : _33779));
+                    float _33848 = asfloat((uint(shadow_atlas_q(((_33772 == 0.0f) ? 0.0f : _33774))) << 2u) | ((3u < _33779) ? 3u : _33779));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), 999999u))[uint2(_33847, _33844)] = _33848.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), 999999u))[uint2(_33847, _33844)] = _33848.xxxx;
                 }

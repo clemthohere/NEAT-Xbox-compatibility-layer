@@ -1531,8 +1531,8 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // pixel (class 3, value 0: 0xC0) is then lit at 192/255, so in tiles with an atlas block the
     // shadow is lost and only the tiles whose table entry is 0 stay dark: the 16x16 screen-pixel
     // blocks around local lights at `rt_local_shadows` medium and above. The layer's layout is
-    // `round(63 sqrt(v)) << 2 | min(class, 3)`, which the lighting reads to within 3/255 of
-    // sqrt(v), and every writer and reader of the atlas takes it: the seven replacements of the
+    // `round(63 v) << 2 | min(class, 3)` (the value linear: below), which the lighting reads to
+    // within 3/255 of v, and every writer and reader of the atlas takes it: the seven replacements of the
     // path (shaders/replace: 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
     // 07c93bfb77fecebb, dbdbf36298727135, b1eb5db361c10621, c07823591d4c66c0) and the two
     // translated programs below. Found by the instructions the layout is made of, in every
@@ -1550,8 +1550,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // lit the paged tiles of a soft shadow edge brighter than the constant tiles beside them (at v =
     // 0.1, 0.32 against 0.1): 16x16 screen-pixel squares in the shadows of people and props around
     // local lights. The replacements read the value back as `sqrt(q / 63)`, so their own arithmetic
-    // is the console's; the translated writers' `v_sqrt_f32` before the `v_fma_f32 x, 63.0, .., 0.5`
-    // is a `v_mov_b32` (rules below).
+    // is the console's, and store `shadow_atlas_q(v)`: round(63 v), but 0 where 63 v is below 0.9 and
+    // 63 where it is above 62.1, as their history blend (h + (new - h) / 3) cannot round a linear 6-bit value from 1 to 0
+    // or from 62 to 63. The translated writers' `v_sqrt_f32` before the `v_fma_f32 x, 63.0, .., 0.5`
+    // is a `v_mov_b32` (rules below); they read no atlas back.
     //
     // eb9a057a81d18c42, CS_TraceShadowRays_ScreenSpaceOnlyFullRes: it binds the atlas at table 1
     // +0x160 and its twin at +0x140 (`s_load_dwordx8` at 0x63f0 and 0x6344) and stores into both,

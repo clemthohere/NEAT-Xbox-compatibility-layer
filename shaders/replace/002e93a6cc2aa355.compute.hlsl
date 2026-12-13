@@ -23,7 +23,7 @@
 // the title's area, which is not traced.
 // The walk's scratch registers that reach code after X keep their root-skip values (at the walk).
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
+// round(63 v) << 2 | min(class, 3) (below), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
@@ -31,7 +31,16 @@
 // The tiled lighting reads the byte as a plain visibility, as it reads the 8x8 table's constant tiles
 // (round(255 v)), so a square-root value lit the paged tiles of a soft shadow edge brighter than the constant
 // tiles beside them: 16x16 screen-pixel squares. Every read of the value here takes the square root back,
-// sqrt(q / 63), so the program's own arithmetic is the console's.
+// sqrt(q / 63), so the program's own arithmetic is the console's. The stored value is shadow_atlas_q's: round(63 v)
+// but 0 below 0.9 / 63 and 63 above 62.1 / 63. The history blend that reads the value back (h + (new - h) / 3 at
+// three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
+// stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
+// fully lit one at 62/63, beside constant tiles at 0 and 255.
+float shadow_atlas_q(float v)
+{
+    float s = 63.0f * v;
+    return (s < 0.9f) ? 0.0f : ((s > 62.1f) ? 63.0f : (s + 0.5f));
+}
 static uint _4179;
 static bool _18858;
 
@@ -4471,7 +4480,7 @@ void comp_main()
             uint _17948 = (_17912 <= WaveReadLaneFirst(_17940 ? (_17939 - _17912) : _17939)) ? (_17942 + 1u) : _17942;
             uint _17951 = (_17948 << 3u) + _196;
             uint _17954 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_17948 * _17912))) + _347;
-            float _17955 = asfloat((uint(mad(63.0f, ((_17872 == 0.0f) ? 0.0f : _17880), 0.5f)) << 2u) | ((3u < _17890) ? 3u : _17890));
+            float _17955 = asfloat((uint(shadow_atlas_q(((_17872 == 0.0f) ? 0.0f : _17880))) << 2u) | ((3u < _17890) ? 3u : _17890));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), 999999u))[uint2(_17954, _17951)] = _17955.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), 999999u))[uint2(_17954, _17951)] = _17955.xxxx;
         }
@@ -4493,7 +4502,7 @@ void comp_main()
             uint _18037 = (_18000 <= WaveReadLaneFirst(_18029 ? (_18028 - _18000) : _18028)) ? (_18031 + 1u) : _18031;
             uint _18040 = (_18037 << 3u) + _196;
             uint _18043 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_18037 * _18000))) + (1u | _347);
-            float _18044 = asfloat((uint(mad(63.0f, ((_17976 == 0.0f) ? 0.0f : _17978), 0.5f)) << 2u) | ((3u < _17983) ? 3u : _17983));
+            float _18044 = asfloat((uint(shadow_atlas_q(((_17976 == 0.0f) ? 0.0f : _17978))) << 2u) | ((3u < _17983) ? 3u : _17983));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), 999999u))[uint2(_18043, _18040)] = _18044.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), 999999u))[uint2(_18043, _18040)] = _18044.xxxx;
         }
