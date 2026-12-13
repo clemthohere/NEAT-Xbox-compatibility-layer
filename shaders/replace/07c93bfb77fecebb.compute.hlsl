@@ -25,6 +25,11 @@
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// Departure from the console code (blocky local shadows): the 6-bit value is round(63 v), not round(63 sqrt(v)).
+// The tiled lighting reads the byte as a plain visibility, as it reads the 8x8 table's constant tiles
+// (round(255 v)), so a square-root value lit the paged tiles of a soft shadow edge brighter than the constant
+// tiles beside them: 16x16 screen-pixel squares. Every read of the value here takes the square root back,
+// sqrt(q / 63), so the program's own arithmetic is the console's.
 static uint _15973;
 
 ByteAddressBuffer _54 : register(t252, space1);
@@ -3733,7 +3738,7 @@ void comp_main()
                         uint _14197 = (_14167 <= (_14191 ? (_14190 - _14167) : _14190)) ? (1u + _14192) : _14192;
                         uint _14207 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_14012 ^ 4u) + 4u) * (_14142 - (_14197 * _14167))) + (7u & _14054), (_14197 << 3u) + _14094), 0u)).x);
                         float _14212 = float((_14207 >> 2u) & 255u);
-                        float _14213 = 0.01587301678955554962158203125f * _14212;
+                        float _14213 = sqrt(0.01587301678955554962158203125f * _14212);
                         float _14216 = (_14212 == 0.0f) ? 0.0f : _14213;
                         float _14220 = _14216 * _14216;
                         _15970 = asuint(float((_14207 & 3u) & 255u));
@@ -4094,7 +4099,7 @@ void comp_main()
             uint _15235 = (_15199 <= WaveReadLaneFirst(_15227 ? (_15226 - _15199) : _15226)) ? (_15231 + 1u) : _15231;
             uint _15252 = (_15235 << 3u) + _200;
             uint _15254 = (((4u & (~(_141 << 2u))) + 4u) * (_15168 - (_15235 * _15199))) + _197;
-            float _15255 = asfloat((uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166));
+            float _15255 = asfloat((uint(mad(63.0f, ((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_15254, _15252)] = _15255.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_15254, _15252)] = _15255.xxxx;
         }

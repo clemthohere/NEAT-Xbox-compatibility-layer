@@ -59,11 +59,13 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x342a_9848_c7dc_1377")),
         [
+            "v_mov_b32 v9, v9",
             "s_and_b32 s39, s80, exec_lo",
             "s_mov_b32 s36, exec_lo",
             "v_fma_f32 v9, lit(0x427c0000), v9, 0.5",
             "v_cvt_u32_f32 v5, v9",
             "v_lshlrev_b32 v5, 2, v5",
+            "v_mov_b32 v6, v7",
             "v_lshl_or_b32 v6, v6, 2, v7",
         ]
     );
@@ -83,12 +85,20 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x40c3_10aa_bce1_82f4")),
         [
+            "v_mov_b32 v5, v5",
             "s_mov_b64 s[36:37], exec",
             "v_fma_f32 v5, lit(0x427c0000), v5, 0.5",
             "v_cvt_u32_f32 v5, v5",
             "v_lshlrev_b32 v5, 2, v5",
             "s_mov_b64 exec, s[36:37]",
         ]
+    );
+    // The `v_mov_b32`s stand for the square roots the title takes of the
+    // value before `v_fma_f32 x, 63.0, .., 0.5`: the value goes in linear,
+    // as the tiled lighting reads it (blocky local shadows).
+    assert_eq!(
+        text(&[0x7E0A_6705, 0x7E12_6709, 0x7E0C_6707]),
+        ["v_sqrt_f32 v5, v5", "v_sqrt_f32 v9, v9", "v_sqrt_f32 v6, v7"]
     );
 }
 
@@ -124,6 +134,23 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
         );
         let class_at_6 = code.iter().any(|l| l.contains(">> 6u) & 3u"));
         assert!(!class_at_6, "{hash} reads the class at bit 6");
+        // The value is linear, round(63 v): no square root in a store's
+        // `mad(63.0f, ..)`, and every read takes it back, sqrt(q / 63).
+        for l in code.iter().filter(|l| l.contains("mad(63.0f")) {
+            let (_, store) = l.split_once("mad(63.0f").unwrap();
+            let store = store.split_once(", 0.5f)").unwrap().0;
+            assert!(!store.contains("sqrt("), "{hash}: a square-root store: {l}");
+        }
+        let inv63 = "0.01587301678955554962158203125f * ";
+        let reads = code.iter().filter(|l| l.contains(inv63)).count();
+        let linear = code
+            .iter()
+            .filter(|l| l.contains(&format!("sqrt({inv63}")))
+            .count();
+        assert!(
+            reads > 0 && reads == linear,
+            "{hash}: {linear} of {reads} reads take the square root"
+        );
     }
 }
 

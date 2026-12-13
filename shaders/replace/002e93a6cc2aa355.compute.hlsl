@@ -27,6 +27,11 @@
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// Departure from the console code (blocky local shadows): the 6-bit value is round(63 v), not round(63 sqrt(v)).
+// The tiled lighting reads the byte as a plain visibility, as it reads the 8x8 table's constant tiles
+// (round(255 v)), so a square-root value lit the paged tiles of a soft shadow edge brighter than the constant
+// tiles beside them: 16x16 screen-pixel squares. Every read of the value here takes the square root back,
+// sqrt(q / 63), so the program's own arithmetic is the console's.
 static uint _4179;
 static bool _18858;
 
@@ -3796,7 +3801,7 @@ void comp_main()
                         uint _15951 = (_15906 <= (_15945 ? (_15944 - _15906) : _15944)) ? (1u + _15947) : _15947;
                         uint _15961 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_15719 ^ 4u) + 4u) * (_15907 - (_15951 * _15906))) + (7u & _15803), (_15951 << 3u) + _15843), 0u)).x);
                         float _15966 = float((_15961 >> 2u) & 255u);
-                        float _15967 = 0.01587301678955554962158203125f * _15966;
+                        float _15967 = sqrt(0.01587301678955554962158203125f * _15966);
                         float _15970 = (_15966 == 0.0f) ? 0.0f : _15967;
                         float _15974 = _15970 * _15970;
                         _18930 = asuint(float((_15961 & 3u) & 255u));
@@ -4083,7 +4088,7 @@ void comp_main()
                         uint _16699 = (_16654 <= (_16693 ? (_16692 - _16654) : _16692)) ? (1u + _16695) : _16695;
                         uint _16709 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_16470 ^ 4u) + 4u) * (_16655 - (_16699 * _16654))) + (7u & _16558), (_16699 << 3u) + _16597), 0u)).x);
                         float _16714 = float((_16709 >> 2u) & 255u);
-                        float _16715 = 0.01587301678955554962158203125f * _16714;
+                        float _16715 = sqrt(0.01587301678955554962158203125f * _16714);
                         float _16717 = (_16714 == 0.0f) ? 0.0f : _16715;
                         float _16721 = _16717 * _16717;
                         _18928 = asuint((_16717 == 0.0f) ? 0.0f : _16721);
@@ -4466,7 +4471,7 @@ void comp_main()
             uint _17948 = (_17912 <= WaveReadLaneFirst(_17940 ? (_17939 - _17912) : _17939)) ? (_17942 + 1u) : _17942;
             uint _17951 = (_17948 << 3u) + _196;
             uint _17954 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_17948 * _17912))) + _347;
-            float _17955 = asfloat((uint(mad(63.0f, sqrt((_17872 == 0.0f) ? 0.0f : _17880), 0.5f)) << 2u) | ((3u < _17890) ? 3u : _17890));
+            float _17955 = asfloat((uint(mad(63.0f, ((_17872 == 0.0f) ? 0.0f : _17880), 0.5f)) << 2u) | ((3u < _17890) ? 3u : _17890));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), 999999u))[uint2(_17954, _17951)] = _17955.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), 999999u))[uint2(_17954, _17951)] = _17955.xxxx;
         }
@@ -4488,7 +4493,7 @@ void comp_main()
             uint _18037 = (_18000 <= WaveReadLaneFirst(_18029 ? (_18028 - _18000) : _18028)) ? (_18031 + 1u) : _18031;
             uint _18040 = (_18037 << 3u) + _196;
             uint _18043 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_18037 * _18000))) + (1u | _347);
-            float _18044 = asfloat((uint(mad(63.0f, sqrt((_17976 == 0.0f) ? 0.0f : _17978), 0.5f)) << 2u) | ((3u < _17983) ? 3u : _17983));
+            float _18044 = asfloat((uint(mad(63.0f, ((_17976 == 0.0f) ? 0.0f : _17978), 0.5f)) << 2u) | ((3u < _17983) ? 3u : _17983));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), 999999u))[uint2(_18043, _18040)] = _18044.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), 999999u))[uint2(_18043, _18040)] = _18044.xxxx;
         }

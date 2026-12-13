@@ -1544,6 +1544,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // Every `v_fma_f32 x, 63.0, y, 0.5` of a `v_sqrt_f32` result among those programs is in one
     // of these nine.
     //
+    // The layer's value is also linear, `round(63 v)` where the console's is `round(63 sqrt(v))`: the
+    // tiled lighting reads the byte as a plain visibility, as it reads the table's constant tiles
+    // (`round(255 v)`, `v_fma_f32 x, 255.0, v, 0.5` in the same programs), so a square-root value
+    // lit the paged tiles of a soft shadow edge brighter than the constant tiles beside them (at v =
+    // 0.1, 0.32 against 0.1): 16x16 screen-pixel squares in the shadows of people and props around
+    // local lights. The replacements read the value back as `sqrt(q / 63)`, so their own arithmetic
+    // is the console's; the translated writers' `v_sqrt_f32` before the `v_fma_f32 x, 63.0, .., 0.5`
+    // is a `v_mov_b32` (rules below).
+    //
     // eb9a057a81d18c42, CS_TraceShadowRays_ScreenSpaceOnlyFullRes: it binds the atlas at table 1
     // +0x160 and its twin at +0x140 (`s_load_dwordx8` at 0x63f0 and 0x6344) and stores into both,
     // at 0x6404 and 0x6410, `v[5:8]`: v5 = `v_cvt_u32_f32` of `v_fma_f32 v5, 63.0, sqrt, 0.5`
@@ -1554,6 +1563,16 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // the second goes, and its one read, `s_mov_b64 exec, s[6:7]` at 0x6318, reads s[36:37],
     // which nothing writes after 0x60d8 (its one other read is `s_bcnt1_i32_b64` at 0x61dc).
     // Every path to the stores runs 0x60d8..0x60f0, and nothing branches into it.
+    Code {
+        len: 29632,
+        fnv: 0x40c3_10aa_bce1_82f4,
+        from: 0x60d0,
+        to: 0x60d4,
+        every_host: true,
+        words: &[
+            0x7E0A_0305, // 60d0 v_mov_b32 v5, v5 (v_sqrt_f32 v5, v5): the value linear
+        ],
+    },
     Code {
         len: 29632,
         fnv: 0x40c3_10aa_bce1_82f4,
@@ -1598,6 +1617,16 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code {
         len: 32896,
         fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6ccc,
+        to: 0x6cd0,
+        every_host: true,
+        words: &[
+            0x7E12_0309, // 6ccc v_mov_b32 v9, v9 (v_sqrt_f32 v9, v9): the lane's value linear
+        ],
+    },
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
         from: 0x6cd4,
         to: 0x6cf0,
         every_host: true,
@@ -1609,6 +1638,16 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x427C_0000,
             0x7E0A_0F09, // 6ce8 v_cvt_u32_f32 v5, v9 (0x6cec)
             0x340A_0A82, // 6cec v_lshlrev_b32 v5, 2, v5: the layer's layout, class 0
+        ],
+    },
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6f50,
+        to: 0x6f54,
+        every_host: true,
+        words: &[
+            0x7E0C_0307, // 6f50 v_mov_b32 v6, v7 (v_sqrt_f32 v6, v7): the encoded value linear
         ],
     },
     Code {
