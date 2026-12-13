@@ -366,30 +366,40 @@ fn chosen() -> Option<usize> {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let Some((wanted, layer)) = assign(better, fast, allowed as u64, mode() == Mode::Split) else {
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
         return None;
-    }
-    let rest = fast & allowed as u64 & !wanted;
-    let apart = mode() == Mode::Split
-        && wanted.count_ones() as usize >= CONSOLE_PROCESSORS
-        && rest.count_ones() >= 8;
-    LAYER_MASK.store(if apart { rest } else { 0 }, Relaxed);
-    BACKGROUND_MASK.store(if apart { rest } else { spare_cores(allowed as u64, fast) }, Relaxed);
-    larp_gpu::set_layer_cores(if apart { rest } else { 0 });
+    };
+    LAYER_MASK.store(layer, Relaxed);
+    BACKGROUND_MASK.store(if layer != 0 { layer } else { spare_cores(allowed as u64, fast) }, Relaxed);
+    larp_gpu::set_layer_cores(layer);
     tracing::info!(
         bound = listed(wanted),
-        layer = listed(if apart { rest } else { wanted }),
+        layer = listed(if layer != 0 { layer } else { wanted }),
         free = listed(allowed as u64),
         background = ?background_ecores_mask().map(|m| listed(m as u64)),
         "thread placement: selected title and background processors"
     );
     Some(wanted as usize)
+}
+
+/// Which processors the title's threads and the layer's get, on any host:
+/// the title's its better cores ([`better`]) within `allowed`, or `None`
+/// (nothing bound) where those are all of `allowed` or none of it; the
+/// layer's, when `split`, the rest of the cores of the fastest kind, where
+/// at least eight (room for its list translators), else 0: beside the
+/// title's. Never slower cores (E-cores) for the layer's: a translator the
+/// title waits for would run slower there.
+fn assign(better: u64, fast: u64, allowed: u64, split: bool) -> Option<(u64, u64)> {
+    let title = better & allowed;
+    if title == 0 || title == allowed {
+        return None;
+    }
+    let rest = fast & allowed & !title;
+    Some((title, if split && rest.count_ones() >= 8 { rest } else { 0 }))
 }
 
 /// Whose a bound thread is.
@@ -822,6 +832,39 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[test]
+    fn split_gives_the_layer_a_second_complex_of_the_same_kind_on_any_host() {
+        use super::assign;
+        const MB: u64 = 1 << 20;
+        // As `better` and `chosen` do: the largest L3's cores, else all of the fastest kind.
+        let place = |caches: &[(u64, u64)], fast: u64, allowed: u64| {
+            let under = largest_cache_mask(caches, fast);
+            assign(if under != 0 { under } else { fast }, fast, allowed, true)
+        };
+        let (ccd0, ccd1) = (0xffff, 0xffff_0000);
+        // 16 cores in two complexes alike (Ryzen 9 7950X, 9950X, 8940HX): one each.
+        assert_eq!(place(&[(32 * MB, ccd0), (32 * MB, ccd1)], ccd0 | ccd1, ccd0 | ccd1), Some((ccd0, ccd1)));
+        // One complex with more cache (7950X3D): the title gets that one.
+        assert_eq!(place(&[(32 * MB, ccd0), (96 * MB, ccd1)], ccd0 | ccd1, ccd0 | ccd1), Some((ccd1, ccd0)));
+        // 12 cores, more cache on one (7900X3D): six cores each.
+        let (six0, six1) = (0xfff, 0xff_f000);
+        assert_eq!(place(&[(96 * MB, six0), (32 * MB, six1)], six0 | six1, six0 | six1), Some((six0, six1)));
+        // 12 cores alike (7900X): no complex holds the title's 14 processors; nothing is bound.
+        assert_eq!(place(&[(32 * MB, six0), (32 * MB, six1)], six0 | six1, six0 | six1), None);
+        // One complex (7800X3D, 9700X): nothing is bound.
+        assert_eq!(place(&[(96 * MB, ccd0)], ccd0, ccd0), None);
+        // Hybrid (i9-13900K: 8 P-cores, 16 E-cores): title and layer on the P-cores.
+        let (p, e) = (0xffff, 0xffff_0000);
+        assert_eq!(place(&[(36 * MB, p | e)], p, p | e), Some((p, 0)));
+        // Four complexes (Threadripper 7970X): the title one, the layer the other three.
+        let tr: Vec<_> = (0..4).map(|i| (32 * MB, 0xffff << (16 * i))).collect();
+        assert_eq!(place(&tr, u64::MAX, u64::MAX), Some((0xffff, u64::MAX << 16)));
+        // A process held to 20 processors: four left over are too few.
+        assert_eq!(place(&[(32 * MB, ccd0), (32 * MB, ccd1)], ccd0 | ccd1, 0xf_ffff), Some((ccd0, 0)));
+        // LARP_CORES=fast: the layer stays with the title.
+        assert_eq!(assign(ccd0, ccd0 | ccd1, ccd0 | ccd1, false), Some((ccd0, 0)));
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {
