@@ -1905,7 +1905,7 @@ impl Queue {
                         avail_commit_mb = commit >> 20,
                         avail_phys_mb = phys >> 20,
                         workers = next.slots(usize::MAX),
-                        "host pipeline workers: low Windows memory headroom, throttling bulk compile"
+                        "host pipeline workers: low Windows memory headroom, throttling compiles"
                     );
                 }
             }
@@ -2142,7 +2142,10 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
             return None;
         }
         let bulk = bulk_building();
-        if bulk && queue.pause_for_memory(worker, avail_memory_headroom) {
+        // In world too: more workers than a PC's RAM tier once allowed
+        // ([`memory_cap`]) pause while Windows runs low; a draw that waits
+        // makes its own pipeline ([`claim`]).
+        if queue.pause_for_memory(worker, avail_memory_headroom) {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
             // zero always drains, even if this was the only job enqueued.
@@ -2252,14 +2255,16 @@ fn skip_glass(hash: &str, amd: bool, safe: bool, asked: Option<bool>) -> bool {
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently
-/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
-/// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
+/// (~400–600 MB driver working set each). Once 4, 6, 8 and 16 (#239: 32 GiB
+/// PCs with background apps open ran out of physical RAM); now the free RAM
+/// at the start ([`fit_to_free_ram`]) and Windows' headroom as they run
+/// ([`BulkLimit`], in world too) hold them back instead.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 8,
-        Some(gb) if gb <= 64 => 16,
+        Some(gb) if gb <= 16 => 6,
+        Some(gb) if gb <= 24 => 8,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 20,
         Some(_) => 24,
         None => 8,
     }
@@ -2755,7 +2760,7 @@ mod tests {
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
+        assert_eq!(worker_limits(32, Some(16), None, true), (6, 6));
         assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
     }
 
@@ -3224,12 +3229,12 @@ mod tests {
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
-        // 16 GB PCs cap at 4 workers even on high-core CPUs.
-        assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
-        // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
-        assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
+        // 16 GB PCs cap at 6 workers even on high-core CPUs.
+        assert_eq!(default_workers_for(16, Some(15)), 6);
+        assert_eq!(hold_workers_for(16, Some(15)), 6);
+        // 32 GB, 12-thread PC: 9 steady (three quarters), 12 during the menu hold.
+        assert_eq!(default_workers_for(12, Some(31)), 9);
+        assert_eq!(hold_workers_for(12, Some(31)), 12);
         // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
         assert_eq!(default_workers_for(16, Some(63)), 12);
         assert_eq!(hold_workers_for(16, Some(63)), 16);
