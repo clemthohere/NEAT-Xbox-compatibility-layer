@@ -23,8 +23,6 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
-/// Which threads use the processors, by name (the overlay's busiest thread, the log's `cpu:` line).
-mod threadload;
 mod barriers;
 mod byteviews;
 mod cullfirst;

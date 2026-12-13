@@ -108,12 +108,61 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
-type CpuPercentages = (f32, f32, Option<(f32, u32)>);
+/// Thread IDs and kernel + user times from a Windows x64 SystemProcessInformation snapshot.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn process_threads(mut buf: &[u8], me: u32) -> Vec<(u32, u64)> {
+    const HEADER: usize = 0x100;
+    const THREAD: usize = 0x50;
+    while buf.len() >= HEADER {
+        let next = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+        let end = if next == 0 { buf.len() } else { next };
+        if !(HEADER..=buf.len()).contains(&end) {
+            break;
+        }
+        // UniqueProcessId is at +0x50. +0x68 is the process key (#315).
+        let pid = u64::from_le_bytes(buf[0x50..0x58].try_into().unwrap());
+        if pid == u64::from(me) {
+            let count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+            let mut out = Vec::with_capacity(count.min((end - HEADER) / THREAD));
+            for thread in buf[HEADER..end].chunks_exact(THREAD).take(count) {
+                let tid = u64::from_le_bytes(thread[0x30..0x38].try_into().unwrap()) as u32;
+                if tid != 0 {
+                    let kernel = i64::from_le_bytes(thread[..8].try_into().unwrap()).max(0) as u64;
+                    let user = i64::from_le_bytes(thread[8..16].try_into().unwrap()).max(0) as u64;
+                    out.push((tid, kernel + user));
+                }
+            }
+            return out;
+        }
+        buf = &buf[end..];
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+#[test]
+fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
+    let mut buf = [0u8; 0x350];
+    buf[..4].copy_from_slice(&0x100u32.to_le_bytes());
+    buf[0x68..0x70].copy_from_slice(&42u64.to_le_bytes()); // Decoy process key.
+    let process = &mut buf[0x100..];
+    process[..4].copy_from_slice(&0x150u32.to_le_bytes());
+    process[4..8].copy_from_slice(&2u32.to_le_bytes()); // Only one complete thread fits.
+    process[0x50..0x58].copy_from_slice(&42u64.to_le_bytes());
+    process[0x100..0x108].copy_from_slice(&7i64.to_le_bytes());
+    process[0x108..0x110].copy_from_slice(&11i64.to_le_bytes());
+    process[0x130..0x138].copy_from_slice(&17u64.to_le_bytes());
+    process[0x180..0x188].copy_from_slice(&99u64.to_le_bytes()); // In the next process.
+    assert_eq!(process_threads(&buf, 42), [(17, 18)]);
+    assert!(process_threads(&buf, 43).is_empty());
+}
+
+type CpuPercentages = (f32, f32, Option<(f32, String)>);
 
 /// CPU use over the last second or more: this process's and the whole PC's,
 /// in percent of all the PC's logical processors, and the busiest thread of
 /// this process, in percent of one processor (near 100% that thread is what
-/// holds the frame rate back). `None` until two readings a second apart.
+/// holds the frame rate back) and its name. `None` until two readings a second apart.
 /// The thread percentage needs at least one thread common to both readings.
 fn cpu_percent() -> Option<CpuPercentages> {
     use std::sync::Mutex;
@@ -132,7 +181,62 @@ fn cpu_percent() -> Option<CpuPercentages> {
     /// thread's kernel + user time at the last reading.
     static LAST: Mutex<(Option<Reading>, Option<CpuPercentages>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
 
-    use crate::threadload::threads;
+    /// Each thread of this process: its id and kernel + user time (100 ns units).
+    /// Uses `NtQuerySystemInformation(SystemProcessInformation)` directly instead
+    /// of `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` so it avoids mapping and
+    /// unmapping a kernel section (`ZwUnmapViewOfSection`) and ~100 OpenThread
+    /// syscalls every second while the F9 overlay is open.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn threads() -> Vec<(u32, u64)> {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn NtQuerySystemInformation(
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+                ret_len: *mut u32,
+            ) -> i32;
+        }
+
+        const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+        static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let mut buf = BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if buf.len() < 256 * 1024 {
+            buf.resize(256 * 1024, 0);
+        }
+        let mut ret_len = 0u32;
+        for _ in 0..4 {
+            // SAFETY: querying SystemProcessInformation into a reusable buffer.
+            let st = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut ret_len,
+                )
+            };
+            if st >= 0 {
+                // SAFETY: plain process ID query.
+                let me = unsafe { GetCurrentProcessId() };
+                return process_threads(&buf[..ret_len as usize], me);
+            }
+            if st == STATUS_INFO_LENGTH_MISMATCH {
+                let next_len = (ret_len as usize).max(buf.len() * 2).min(32 * 1024 * 1024);
+                buf.resize(next_len, 0);
+            } else {
+                break;
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    fn threads() -> Vec<(u32, u64)> {
+        Vec::new()
+    }
 
     #[cfg(windows)]
     fn read() -> Option<Reading> {
@@ -175,7 +279,11 @@ fn cpu_percent() -> Option<CpuPercentages> {
                     .iter()
                     .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| (t.saturating_sub(p.1), id)))
                     .max();
-                let one_core = busiest.map(|(t, id)| ((t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32, id));
+                let one_core = busiest.map(|(t, id)| {
+                    let name: String = crate::stall::name_of(id).chars().take(24).collect();
+                    let name = if name.is_empty() { format!("thread {id}") } else { name };
+                    ((t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32, name)
+                });
                 last.1 = Some((pct(process), pct(busy), one_core));
             }
             last.0 = Some(now);
@@ -187,7 +295,7 @@ fn cpu_percent() -> Option<CpuPercentages> {
             last.2 = threads();
         }
     }
-    last.1
+    last.1.clone()
 }
 
 pub(crate) use sampler::frame;
@@ -694,12 +802,9 @@ mod sampler {
             if let Some((own, pc, busiest)) = super::cpu_percent() {
                 let tone = if pc >= 90.0 { Tone::Fixed } else { Tone::Value };
                 rows.push(line("CPU", format!("{own:.0}%  PC {pc:.0}%"), tone));
-                if let Some((busiest, id)) = busiest {
+                if let Some((busiest, name)) = busiest {
                     let tone = if busiest >= 90.0 { Tone::Fixed } else { Tone::Value };
                     rows.push(line("busiest thread", format!("{busiest:.0}%"), tone));
-                    // Whose it is (`crate::threadload`): the title's, a list
-                    // translator, a pipeline worker, the driver's.
-                    let name: String = crate::threadload::called(id).chars().take(24).collect();
                     rows.push(line("  is", name, Tone::Dim));
                 } else {
                     rows.push(line("busiest thread", "-", Tone::Dim));

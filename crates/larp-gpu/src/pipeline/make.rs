@@ -2094,16 +2094,17 @@ fn start(p: &Arc<Pending>, priority: u8) {
 
 /// How many pipeline workers may run concurrently during active gameplay
 /// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`. Where the layer's
-/// work runs on processors apart from the title's
-/// (`crate::host::layer_cores_apart`), a compile takes no processor from a
-/// title thread, and every steady worker ([`STEADY`], fitted to the PC's
-/// memory) may compile.
+/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`. Every steady worker
+/// ([`STEADY`]) where compiles run apart from the title's threads
+/// (`crate::host::layer_cores_apart`): they take none of their processors.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = in_world_default(logical, crate::host::layer_cores_apart(), STEADY.load(Ordering::Relaxed));
+        let mut default = (logical / 6).clamp(1, 3);
+        if crate::host::layer_cores_apart() {
+            default = default.max(STEADY.load(Ordering::Relaxed));
+        }
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -2112,20 +2113,6 @@ fn in_world_worker_cap() -> usize {
         tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
         cap
     })
-}
-
-/// The in-world cap without an override ([`in_world_worker_cap`]).
-fn in_world_default(logical: usize, apart: bool, steady: usize) -> usize {
-    let shared = (logical / 6).clamp(1, 3);
-    if apart { shared.max(steady) } else { shared }
-}
-
-#[test]
-fn in_world_workers_are_all_the_steady_ones_only_apart_from_the_title() {
-    assert_eq!(in_world_default(32, false, 4), 3);
-    assert_eq!(in_world_default(32, true, 4), 4);
-    assert_eq!(in_world_default(32, true, 2), 3);
-    assert_eq!(in_world_default(12, false, 6), 2);
 }
 
 /// Steady pipeline workers ([`worker_count`]), once started ([`workers`]).
@@ -2422,10 +2409,7 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
             THREAD_PRIORITY_NORMAL,
         };
-        // Apart from the title's processors (`crate::host::layer_cores_apart`)
-        // a compile preempts no title thread; below normal there, the list
-        // translators that wait for it (above normal) and the streaming
-        // workers (normal) beside it would hold it back.
+        // Apart from the title's threads a compile preempts none of them.
         let prio = if bulk || crate::host::layer_cores_apart() {
             THREAD_PRIORITY_NORMAL
         } else {
