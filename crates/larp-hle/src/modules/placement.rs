@@ -10,7 +10,20 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
+//! - `split`, the default: as `fast` for the title's threads, while the
+//!   layer's frame threads (the list translators, the relay and lander, the
+//!   texture and shadow workers, the frame pacer) and its background work
+//!   (in-world pipeline compiles, storage decompression) are bound to the
+//!   host's other cores of the fastest kind ([`layer_cores`]): on a
+//!   processor of two core complexes with a third-level cache each (16
+//!   cores, 32 processors), the title gets one complex to itself and the
+//!   layer the other. Bound as `fast`, the second complex stood idle (0 to
+//!   17% each, 16 to 31) while the title's threads shared the first with
+//!   the eight translators (17 to 66% each), and a title thread reached
+//!   100% of its processor. A host without such a second set of cores (at
+//!   least [`LAYER_PROCESSORS`] processors besides a console's worth for the
+//!   title) is bound as `fast`.
+//! - `fast`: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Every other
@@ -232,26 +245,38 @@ fn better() -> Option<(u64, u64)> {
 }
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
+    Split,
     Fast,
     Title,
     Free,
+}
+
+/// The mode `LARP_CORES` names (`None`: not set), and whether it named
+/// none of them.
+fn parse_mode(value: Option<&str>) -> (Mode, bool) {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "split") => (Mode::Split, false),
+        Some("fast") => (Mode::Fast, false),
+        Some("title") => (Mode::Title, false),
+        Some("free") => (Mode::Free, false),
+        Some(_) => (Mode::Split, true),
+    }
 }
 
 /// The mode, read when first asked ([`start`]).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let asked = std::env::var("LARP_CORES").ok();
+        let (mode, unknown) = parse_mode(asked.as_deref());
+        if unknown {
+            tracing::warn!(
+                "thread placement: LARP_CORES={} is none of split, fast, title and free; split is used",
+                asked.as_deref().unwrap_or_default()
+            );
+        }
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
@@ -259,9 +284,27 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Processors the layer's own cores must have for [`Mode::Split`]: its
+/// eight list translators and a few frame threads beside them.
+const LAYER_PROCESSORS: u32 = 8;
+
+/// The processors of `fast` (the host's cores of its fastest kind, within
+/// the process's) outside `title` that the layer's frame threads and
+/// background work get in [`Mode::Split`]: where the title has a
+/// console's worth of processors and at least [`LAYER_PROCESSORS`] are
+/// left; else none (the layer's threads go where the title's do).
+fn layer_cores(title: u64, fast: u64) -> u64 {
+    let layer = fast & !title;
+    if title.count_ones() as usize >= CONSOLE_PROCESSORS && layer.count_ones() >= LAYER_PROCESSORS {
+        layer
+    } else {
+        0
+    }
+}
+
+/// Reads the mode and, in [`Mode::Split`] and [`Mode::Fast`], which
+/// processors threads are bound to, and has the layer's frame threads
+/// bound as they start. Called once, before any title code runs.
 pub fn start() {
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
@@ -329,7 +372,7 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
         tracing::info!(
             ecores = listed(bg_mask as u64),
             count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+            "thread placement: background decompression & in-world pipeline workers offloaded to the background processors (E-cores, or the layer's own cores with LARP_CORES=split; LARP_BG_ECORES=0 keeps them unbound)"
         );
     }
 }
@@ -339,11 +382,28 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    placement().map(|chosen| chosen.title)
 }
 
-fn chosen() -> Option<usize> {
+/// The processors the layer's frame threads are bound to: in [`Mode::Split`]
+/// those apart from the title's ([`layer_cores`]), else [`bound_to`]'s.
+fn layer_bound_to() -> Option<usize> {
+    placement().map(|chosen| chosen.layer)
+}
+
+/// Where threads are bound: the title's threads, the layer's frame threads.
+#[derive(Clone, Copy)]
+struct Chosen {
+    title: usize,
+    layer: usize,
+}
+
+fn placement() -> Option<Chosen> {
+    static CHOSEN: OnceLock<Option<Chosen>> = OnceLock::new();
+    *CHOSEN.get_or_init(|| if matches!(mode(), Mode::Split | Mode::Fast) { chosen() } else { None })
+}
+
+fn chosen() -> Option<Chosen> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -364,14 +424,37 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    let apart = if mode() == Mode::Split { layer_cores(wanted, fast & allowed as u64) } else { 0 };
+    // Background work goes with the layer's frame threads where they are
+    // apart; else to the slower cores of a hybrid host, if any.
+    BACKGROUND_MASK.store(if apart != 0 { apart } else { spare_cores(allowed as u64, fast) }, Relaxed);
+    let layer = if apart != 0 { apart } else { wanted };
+    larp_gpu::set_layer_cores_apart(apart != 0);
     tracing::info!(
         bound = listed(wanted),
+        layer = listed(layer),
         free = listed(allowed as u64),
         background = ?background_ecores_mask().map(|m| listed(m as u64)),
+        split = apart != 0,
         "thread placement: selected title and background processors"
     );
-    Some(wanted as usize)
+    if apart != 0 {
+        tracing::info!(
+            "thread placement: split (LARP_CORES=split, the default): the title's threads on processors {}, the \
+             layer's frame threads, in-world pipeline compiles and storage decompression on {} \
+             (LARP_CORES=fast puts them all on {})",
+            listed(wanted),
+            listed(apart),
+            listed(wanted)
+        );
+    } else if mode() == Mode::Split {
+        tracing::info!(
+            "thread placement: no second set of cores for the layer's threads (at least {LAYER_PROCESSORS} processors \
+             besides the title's {}); they run beside the title's, as with LARP_CORES=fast",
+            listed(wanted)
+        );
+    }
+    Some(Chosen { title: wanted as usize, layer: layer as usize })
 }
 
 /// Whose a bound thread is.
@@ -426,7 +509,11 @@ fn disable_thread_ecoqos(thread: *mut c_void) {
 /// throttling (`LARP_DISABLE_ECOQOS`, default on).
 fn bind(thread: *mut c_void, side: Side) {
     disable_thread_ecoqos(thread);
-    let Some(mask) = bound_to() else { return };
+    let mask = match side {
+        Side::Title => bound_to(),
+        Side::Layer => layer_bound_to(),
+    };
+    let Some(mask) = mask else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -449,6 +536,87 @@ fn current_thread() -> *mut c_void {
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// [`title_thread`] for the title's main thread, named `title main` for the
+/// overlay's busiest thread and the log's `cpu:` line (`larp_gpu`'s
+/// `threadload`).
+pub fn title_main_thread() {
+    title_thread();
+    name_this_thread("title main");
+}
+
+/// The host's functions [`name_this_thread`] and [`title_thread_name`] use,
+/// or `None` where it lacks one (a name is not worth a title thread's
+/// panic, which `host!` is).
+#[allow(clippy::type_complexity)]
+fn naming() -> Option<(
+    extern "system" fn(*mut c_void, *mut *mut u16) -> i32,
+    extern "system" fn(*mut c_void, *const u16) -> i32,
+    extern "system" fn(*mut c_void) -> *mut c_void,
+    extern "system" fn(u32, *const u16, *mut *mut c_void) -> i32,
+    extern "system" fn(*mut c_void, *mut u16, u32) -> u32,
+)> {
+    static FOUND: OnceLock<Option<[usize; 5]>> = OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let at = |name| crate::host::function("kernel32.dll", name);
+        Some([
+            at("GetThreadDescription")?,
+            at("SetThreadDescription")?,
+            at("LocalFree")?,
+            at("GetModuleHandleExW")?,
+            at("GetModuleFileNameW")?,
+        ])
+    });
+    let [get, set, free, module_of, file_of] = (*found)?;
+    // SAFETY: kernel32's exports of these names, with these signatures.
+    unsafe {
+        Some((
+            std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut *mut u16) -> i32>(get),
+            std::mem::transmute::<usize, extern "system" fn(*mut c_void, *const u16) -> i32>(set),
+            std::mem::transmute::<usize, extern "system" fn(*mut c_void) -> *mut c_void>(free),
+            std::mem::transmute::<usize, extern "system" fn(u32, *const u16, *mut *mut c_void) -> i32>(module_of),
+            std::mem::transmute::<usize, extern "system" fn(*mut c_void, *mut u16, u32) -> u32>(file_of),
+        ))
+    }
+}
+
+/// Names the calling thread (`SetThreadDescription`), where it has no name.
+fn name_this_thread(name: &str) {
+    let Some((get, set, free, _, _)) = naming() else { return };
+    let mut had: *mut u16 = std::ptr::null_mut();
+    let named = get(current_thread(), &mut had) >= 0
+        && !had.is_null()
+        // SAFETY: the system's string, NUL-terminated.
+        && unsafe { had.read() } != 0;
+    if !had.is_null() {
+        free(had.cast());
+    }
+    if !named {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        set(current_thread(), wide.as_ptr());
+    }
+}
+
+/// The name of a title image's thread that starts at `routine`: `title`
+/// and where it starts (`image+0x...` in the title's executable, else the
+/// library's file and the offset).
+fn title_thread_name(routine: usize) -> String {
+    const FROM_ADDRESS: u32 = 4;
+    const UNCHANGED_REFCOUNT: u32 = 2;
+    let Some((_, _, _, module_of, file_of)) = naming() else {
+        return format!("title {routine:#x}");
+    };
+    let mut module: *mut c_void = std::ptr::null_mut();
+    if module_of(FROM_ADDRESS | UNCHANGED_REFCOUNT, routine as *const u16, &mut module) == 0 || module.is_null() {
+        return format!("title {routine:#x}");
+    }
+    let mut path = [0u16; 260];
+    let len = file_of(module, path.as_mut_ptr(), path.len() as u32) as usize;
+    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+    let file = if file.starts_with("larp-image-") { "image" } else { file };
+    format!("title {file}+{:#x}", routine.wrapping_sub(module as usize))
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -500,6 +668,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     // thread alone.
     let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
     console_float_mode();
+    name_this_thread(&title_thread_name(start as usize));
     start(parameter)
 }
 
@@ -869,6 +1038,31 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn split_gives_the_layer_the_other_complex_only_with_room_on_both() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        // 16 cores in two complexes: the layer gets the second.
+        assert_eq!(super::layer_cores(first, first | second), second);
+        // One complex (or a hybrid's P-cores all the title's): nothing apart.
+        assert_eq!(super::layer_cores(first, first), 0);
+        // Fewer than eight processors left for the layer.
+        assert_eq!(super::layer_cores(first, first | 0x7f_0000), 0);
+        // The title would have fewer than a console's 14 processors.
+        assert_eq!(super::layer_cores(0x0fff, 0x0fff | second), 0);
+    }
+
+    #[test]
+    fn cores_mode_defaults_to_split_and_reads_the_others() {
+        use super::{Mode, parse_mode};
+        assert_eq!(parse_mode(None), (Mode::Split, false));
+        assert_eq!(parse_mode(Some(" Split ")), (Mode::Split, false));
+        assert_eq!(parse_mode(Some("fast")), (Mode::Fast, false));
+        assert_eq!(parse_mode(Some("title")), (Mode::Title, false));
+        assert_eq!(parse_mode(Some("FREE")), (Mode::Free, false));
+        assert_eq!(parse_mode(Some("sideways")), (Mode::Split, true));
     }
 
     #[test]

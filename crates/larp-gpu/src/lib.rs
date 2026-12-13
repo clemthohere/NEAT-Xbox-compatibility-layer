@@ -23,6 +23,8 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+/// Which threads use the processors, by name (the overlay's busiest thread, the log's `cpu:` line).
+mod threadload;
 mod barriers;
 mod byteviews;
 mod cullfirst;
@@ -151,7 +153,7 @@ mod writers;
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
-    set_frame_threads, window_input,
+    set_frame_threads, set_layer_cores_apart, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

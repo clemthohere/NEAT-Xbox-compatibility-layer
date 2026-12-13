@@ -308,32 +308,7 @@ fn stacks(why: &str) {
     dump();
 }
 
-/// The name a thread was given (`SetThreadDescription`), if any.
-fn name_of(thread: u32) -> String {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-    // SAFETY: a handle opened and closed here; the description is the
-    // system's string, freed with `LocalFree`.
-    unsafe {
-        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread);
-        if handle.is_null() {
-            return String::new();
-        }
-        let mut text: *mut u16 = std::ptr::null_mut();
-        let ok = GetThreadDescription(handle, &mut text) >= 0 && !text.is_null();
-        let mut name = String::new();
-        if ok {
-            let mut n = 0;
-            while *text.add(n) != 0 && n < 256 {
-                n += 1;
-            }
-            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            windows_sys::Win32::Foundation::LocalFree(text.cast());
-        }
-        CloseHandle(handle);
-        name
-    }
-}
+use crate::threadload::name_of;
 
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.

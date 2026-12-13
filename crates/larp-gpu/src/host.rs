@@ -1726,6 +1726,23 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
+/// Whether the layer's frame threads and its background work run on
+/// processors of their own, apart from the title's threads (`larp-hle`'s
+/// placement, `LARP_CORES=split`).
+static LAYER_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says that the layer's frame threads and background work run on
+/// processors apart from the title's (`larp-hle`'s placement).
+pub fn set_layer_cores_apart(apart: bool) {
+    LAYER_APART.store(apart, Ordering::Relaxed);
+}
+
+/// Whether the layer's threads run apart from the title's ([`set_layer_cores_apart`]):
+/// work of ours then takes no processor from a title thread.
+pub(crate) fn layer_cores_apart() -> bool {
+    LAYER_APART.load(Ordering::Relaxed)
+}
+
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
 /// this so 6P+8E hybrid CPUs pinned to 12 P-core threads get 6-core protections).
 pub(crate) fn effective_frame_threads() -> usize {
@@ -15767,6 +15784,11 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            // Which threads were busiest since the line before, by name
+            // (`crate::threadload`).
+            if let Some(line) = crate::threadload::report_line() {
+                tracing::info!("{line}");
+            }
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
