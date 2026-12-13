@@ -381,7 +381,7 @@ fn chosen() -> Option<usize> {
         && rest.count_ones() >= 8;
     LAYER_MASK.store(if apart { rest } else { 0 }, Relaxed);
     BACKGROUND_MASK.store(if apart { rest } else { spare_cores(allowed as u64, fast) }, Relaxed);
-    larp_gpu::set_layer_cores_apart(apart);
+    larp_gpu::set_layer_cores(if apart { rest } else { 0 });
     tracing::info!(
         bound = listed(wanted),
         layer = listed(if apart { rest } else { wanted }),

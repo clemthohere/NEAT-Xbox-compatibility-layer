@@ -1726,16 +1726,65 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
-/// Whether the layer's frame threads and background work run on processors
-/// apart from the title's threads (`larp-hle`'s placement, `LARP_CORES=split`).
-static LAYER_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The processors the layer's frame threads and background work run on,
+/// apart from the title's threads (`larp-hle`'s placement,
+/// `LARP_CORES=split`); 0: not apart.
+static LAYER_CORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub fn set_layer_cores_apart(apart: bool) {
-    LAYER_APART.store(apart, Ordering::Relaxed);
+/// Says where the layer's threads run apart from the title's (0: not
+/// apart), and has the D3D runtime's background threads bound there too
+/// ([`pin_driver_threads`]).
+pub fn set_layer_cores(mask: u64) {
+    LAYER_CORES.store(mask, Ordering::Relaxed);
+    if mask != 0 {
+        pin_driver_threads(mask);
+    }
 }
 
 pub(crate) fn layer_cores_apart() -> bool {
-    LAYER_APART.load(Ordering::Relaxed)
+    LAYER_CORES.load(Ordering::Relaxed) != 0
+}
+
+/// Binds the "D3D Background Thread"s to `mask` as they appear, checked
+/// every two seconds: the driver compiles shaders again on them for
+/// minutes after pipelines are made, and unbound they run on any idle
+/// processor, the other half of a core a title thread runs on among them.
+/// The work and what it makes are the same; only where it runs changes,
+/// and the host still picks the idlest processor of `mask` each time.
+fn pin_driver_threads(mask: u64) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let _ = std::thread::Builder::new().name("larp-driver-pin".into()).spawn(move || {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, OpenThread, SetThreadAffinityMask, THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SET_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain calls on threads of this process; each handle opened
+        // is closed here.
+        unsafe {
+            SetThreadAffinityMask(GetCurrentThread(), mask as usize);
+            let mut said = 0;
+            loop {
+                let mut bound = 0;
+                for (id, _) in crate::overlay::perf::threads() {
+                    if !crate::stall::name_of(id).starts_with("D3D Background Thread") {
+                        continue;
+                    }
+                    let access = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
+                    let thread = OpenThread(access, 0, id);
+                    if !thread.is_null() {
+                        bound += usize::from(SetThreadAffinityMask(thread, mask as usize) != 0);
+                        CloseHandle(thread);
+                    }
+                }
+                if bound != said {
+                    said = bound;
+                    tracing::info!(threads = bound, "thread placement: the D3D runtime's background threads bound to the layer's processors");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    });
 }
 
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
