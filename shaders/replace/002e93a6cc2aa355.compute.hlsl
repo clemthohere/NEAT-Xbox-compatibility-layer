@@ -36,6 +36,20 @@
 // three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
 // stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
 // fully lit one at 62/63, beside constant tiles at 0 and 255.
+// Departure from the console code (tiles of moving shadows get N rays): in waves whose 8x8 tile drops its history because
+// a first hit is on an occluder that moved (_15428; the light's own motion or the global reset constant do it too), or
+// comes in flagged (bit 1 of _306, which holds the noise at frame 0's, _316), the visibility of each traced pixel is the mean of
+// RESET_RAYS (4) rays, the program's own and three more. dbdbf36298727135's header gives the reasoning and the recorded
+// noise, reset_rays.hlsli the extra rays; this program sets its one ray up as dbdb's trace 1 does, term for term. What
+// differs here:
+// - there is one trace: a lane stands for two pixels side by side and traces one (_384, _353), which the blue noise at
+//   _376 chooses. The extra rays are at that pixel; in a flagged tile the choice stands still, as the light sample does;
+// - the pair's other pixel copies its lane's value, averages the quad's lanes, or keeps its history, as before, with the
+//   mean in the place of the ray;
+// - no vote gates a second trace. The shift toward lit that dbdb's header gives comes here only from the reset's vote, in
+//   waves that did not come in flagged.
+// The motion test, the reset, the flag and the hit distances are the first ray's, the classes the program's. Other waves
+// run the program's code unchanged.
 float shadow_atlas_q(float v)
 {
     float s = 63.0f * v;
@@ -66,6 +80,8 @@ struct SPIRV_Cross_Input
 groupshared uint _79[640];
 
 #include "trace_shadow_rays.hlsli"
+#define RESET_TABLES _54
+#include "reset_rays.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1725,6 +1741,7 @@ void comp_main()
         uint _15282;
         uint _15283;
         uint _15284;
+        ResetPixel _rx = (ResetPixel)0; // the set-up for the extra rays of a moving shadow (header); not traced yet
         if ((_537 <= _355) || (_531 <= _665))
         {
             _15279 = asuint(_355);
@@ -2456,6 +2473,19 @@ void comp_main()
                     float _2889 = _2888 + _2876;
                     uint _2890 = asuint(_2889);
                     uint _2899 = asuint((((_2890 | _2879) & 2147483647u) == 0u) ? asfloat(_2890 & _2879) : max(_2889, _2878));
+                    // For the extra rays (header): this ray's set-up, read by nothing else.
+                    _rx.traced = true;
+                    _rx.pos = float3(_924, _930, _926);
+                    _rx.normal = float3(_2194, _2200, _2206);
+                    _rx.slope = clamp(_2114, 0.0f, 1.0f) * _2125;
+                    _rx.off_min = asfloat(_2038);
+                    _rx.off_add = asfloat(((1u == (1u & (_630 >> 7u))) ? _1041 : (_1041 && (75.0f < _909))) ? 1042200658u : 0u);
+                    _rx.thick = asfloat(_2077);
+                    _rx.back = _2080;
+                    _rx.curve = _1831;
+                    _rx.cls = _1034;
+                    _rx.material = _704;
+                    _rx.tmin_add = asfloat((6u != _702) ? asuint(_2701) : 0u);
                     uint _15216;
                     uint _15217;
                     uint _15218;
@@ -3471,6 +3501,16 @@ void comp_main()
         uint _15460 = (asuint(asfloat(heap_srv_raw(_15444).Load<uint>(shifted(_15444, (min((_215 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
         bool _15465 = ((_15376 >> 21u) & 1u) != 0u;
         heap_rwtex2d_float(_15434)[uint2(_270, _271)] = asfloat(WaveReadLaneFirst(asuint(heap_rwtex2d_float(_15434)[uint2(_270, _271)].xxxx.x)) | (_306 & 16u)).x;
+        // Departure (header, "tiles of moving shadows get N rays"): the traced pixel's visibility is the mean of RESET_RAYS
+        // rays. The vote on the first ray (_15428) is done; what reads _15284 from here on takes it as this frame's
+        // visibility: stored, averaged over the quad, or blended into the history.
+        if (_15428 || ((_306 & 2u) != 0u))
+        {
+            if (_rx.traced)
+            {
+                _15284 = asuint(reset_mean(asfloat(_15284), _rx, _112, _209, uint2(_384, _353), _316, 0u, _74));
+            }
+        }
         uint _15469 = _15428 ? 0u : 1065353216u;
         uint _15472 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _15476 = WaveGetLaneIndex() & 4294967292u;
