@@ -13,7 +13,7 @@ $lines = foreach ($name in $names) {
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $assetsPath $name)).Hash.ToLowerInvariant()
     "$digest  $name"
 }
-$manifest = "# Whiskey nerofrizzy/Whiskey v$version" + [char]10 + ($lines -join [char]10) + [char]10
+$manifest = "# Whiskey clemthohere/whiskey-multithread v$version" + [char]10 + ($lines -join [char]10) + [char]10
 $bytes = [Text.Encoding]::UTF8.GetBytes($manifest)
 $rsa = [Security.Cryptography.RSA]::Create()
 try {

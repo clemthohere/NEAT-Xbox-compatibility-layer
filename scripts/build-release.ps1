@@ -198,7 +198,7 @@ if ($SkipBuild) {
             $updateRepo = $Matches[1]
         }
     }
-    if (-not $updateRepo) { $updateRepo = "nerofrizzy/Whiskey" }
+    if (-not $updateRepo) { $updateRepo = "clemthohere/whiskey-multithread" }
     Write-Host "Whiskey release feed is $updateRepo"
 
     # whiskey-launcher.exe: the web UI, then the Tauri program that embeds it.
