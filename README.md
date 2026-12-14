@@ -1,41 +1,12 @@
 # Whiskey-multithread
 
-A fork of [Whiskey 0.1.1](https://github.com/nerofrizzy/Whiskey) by [@frizzynero](https://x.com/frizzynero), built on [VODKA](https://github.com/skuza-oss/vodka). It changes **where Whiskey's own work runs on your CPU**, so the game's threads keep their cores to themselves. Rendering is not touched: nothing is skipped, and every draw still waits for its pipeline exactly as in 0.1.1, so the image is identical.
+A fork of [Whiskey 0.1.1](https://github.com/nerofrizzy/Whiskey) by [@frizzynero](https://x.com/frizzynero), built on [VODKA](https://github.com/skuza-oss/vodka). It changes **where and when Whiskey's own CPU work runs**, so the game's threads keep their cores and are not held up by Whiskey's work. Rendering is not touched: nothing is skipped, and every draw still waits for its pipeline exactly as in 0.1.1, so the image is identical.
 
 Source: branch [`multithread`](https://github.com/clemthohere/Whiskey-multithread/tree/multithread). Its first commit is the 0.1.1 release source, unmodified; every change is a commit after it.
 
-## What changes
+## The gap against 0.1.1
 
-| | Whiskey 0.1.1 | Whiskey-multithread |
-| --- | --- | --- |
-| Game threads | The CPU's best core complex (largest L3), e.g. processors 0–15 | Same |
-| Whiskey's frame threads: the 8 list translators, relay, pacer, texture workers | Same cores as the game | The other complex(es) of the same core type, e.g. 16–31 |
-| In-world pipeline compiles and storage decompression | Any core, or E-cores on hybrid CPUs | Whiskey's cores |
-| Preparing each submission for the card (title memory copies, refreshes, its lists) | On the game's thread that submits, about 15 ms of its frame in the world | On a Whiskey thread (`larp-submit-ahead`) while the game goes on: same order, same work |
-| Driver's background shader threads ("D3D Background Thread") | Any idle processor, including the other half of a core the game is using | Whiskey's cores; Windows still picks the idlest one |
-| Pipelines compiled at once in game | Up to 3, at below-normal priority | Every steady worker, at normal priority, when Whiskey has its own cores |
-| Compile workers by installed RAM (≤16 / 24 / 32 / 64 GB) | 4 / 6 / 8 / 16 | 6 / 8 / 12 / 20, capped by free RAM at launch and throttled live when Windows runs low (now also in game) |
-| F9 overlay | Busiest thread's load | Also its name |
-
-## Who benefits
-
-The split is decided from the CPU's own topology, on any PC: the game keeps the best complex, and Whiskey gets the rest of the cores of the same type when there are at least eight processors left. Whiskey's threads never move to slower E-cores, because the game waits on the list translators.
-
-| CPU layout | Examples | Game | Whiskey | Effect |
-| --- | --- | --- | --- | --- |
-| Two 8-core complexes | Ryzen 9 7950X, 9950X, 7945HX, 8940HX | One complex | The other | **Largest**: in 0.1.1 one complex sat nearly idle |
-| Two 8-core complexes, one with 3D V-Cache | Ryzen 9 7950X3D, 9950X3D | The V-Cache complex | The other | Large |
-| 6 + 6 cores, one with 3D V-Cache | Ryzen 9 7900X3D, 9900X3D | The V-Cache complex | The other | Large: 0.1.1 put both on the same 12 processors |
-| Four complexes, up to 64 processors | Threadripper 7970X | One complex | The other three | Large |
-| 6 + 6 cores alike | Ryzen 9 7900X, 9900X, 5900X | Not bound, as in 0.1.1 | Not bound | Only the compile-worker changes |
-| One complex | Ryzen 7 7800X3D, 9700X, 5800X3D | Not bound, as in 0.1.1 | Not bound | Only the compile-worker changes |
-| Intel hybrid | Core i9-12900K, 13900K, 14700K | P-cores | P-cores; compiles and streaming on E-cores, as in 0.1.1 | Only the compile-worker changes |
-
-On 6 + 6 alike, no single complex holds the 14 processors the console gives the game, so neither 0.1.1 nor this fork binds anything there. The rule is covered by a unit test for each layout above (`crates/larp-hle/src/modules/placement.rs`).
-
-## Measured: the same drive on both builds
-
-One PC: Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, DLSS frame generation 2×. The same high-speed drive between the same two points of the map, back to back: first on this fork (4.8 min in the world), then on 0.1.1 (4.0 min). 0.1.1 drove second, on the shader cache the first drive had just warmed, which favours it.
+One PC: Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, 4K output, DLSS frame generation 2×. The same high-speed drive between the same two points of the map, back to back: first on this fork (4.8 min in the world), then on 0.1.1 (4.0 min). 0.1.1 drove second, on the shader cache the first drive had just warmed, which favours it.
 
 | | Whiskey 0.1.1 | Whiskey-multithread | Change |
 | --- | --- | --- | --- |
@@ -46,13 +17,54 @@ One PC: Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series 
 | Freezes over 1 s | 1: 5.1 s | 1: 4.9 s | Same |
 | Processors 16–31 while playing | 0–17% each, nearly idle | Whiskey's frame threads, compiles and the driver's background threads | |
 
-The first two rows leave out the one freeze each build had. Frame time percentiles are the median of the 5-second windows Whiskey logs. These are one drive per build; more drives will tighten the figures.
+These drives ran the core split, compile workers and driver-thread changes; **submit ahead came after them and is not in these numbers yet.** The first two rows leave out the one freeze each build had. Frame time percentiles are the median of the 5-second windows Whiskey logs. These are one drive per build; more drives will tighten the figures.
 
-The frame rate does not change on this PC: it is set by the game's own main thread (100% of one core running game code) and the GPU (86%), and Whiskey can't shorten either. What changes is how often a frame comes late.
+What submit ahead targets, measured in the same drives: the game's submitting thread spent **14.6 ms of a median 37.7 ms frame** preparing submissions, and frame time followed it (frame ms = 22.7 + 0.81 × preparing ms, R² 0.69, over 150 five-second windows). If that preparing is what holds frames back, the GPU (already about 86% busy) caps the gain at about **+15% frame rate (26.5 → about 30 fps)**; if the game's main thread sets the pace, the gain is nil. Both are estimates until a drive measures them; on the start screen submit ahead starts, renders and quits cleanly.
 
-Since these drives, submissions are prepared on a Whiskey thread (`LARP_SUBMIT_AHEAD`, opt-in upstream): in them the game's submitting thread spent 14.6 ms of a median 37.7 ms frame preparing, and frame time followed it. The GPU was 86% busy, so it will cap that gain; it is not measured in play yet.
+Without submit ahead the frame rate did not move: it was set by the game's own main thread (100% of one core running game code) and the GPU. What changed was how often a frame comes late.
 
-Both builds froze once for about 5 s. Each time, one new depth-pass pipeline took the NVIDIA driver 4.5 to 5 s to compile, and the draw must wait for it to keep the image identical. This fork does not change that yet.
+## What changes
+
+| | Whiskey 0.1.1 | Whiskey-multithread |
+| --- | --- | --- |
+| Game threads | The CPU's best core complex (largest L3), e.g. processors 0–15 | Same |
+| Whiskey's frame threads: the 8 list translators, relay, pacer, texture workers | Same cores as the game | The other complex(es) of the same core type, e.g. 16–31 |
+| Preparing each submission for the card (title memory copies, refreshes, its lists) | On the game's thread that submits, about 15 ms of its frame in the world | On a Whiskey thread (`larp-submit-ahead`) while the game goes on: same order, same work |
+| In-world pipeline compiles and storage decompression | Any core, or E-cores on hybrid CPUs | Whiskey's cores |
+| Driver's background shader threads ("D3D Background Thread") | Any idle processor, including the other half of a core the game is using | Whiskey's cores; Windows still picks the idlest one |
+| Pipelines compiled at once in game | Up to 3, at below-normal priority | Every steady worker, at normal priority, when Whiskey has its own cores |
+| Compile workers by installed RAM (≤16 / 24 / 32 / 64 GB) | 4 / 6 / 8 / 16 | 6 / 8 / 12 / 20, capped by free RAM at launch and throttled live when Windows runs low (now also in game) |
+| Where the frame's time goes | Only with a profiler build | A log line every 5 s: ms a frame in each stage of the submit path, the game's present and its frame wait |
+| F9 overlay | Busiest thread's load | Also its name |
+
+The changes, one commit each:
+
+1. **Core split** (`79bd991`, `58690b9`, `62c1a15`): the game keeps the best core complex and Whiskey's frame threads get the rest of the cores of the same type. One rule for every CPU, read from its topology, with a unit test per layout.
+2. **Compile workers** (`ace01bc`): more pipeline workers per RAM tier, all of them in game at normal priority when Whiskey has its own cores, and a live guard that drops to 2 workers under 2 GiB free RAM and 1 under 1 GiB.
+3. **Driver background threads** (`d97f18a`): the D3D12 runtime's shader-compile threads are bound to Whiskey's cores instead of landing next to the game's threads.
+4. **Submit ahead** (`d04f696`): the game's `ExecuteCommandLists` returns as soon as its lists are handed over, and a Whiskey thread prepares and submits them in the same order. Fences still signal only after the work has run, and the game's present waits until everything queued before it has been sent. Upstream has this switch (`LARP_SUBMIT_AHEAD`), off; here it is on.
+5. **Submit-path timer** (`1dac2d0`): the stage times above, in every build, for about 20 clock reads per submission.
+
+## Who benefits
+
+The split is decided from the CPU's own topology, on any PC: the game keeps the best complex, and Whiskey gets the rest of the cores of the same type when there are at least eight processors left. Whiskey's threads never move to slower E-cores, because the game waits on the list translators. Submit ahead helps every PC whose game thread waits on its own submissions, which is any CPU-bound PC.
+
+| CPU layout | Examples | Game | Whiskey | Effect |
+| --- | --- | --- | --- | --- |
+| Two 8-core complexes | Ryzen 9 7950X, 9950X, 7945HX, 8940HX | One complex | The other | **Largest**: in 0.1.1 one complex sat nearly idle |
+| Two 8-core complexes, one with 3D V-Cache | Ryzen 9 7950X3D, 9950X3D | The V-Cache complex | The other | Large |
+| 6 + 6 cores, one with 3D V-Cache | Ryzen 9 7900X3D, 9900X3D | The V-Cache complex | The other | Large: 0.1.1 put both on the same 12 processors |
+| Four complexes, up to 64 processors | Threadripper 7970X | One complex | The other three | Large |
+| 6 + 6 cores alike | Ryzen 9 7900X, 9900X, 5900X | Not bound, as in 0.1.1 | Not bound | Compile workers and submit ahead |
+| One complex | Ryzen 7 7800X3D, 9700X, 5800X3D | Not bound, as in 0.1.1 | Not bound | Compile workers and submit ahead |
+| Intel hybrid | Core i9-12900K, 13900K, 14700K | P-cores | P-cores; compiles and streaming on E-cores, as in 0.1.1 | Compile workers and submit ahead |
+
+On 6 + 6 alike, no single complex holds the 14 processors the console gives the game, so neither 0.1.1 nor this fork binds anything there.
+
+## Where the gap stops
+
+- **Frame rate ceiling.** The game caps itself at 60 fps (its highest setting), so 120 shown frames need a steady 60 real ones doubled by frame generation. In these drives the GPU was already about 86% busy, and the game's own main thread ran its code at 100% of one core. Neither can be shortened by Whiskey without changing the image.
+- **One freeze per session.** The first pipeline that is new to Whiskey's own store takes the NVIDIA driver 4.5 to 5 s, in the same minute the driver first maps its 4 GiB shader cache file. The draw must wait for it to keep the image identical. Making one pipeline without its stored copy at startup did not move it: it took 5 ms and the driver mapped nothing. The freeze stays until a way to trigger that first mapping early is found.
 
 ## Settings
 
@@ -63,7 +75,7 @@ Both builds froze once for about 5 s. Each time, one new depth-pass pipeline too
 | `LARP_IN_WORLD_PIPELINE_WORKERS` | Compiles at once in game | All steady workers when split |
 | `LARP_SUBMIT_AHEAD` | `0` prepares submissions on the game's thread, as in 0.1.1 | On |
 
-`LARP_CORES=fast` restores the 0.1.1 behaviour for comparison.
+For comparison, `LARP_CORES=fast` puts the threads where 0.1.1 does, and `LARP_SUBMIT_AHEAD=0` prepares submissions where 0.1.1 does.
 
 ## Install
 
