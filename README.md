@@ -1,10 +1,12 @@
 # Whiskey-multithread
 
-A fork of [Whiskey 0.1.1](https://github.com/nerofrizzy/Whiskey) by [@frizzynero](https://x.com/frizzynero), built on [VODKA](https://github.com/skuza-oss/vodka). It changes **where and when Whiskey's own CPU work runs**, so the game's threads keep their cores and are not held up by Whiskey's work, and **how 18 of the game's ray tracing programs use the RTX hardware**. Rendering is otherwise untouched but for one bug fix, in the lamps' ray traced soft shadows (they broke into bright squares, see below), and that ray tracing change gives every ray the same result as before: nothing is skipped, and every draw still waits for its pipeline exactly as in 0.1.1, so the image is otherwise identical.
+A fork of [Whiskey 0.1.2](https://github.com/nerofrizzy/Whiskey) by [@frizzynero](https://x.com/frizzynero), built on [VODKA v0.7.1](https://github.com/skuza-oss/vodka/releases/tag/v0.7.1). It changes **where and when Whiskey's own CPU work runs**, so the game's threads keep their cores and are not held up by Whiskey's work, and **how 18 of the game's ray tracing programs use the RTX hardware**. Rendering is otherwise untouched but for one bug fix, in the lamps' ray traced soft shadows (they broke into bright squares, see below), and that ray tracing change gives every ray the same result as before: nothing is skipped, and every draw still waits for its pipeline exactly as in Whiskey, so the image is otherwise identical to Whiskey 0.1.2's.
 
-Source: branch [`multithread`](https://github.com/clemthohere/Whiskey-multithread/tree/multithread). Its first commit is the 0.1.1 release source, unmodified; every change is a commit after it.
+Source: branch [`multithread`](https://github.com/clemthohere/Whiskey-multithread/tree/multithread). Its first commit is the 0.1.1 release source, unmodified; every change is a commit after it. The 0.1.2 release source (Whiskey's move to VODKA v0.7.1, with its fixes for flicker on store doors and metal panels and for colored edges near water at night) came in the same way, unmodified, and was merged in: every change of this fork was kept, and where both changed the same lines the merge commit says how each was joined.
 
 ## The gap against 0.1.1
+
+Measured before the 0.1.2 merge, against 0.1.1; not yet measured again on 0.1.2.
 
 One PC: Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, 4K output, DLSS frame generation 2×. The same high-speed drive between the same two points of the map, back to back: first on this fork (4.8 min in the world), then on 0.1.1 (4.0 min). 0.1.1 drove second, on the shader cache the first drive had just warmed, which favours it.
 
@@ -111,7 +113,7 @@ For comparison, `LARP_CORES=fast` puts the threads where 0.1.1 does, and `LARP_S
 
 ## Install
 
-This fork publishes no release yet. Build `whiskey.exe` from the `multithread` branch as described under *Build from source* below, then copy it over the one in an existing Whiskey 0.1.1 folder after keeping the original. Copy the 18 ray tracing programs too: from the build's `shader-replace` folder, the `.dxil` files whose sources include `facing_walk.hlsli`, over the folder's own (keep those as well). The same goes for the seven lamp-shadow programs: `002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`, `96ccb14ef981fd85`, `b1eb5db361c10621`, `c07823591d4c66c0` and `dbdbf36298727135`. Turn off **Automatic updates** in the launcher: an official update would replace the file.
+This fork publishes no release yet. Build `whiskey.exe` from the `multithread` branch as described under *Build from source* below, then copy it over the one in an existing Whiskey 0.1.2 folder after keeping the original. The first start translates the shaders once more: 0.1.2 keys its translations anew. Copy the 18 ray tracing programs too: from the build's `shader-replace` folder, the `.dxil` files whose sources include `facing_walk.hlsli`, over the folder's own (keep those as well). The same goes for the seven lamp-shadow programs: `002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`, `96ccb14ef981fd85`, `b1eb5db361c10621`, `c07823591d4c66c0` and `dbdbf36298727135`. Turn off **Automatic updates** in the launcher: an official update would replace the file.
 
 Licensed under GPL-3.0-or-later, like Whiskey. All credit for Whiskey goes to its authors; the original README follows.
 
