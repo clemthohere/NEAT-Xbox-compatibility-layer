@@ -583,6 +583,47 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     check_cache_writes(failures)
 }
 
+/// `prepare-pipelines`: makes the title's pipelines of earlier runs (the
+/// lists beside the pipeline cache) for their blobs with no title running,
+/// as the start of a run would, and so with all the memory the game would
+/// hold ([`larp_gpu::pipeline::prepare_listed`]). The translation follows
+/// `prepare-shaders` (the title's screen effects, the replacements, the
+/// same adapter); the rest of a run's identity comes from the environment,
+/// so run it with the one Play gives the game. A blob is named by its
+/// pipeline's whole description: under any other environment its blobs
+/// have other names, which the game never loads, and it makes its
+/// pipelines as before.
+pub fn prepare_pipelines(paths: Vec<PathBuf>) -> Result<()> {
+    let failures_before = larp_gpu::shader_cache::store_failures();
+    let paths = crate::default_paths(paths)?;
+    let cfg = larp_core::Config::load()?;
+    larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
+    let cache_dir = cfg.cache_subdir("shaders")?;
+    d3d12x::use_shader_cache(cache_dir.clone());
+    d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    d3d12x::prepare_host_for_cache().map_err(anyhow::Error::msg)?;
+    println!("cache_dir    {}", cache_dir.with_file_name("pipelines").display());
+    let _ = std::io::stdout().flush();
+    let start = Instant::now();
+    let made = larp_gpu::pipeline::prepare_listed(|done, total| {
+        print_status(format!("PROGRESS {done}/{total} pipelines"));
+    });
+    anyhow::ensure!(
+        made.done != 0,
+        "No pipelines are listed yet: play once, then prepare them for the next start."
+    );
+    println!(
+        "prepared     {} pipelines ({} newly made, {} with a blob already, {} of those by the manifest) in {:.1} min",
+        made.done,
+        made.done - made.passed_over.min(made.done),
+        made.passed_over,
+        made.manifest_skipped,
+        start.elapsed().as_secs_f64() / 60.0
+    );
+    anyhow::ensure!(made.written, "Pipeline blobs were still being written after 10 minutes; the next start makes the rest.");
+    check_cache_writes(larp_gpu::shader_cache::store_failures().saturating_sub(failures_before))
+}
+
 fn check_cache_writes(failures: u64) -> Result<()> {
     if failures != 0 {
         eprintln!("Shader preparation: {failures} shader cache errors.");

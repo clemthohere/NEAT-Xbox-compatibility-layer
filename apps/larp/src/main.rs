@@ -192,6 +192,12 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Make the title's pipelines of earlier runs for the pipeline cache
+    /// (`LARP_CACHE_DIR/pipelines`) with the game closed, as its start
+    /// would: run with the environment Play gives the game.
+    PreparePipelines {
+        paths: Vec<PathBuf>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -363,6 +369,10 @@ fn main() -> Result<()> {
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
             translate::prepare_shaders(paths, mode, jobs)
+        }
+        Command::PreparePipelines { paths } => {
+            larp_loader::report_unhandled_crashes();
+            translate::prepare_pipelines(paths)
         }
         Command::Run {
             exe,

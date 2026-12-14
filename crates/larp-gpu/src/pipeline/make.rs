@@ -541,9 +541,11 @@ impl Pending {
         // pipelines bypass warming (`keep_preload`) so their host PSOs are
         // loaded from disk blobs into RAM at startup, eliminating multi-second
         // mid-gameplay draw-thread stalls.
-        let keep_preload = self.should_preload_keep();
+        // With no title (`OFFLINE`) every pipeline is made only for its blob.
+        let offline = OFFLINE.load(Ordering::Relaxed);
+        let keep_preload = !offline && self.should_preload_keep();
         let is_compute = self.computes();
-        let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = offline || (!is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX);
         #[cfg(feature = "diagnostics")]
         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
@@ -597,7 +599,7 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && is_compute;
-        let keep = made.is_none() || compute || keep_preload || {
+        let keep = made.is_none() || (!offline && (compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -607,7 +609,7 @@ impl Pending {
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
             asked
-        };
+        }));
         if keep {
             // No queue lock here. Only startup workers may exercise a retained
             // PSO while it is private, before publishing it to draw/dispatch.
@@ -1883,6 +1885,58 @@ fn listed(drawn_only: bool) {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
     }
     progress();
+}
+
+/// `larp prepare-pipelines`: no title runs, so nothing asks for a pipeline
+/// and none is kept. Each one, a compute pipeline too, is made only for its
+/// blob on disk and released ([`Pending::make`]).
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// What [`make_listed_offline`] did.
+pub(crate) struct OfflineMade {
+    /// Pipelines that left the queue (made, passed over or refused).
+    pub(crate) done: u64,
+    /// Of those, passed over: their blob was on disk already.
+    pub(crate) passed_over: u64,
+    /// Of those, passed over by the warm manifest without a translation.
+    pub(crate) manifest_skipped: u64,
+}
+
+/// Makes the pipelines the list of earlier runs names ([`listed`]), with
+/// their quad mask variants, without the title: by the same workers, under
+/// the same memory guard, with the same descriptions and so under the same
+/// blob names as a run's. A pipeline whose blob is on disk is passed over;
+/// the rest are made, their blobs written and released, and the translated
+/// code is shed every 30 s ([`super::shed_dxil`]), so the process holds
+/// little more than the workers' own. `report` is called every 2 s and at
+/// the end with the pipelines done and the total; returns when the queue
+/// is empty.
+pub(crate) fn make_listed_offline(mut report: impl FnMut(u64, u64)) -> OfflineMade {
+    OFFLINE.store(true, Ordering::Relaxed);
+    let began = FINISHED.load(Ordering::Relaxed);
+    listed(false);
+    let [mut said, mut shed] = [Instant::now(); 2];
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let pending = phases_pending(&LISTING, &WAITING);
+        let done = FINISHED.load(Ordering::Relaxed).saturating_sub(began);
+        if !pending || said.elapsed() >= Duration::from_secs(2) {
+            report(done, done + WAITING.load(Ordering::Relaxed));
+            said = Instant::now();
+        }
+        if shed.elapsed() >= Duration::from_secs(30) {
+            super::shed_dxil();
+            shed = Instant::now();
+        }
+        if !pending {
+            break;
+        }
+    }
+    OfflineMade {
+        done: FINISHED.load(Ordering::Relaxed).saturating_sub(began),
+        passed_over: super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+        manifest_skipped: super::manifest::SKIPPED.load(Ordering::Relaxed),
+    }
 }
 
 /// The once-only reader can still be resolving its first job when the

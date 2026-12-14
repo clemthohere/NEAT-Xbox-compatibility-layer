@@ -1515,6 +1515,36 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
+/// What `larp prepare-pipelines` did ([`prepare_listed`]).
+pub struct PreparedPipelines {
+    /// Pipelines that left the queue, quad mask variants included.
+    pub done: u64,
+    /// Of those, passed over: their blob was on disk already.
+    pub passed_over: u64,
+    /// Of those, passed over by the warm manifest without a translation.
+    pub manifest_skipped: u64,
+    /// Whether every blob was written before the end.
+    pub written: bool,
+}
+
+/// `larp prepare-pipelines`: makes the title's pipelines of earlier runs
+/// for their blobs with no title running (`make::make_listed_offline`),
+/// then writes the blobs still queued and the warm manifest (as
+/// [`save_pipeline_cache`] at a run's end, but waiting for every blob).
+/// Call after the pipeline and shader caches, the replacements and the
+/// offline host are set up (`shader_cache::prepare_host_for_cache`).
+pub fn prepare_listed(report: impl FnMut(u64, u64)) -> PreparedPipelines {
+    let made = make::make_listed_offline(report);
+    let written = blobs::drain(std::time::Duration::from_secs(600));
+    save_pipeline_cache();
+    PreparedPipelines {
+        done: made.done,
+        passed_over: made.passed_over,
+        manifest_skipped: made.manifest_skipped,
+        written,
+    }
+}
+
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {

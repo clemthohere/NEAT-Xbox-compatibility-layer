@@ -1257,6 +1257,17 @@ fn request_save() {
     send(Job::Created);
 }
 
+/// Waits up to `limit` for the writer's queue to be written, for
+/// `larp prepare-pipelines`, whose blobs are all its work; whether it was.
+pub(crate) fn drain(limit: Duration) -> bool {
+    let (lock, done) = &FLUSH;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (_held, waited) = done
+        .wait_timeout_while(held, limit, |_| COUNTS.queue.load(Acquire) > 0)
+        .unwrap_or_else(|e| e.into_inner());
+    !waited.timed_out()
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
