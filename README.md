@@ -21,6 +21,17 @@ These drives ran the core split, compile workers and driver-thread changes; **su
 
 What submit ahead targets, measured in the same drives: the game's submitting thread spent **14.6 ms of a median 37.7 ms frame** preparing submissions, and frame time followed it (frame ms = 22.7 + 0.81 × preparing ms, R² 0.69, over 150 five-second windows). If that preparing is what holds frames back, the GPU (already about 86% busy) caps the gain at about **+15% frame rate (26.5 → about 30 fps)**; if the game's main thread sets the pace, the gain is nil. Both are estimates until a drive measures them; on the start screen submit ahead starts, renders and quits cleanly.
 
+The wait for the game's lists to be translated moved off the game's thread too (`50a7f84`). Same spot, standing still for 2 minutes after loading, back to back, 4 minutes each:
+
+| | Wait on the game's thread (`LARP_SUBMIT_AHEAD_WAIT=title`) | Wait on `larp-submit-ahead` (default) | Change |
+| --- | --- | --- | --- |
+| Frame rate, median (range of its log lines) | 32.7 fps (32.1–33.3) | 34.5 fps (33.6–35.9) | **+5.5%** |
+| Frame time, mean | 30.6 ms | 28.9 ms | −1.65 ms |
+| Draws a frame | 4,398 | 4,251 | −3.3% |
+| Game's thread, taking the lists / waiting at present | 1.02 / 1.08 ms | 0.07 / 1.95 ms | |
+
+The second run drew 3.5% more; if frame time followed draws one for one, the gain would be +2%, so it lies between +2% and +5.5%. The game's present now waits longer for the submit thread (1.95 ms), which is where the next gain is.
+
 Without submit ahead the frame rate did not move: it was set by the game's own main thread (100% of one core running game code) and the GPU. What changed was how often a frame comes late.
 
 ## What changes
@@ -29,7 +40,7 @@ Without submit ahead the frame rate did not move: it was set by the game's own m
 | --- | --- | --- |
 | Game threads | The CPU's best core complex (largest L3), e.g. processors 0–15 | Same |
 | Whiskey's frame threads: the 8 list translators, relay, pacer, texture workers | Same cores as the game | The other complex(es) of the same core type, e.g. 16–31 |
-| Preparing each submission for the card (title memory copies, refreshes, its lists) | On the game's thread that submits, about 15 ms of its frame in the world | On a Whiskey thread (`larp-submit-ahead`) while the game goes on: same order, same work |
+| Preparing each submission for the card (title memory copies, refreshes, its lists) | On the game's thread that submits, about 15 ms of its frame in the world | On a Whiskey thread (`larp-submit-ahead`) while the game goes on, including the wait for its lists' translation: same order, same work |
 | In-world pipeline compiles and storage decompression | Any core, or E-cores on hybrid CPUs | Whiskey's cores |
 | Driver's background shader threads ("D3D Background Thread") | Any idle processor, including the other half of a core the game is using | Whiskey's cores; Windows still picks the idlest one |
 | Pipelines compiled at once in game | Up to 3, at below-normal priority | Every steady worker, at normal priority, when Whiskey has its own cores |
@@ -44,6 +55,7 @@ The changes, one commit each:
 3. **Driver background threads** (`d97f18a`): the D3D12 runtime's shader-compile threads are bound to Whiskey's cores instead of landing next to the game's threads.
 4. **Submit ahead** (`d04f696`): the game's `ExecuteCommandLists` returns as soon as its lists are handed over, and a Whiskey thread prepares and submits them in the same order. Fences still signal only after the work has run, and the game's present waits until everything queued before it has been sent. Upstream has this switch (`LARP_SUBMIT_AHEAD`), off; here it is on.
 5. **Submit-path timer** (`1dac2d0`): the stage times above, in every build, for about 20 clock reads per submission.
+6. **Translation wait on the submit thread** (`50a7f84`): when every list of a submission was recorded for deferred translation, the game's thread only closes them and hands them over; `larp-submit-ahead` waits for their translation, then submits them, in the same order. Mixed submissions keep the old path.
 
 ## Who benefits
 
@@ -74,6 +86,7 @@ On 6 + 6 alike, no single complex holds the 14 processors the console gives the 
 | `LARP_PIPELINE_WORKERS` | Number of compile workers | From installed and free RAM |
 | `LARP_IN_WORLD_PIPELINE_WORKERS` | Compiles at once in game | All steady workers when split |
 | `LARP_SUBMIT_AHEAD` | `0` prepares submissions on the game's thread, as in 0.1.1 | On |
+| `LARP_SUBMIT_AHEAD_WAIT` | `title` waits for the lists' translation on the game's thread, as before `50a7f84` | On `larp-submit-ahead` |
 
 For comparison, `LARP_CORES=fast` puts the threads where 0.1.1 does, and `LARP_SUBMIT_AHEAD=0` prepares submissions where 0.1.1 does.
 
