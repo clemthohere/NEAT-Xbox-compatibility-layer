@@ -1,4 +1,5 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT` (on by default where the PC has GPU upload heaps,
+//! `=0` to feed the heap through the copy queue; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
@@ -59,14 +60,26 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// `LARP_HEAP_DIRECT` (on by default, `=0` off): whether the fed heap is
+/// requested in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts
+/// without GPU upload heaps fall back to the copy queue regardless. With
+/// `LARP_REBAR_FAST_PATH` set and this unset, that profile decides, as
+/// before. Read once.
+///
+/// On by default: in a same-build A/B (4K, frame generation, a quiet
+/// street) it took the submit thread's work a frame from 10.8 to 8.5 ms and
+/// the graphics queue's waits for the copy queue to about none, with each
+/// submission seeing the bytes the queued copy would have given it.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::explicit_bool_env("LARP_HEAP_DIRECT")
-            .unwrap_or_else(|| crate::rebar_fast_path().heap_direct)
+        crate::explicit_bool_env("LARP_HEAP_DIRECT").unwrap_or_else(|| {
+            if std::env::var_os("LARP_REBAR_FAST_PATH").is_some() {
+                crate::rebar_fast_path().heap_direct
+            } else {
+                true
+            }
+        })
     })
 }
 
