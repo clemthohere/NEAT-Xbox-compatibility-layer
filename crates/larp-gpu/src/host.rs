@@ -420,6 +420,23 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
+/// Whether the layer's copies up ([`Host::copy_send`]) go to the graphics
+/// queue rather than the copy queue: unless `LARP_COPIES_ON_GRAPHICS=0`.
+/// On the copy queue the graphics queue waits for them at each submission
+/// (`behind_copies`), and the copy queue waits for the graphics queue's
+/// heap scatter and tile mappings ahead of them: in play that stood the
+/// graphics queue still 3.0 ms a frame (7.5 waits a frame, 0.4 ms each,
+/// most for copies sent ms before). On the graphics queue they run in its
+/// own order (about 1.7 MB a frame), with no wait between queues.
+fn copies_on_graphics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::explicit_bool_env("LARP_COPIES_ON_GRAPHICS").unwrap_or(true);
+        tracing::info!(on, "copies up: on the graphics queue (LARP_COPIES_ON_GRAPHICS=0: on the copy queue)");
+        on
+    })
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -4016,6 +4033,10 @@ impl HeapScatter {
     /// Under the submission lock. Preserve last-writer-wins across drains
     /// when the earlier one went to graphics and this one uses the copy queue.
     fn before_heap_copy(&self, host: &Host) {
+        // The copies go to the graphics queue, behind the scatter already.
+        if copies_on_graphics() {
+            return;
+        }
         let value = self.sent.load(Ordering::Relaxed);
         if value <= self.waited.load(Ordering::Relaxed) {
             return;
@@ -8344,6 +8365,10 @@ impl Host {
         if plan.is_empty() {
             return;
         }
+        if copies_on_graphics() {
+            self.copy_send_graphics(number, copies, &plan);
+            return;
+        }
         let Some((lease, list)) = self.copy_list() else {
             fail(format_args!("no list for the copy queue"));
         };
@@ -8376,15 +8401,80 @@ impl Host {
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
+    /// [`Host::copy_send`] with [`copies_on_graphics`]: the same copies,
+    /// in the same plan, in a list of the graphics queue's sent to it now.
+    /// Whatever the graphics queue is sent later runs behind them in its own
+    /// order, with no wait on another queue's fence; [`Host::copy_fence`]
+    /// is signalled on the graphics queue ([`Host::signal_copies`]), so a
+    /// compute queue submission still goes behind them. The list is kept as
+    /// the layer's other sends' lists are, until submission `number` has
+    /// finished.
+    fn copy_send_graphics<R: std::borrow::Borrow<ID3D12Resource>>(
+        &self,
+        number: u64,
+        copies: &[CopyUp<R>],
+        plan: &copy_stream::Plan,
+    ) {
+        let upload = |index: usize| copies[index].upload();
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no graphics queue list for the copies"));
+        };
+        // Behind every compute flight in the air, as the copy queue's
+        // copies were behind nothing of it; marked for the compute queue.
+        self.graphics_send(crate::queues::SEND_COPIES, |_| true);
+        crate::cardzones::layer(&list, true, "layer: copies up on the graphics queue");
+        let mut counts = [0; 2 * COPY_CLASSES];
+        // SAFETY: the list's last submission finished; the caller keeps the
+        // source and destination buffers alive until this one finishes.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                // What shaders of submissions before wrote, first.
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                }]);
+                plan.emit(upload, |index, at, offset, len| {
+                    let copy = &copies[index];
+                    list.CopyBufferRegion(copy.to.borrow(), at, copy.from.borrow(), offset, len);
+                    counts[2 * copy.class as usize] += 1;
+                    counts[2 * copy.class as usize + 1] += len;
+                });
+                crate::cardzones::layer_close(&list);
+                list.Close()?;
+                crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some((*list).clone())]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copies could not be sent on the graphics queue ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+        for (counter, count) in COPY_COUNTS.iter().zip(counts) {
+            if count != 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
     /// work so [`Host::copy_queue`] can advance and signal concurrently with
-    /// CPU submission preparation. Called under the submission lock, as
-    /// [`Host::copy_send`] is.
+    /// CPU submission preparation (on the graphics queue, behind its
+    /// copies, with [`copies_on_graphics`]). Called under the submission
+    /// lock, as [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            let queue = if copies_on_graphics() { &self.queues[crate::queues::GRAPHICS] } else { &self.copy_queue };
+            // SAFETY: our queue and the copies' fence.
+            if let Err(e) = unsafe { queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
@@ -8410,6 +8500,10 @@ impl Host {
         }
         waited.covered[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        // The copies ran on this queue, ahead of what it is sent next.
+        if queue == crate::queues::GRAPHICS && copies_on_graphics() {
+            return;
+        }
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
             return;
@@ -10653,6 +10747,10 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles<R: std::borrow::Borrow<ID3D12Resource>>(&self, copies: &[CopyUp<R>]) {
+        // The copies go to the graphics queue, behind the mappings already.
+        if copies_on_graphics() {
+            return;
+        }
         let sent = self.tiles_sent.load(Ordering::Relaxed);
         let value = if queue_ranges() {
             let fences = self.geometry_fences.lock().unwrap_or_else(|e| e.into_inner());
