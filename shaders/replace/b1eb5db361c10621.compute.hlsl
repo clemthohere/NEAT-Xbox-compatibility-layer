@@ -108,6 +108,15 @@
 // three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
 // stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
 // fully lit one at 62/63, beside constant tiles at 0 and 255.
+// Departure from the console code (fresh pixels): the lanes of the eight reads (their tile's value at +0xa0 above
+// 10, their own class 0: a pixel with no history yet) store the mean of the nine values, not their sum. Each value
+// is a weighted mean of tap visibilities (0x2200, v5 = v7: the weighted sum over the sum of weights), so the sum
+// runs to 9, and the console's store, round(63 sqrt(sum)) with no clamp, puts anything above 1 into the class bits.
+// Here the store snaps it to 63: every pixel of the tile fully lit unless its whole neighbourhood is dark. In a
+// recording of a moving cutscene at `rt_local_shadows` high, 81% of those pixels stored 63 (6.7% of the other
+// pixels of the same tiles), from traced values averaging 0.42: tiles with no history, which a moving character or
+// camera makes every frame, came out as bright 16x16 screen-pixel squares among the shadowed ones (walls, clothes).
+// The mean of the nine at +-2 is the blur the path's wide-penumbra test asks for, in the value's own range.
 float shadow_atlas_q(float v)
 {
     float s = 63.0f * v;
@@ -1566,7 +1575,8 @@ void comp_main()
         _5309 = xch[_5305];
     }
     float _5347 = asfloat(_5309) + asfloat(_5303);
-    uint _5349 = _4913 ? asuint(_5347) : _4852;
+    // The mean of the nine, not their sum (header, "Departure ... fresh pixels").
+    uint _5349 = _4913 ? asuint(_5347 * (1.0f / 9.0f)) : _4852;
     float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
     uint _5377 = ((_1102 ? uint(asfloat(_1102 ? asuint(shadow_atlas_q(asfloat(_1102 ? asuint((asfloat(_5349))) : _5303))) : _5303)) : _5303) << 2u) | (_1102 ? ((3u < _5369) ? 3u : _5369) : _5349);

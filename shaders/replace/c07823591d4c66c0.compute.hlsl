@@ -110,6 +110,12 @@
 // three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
 // stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
 // fully lit one at 62/63, beside constant tiles at 0 and 255.
+// Departure from the console code (fresh pixels): the lanes of the eight reads (their tile's value at +0xa0 above
+// 10, their own class 0: a pixel with no history yet) store the mean of the nine values, not their sum. Each value
+// is a weighted mean of tap visibilities (v5 = the weighted sum over the sum of weights), so the sum runs to 9, and
+// the console's store, round(63 sqrt(sum)) with no clamp, puts anything above 1 into the class bits. Here the store
+// snaps it to 63: every pixel of the tile fully lit unless its whole neighbourhood is dark. As in b1eb5db361c10621,
+// whose header gives the measurement: tiles with no history came out as bright 16x16 screen-pixel squares.
 float shadow_atlas_q(float v)
 {
     float s = 63.0f * v;
@@ -1570,7 +1576,8 @@ void comp_main()
         _5311 = xch[_5307];
     }
     float _5349 = asfloat(_5311) + asfloat(_5305);
-    uint _5351 = _4915 ? asuint(_5349) : _4854;
+    // The mean of the nine, not their sum (header, "Departure ... fresh pixels").
+    uint _5351 = _4915 ? asuint(_5349 * (1.0f / 9.0f)) : _4854;
     float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
     uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(shadow_atlas_q(asfloat(_1103 ? asuint((asfloat(_5351))) : _5305))) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
