@@ -3796,9 +3796,7 @@ void comp_main()
                             float rq_tmax = asfloat(_11034);
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
-#if FACING_FAST || FACING_VALIDATE
-                                // Facing walk site 24 (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not
-                                // answer (and on every lane in the validate build, which keeps its results and counts the differences).
+                                // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
                                 // F is read only as X > F and B < F on a hit or a capped lane, and as 0 > F on the others; X = 0.001 + cb +448.w (_13295).
                                 bool cap_ok4 = _1170 >= 65535u;
                                 uint xs4 = asuint(asfloat(table_lists.Load<uint>((_722 >> 2u) * 4 + 0)));
@@ -3811,7 +3809,6 @@ void comp_main()
                                 }
                                 if (facing_walks(true, ff4))
                                 {
-#endif
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
                                 rq4.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -3861,7 +3858,6 @@ void comp_main()
                                     _11043 = 1u;
                                     _11035 = asuint(rq4.CommittedRayT());
                                 }
-#if FACING_FAST || FACING_VALIDATE
                                 }
                                 else
                                 {
@@ -3873,10 +3869,6 @@ void comp_main()
                                         _11035 = asuint(ff4.t);
                                     }
                                 }
-#if FACING_VALIDATE
-                                facing_count(24u, cap_ok4, ff4, !cap_ok4, 4294967295u == _11079, 0u != _11043, asfloat(_11035), _11037, 0u, x4);
-#endif
-#endif
                             }
                         }
                         _18840 = false;
@@ -4122,9 +4114,7 @@ void comp_main()
                                 float rq_tmax = asfloat(_13485);
                                 if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
-#if FACING_FAST || FACING_VALIDATE
-                                    // Facing walk site 25 (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not
-                                    // answer (and on every lane in the validate build, which keeps its results and counts the differences).
+                                    // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
                                     // F is read only as X > F and B < F on a hit or a capped lane, and as 0 > F on the others; X = cb +448.w + asfloat(_10867) (_15675).
                                     bool cap_ok5 = _1170 >= 65535u;
                                     uint xs5 = asuint(asfloat(table_lists.Load<uint>((_722 >> 2u) * 4 + 0)));
@@ -4137,7 +4127,6 @@ void comp_main()
                                     }
                                     if (facing_walks(true, ff5))
                                     {
-#endif
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
                                     rq5.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -4186,7 +4175,6 @@ void comp_main()
                                         _13494 = 1u;
                                         _13486 = asuint(rq5.CommittedRayT());
                                     }
-#if FACING_FAST || FACING_VALIDATE
                                     }
                                     else
                                     {
@@ -4198,10 +4186,6 @@ void comp_main()
                                             _13486 = asuint(ff5.t);
                                         }
                                     }
-#if FACING_VALIDATE
-                                    facing_count(25u, cap_ok5, ff5, !cap_ok5, 4294967295u == _13528, 0u != _13494, asfloat(_13486), _13488, 0u, x5);
-#endif
-#endif
                                 }
                             }
                             _18842 = false;

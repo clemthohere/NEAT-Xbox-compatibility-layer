@@ -5307,9 +5307,7 @@ void comp_main()
                                         float rq_tmax = asfloat(_14579);
                                         if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                         {
-#if FACING_FAST || FACING_VALIDATE
-                                            // Facing walk site 0 (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not
-                                            // answer (and on every lane in the validate build, which keeps its results and counts the differences).
+                                            // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
                                             // F is read only as X > F and B < F, on a hit or a capped lane; X = table row +720 .x + _13093 (_17289).
                                             bool cap_ok3 = _1177 >= 65535u;
                                             uint xs3 = asuint(asfloat(table_lists.Load<uint>((_749 >> 2u) * 4 + 0)));
@@ -5322,7 +5320,6 @@ void comp_main()
                                             }
                                             if (facing_walks(true, ff3))
                                             {
-#endif
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -5359,7 +5356,6 @@ void comp_main()
                                                 rq3_hit = true;
                                                 rq3_t = rq.CommittedRayT();
                                             }
-#if FACING_FAST || FACING_VALIDATE
                                             }
                                             else
                                             {
@@ -5367,10 +5363,6 @@ void comp_main()
                                                 rq3_hit = ff3.hit;
                                                 rq3_t = ff3.t;
                                             }
-#if FACING_VALIDATE
-                                            facing_count(0u, cap_ok3, ff3, !cap_ok3, (_1177 <= rq3_n), rq3_hit, rq3_t, _14581, rq3_n, x3);
-#endif
-#endif
                                         }
                                         // At X: the committed t or t max, the nearest front t, the iteration count (the loop's), the triangle pointer
                                         // (1 on a hit); the translator's cap flag as it came in.

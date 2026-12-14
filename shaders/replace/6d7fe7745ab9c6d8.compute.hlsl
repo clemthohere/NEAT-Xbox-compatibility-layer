@@ -11254,9 +11254,7 @@ void comp_main()
                                                 float rq_tmax = asfloat(_26379);
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
-#if FACING_FAST || FACING_VALIDATE
-                                                    // Facing walk site 4 (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not
-                                                    // answer (and on every lane in the validate build, which keeps its results and counts the differences).
+                                                    // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
                                                     // F is read only as X > F and B < F, on a hit or a capped lane; X = cb row 45 .x + _25048 (_28304).
                                                     bool cap_ok7 = _1013 >= 65535u;
                                                     float x7 = asfloat(asuint(cbv_row(cb_204_4128, cbo_204_4128, 45u)).x) + _25048;
@@ -11267,7 +11265,6 @@ void comp_main()
                                                     }
                                                     if (facing_walks(true, ff7))
                                                     {
-#endif
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                     rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -11299,7 +11296,6 @@ void comp_main()
                                                         rq7_hit = true;
                                                         rq7_t = rq.CommittedRayT();
                                                     }
-#if FACING_FAST || FACING_VALIDATE
                                                     }
                                                     else
                                                     {
@@ -11307,10 +11303,6 @@ void comp_main()
                                                         rq7_hit = ff7.hit;
                                                         rq7_t = ff7.t;
                                                     }
-#if FACING_VALIDATE
-                                                    facing_count(4u, cap_ok7, ff7, !cap_ok7, _26731 == 4294967295u, rq7_hit, rq7_t, _26381, _26378, x7);
-#endif
-#endif
                                                 }
                                             }
                                             _26392 = _768;  // walk state, not read (dead in the compiled program)

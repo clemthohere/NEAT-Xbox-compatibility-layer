@@ -371,24 +371,6 @@ impl Replacements {
     }
 }
 
-/// `LARP_RT_FACING`: which build of the facing walks' programs runs
-/// (`shaders/replace/facing_walk.hlsli`): unset or `1`, the two opaque queries (the folder's
-/// own files); `0`, the walks as before (`facing0/`); `validate`, both, with the walk's
-/// results kept and the differences counted (`facingv/`, reported by `rt::facing_report`).
-fn facing_variant() -> Option<&'static str> {
-    static VARIANT: OnceLock<Option<&'static str>> = OnceLock::new();
-    *VARIANT.get_or_init(|| match std::env::var("LARP_RT_FACING").ok().as_deref().map(str::trim) {
-        Some("0") => Some("facing0"),
-        Some("validate") => Some("facingv"),
-        _ => None,
-    })
-}
-
-/// Whether the facing walks' validate build runs (`LARP_RT_FACING=validate`).
-pub(crate) fn facing_validate() -> bool {
-    facing_variant() == Some("facingv")
-}
-
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
@@ -436,22 +418,11 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
-    let facing = facing_variant();
-    if let Some(variant) = facing {
-        tracing::info!(variant, "shader replacements: the facing walks' programs from {variant}/ where it has them (LARP_RT_FACING)");
-    }
     for path in paths {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
             tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
             continue;
         }
-        // The facing walks' programs come in three builds (`facing_walk.hlsli`): the folder's
-        // own (two opaque queries), `facing0/` (the walks as before) and `facingv/` (both,
-        // counted); the sidecars beside the folder's own file serve all three.
-        let path = match facing.zip(path.file_name()).map(|(v, name)| dir.join(v).join(name)) {
-            Some(variant) if variant.is_file() => variant,
-            _ => path,
-        };
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -1253,14 +1224,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     });
     if !binds_tables {
         with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_TABLES);
-    }
-    // A replacement that counts into `u<SLOT_RT_COUNTS> space1` (the facing walks' validate
-    // build, `facing_walk.hlsli`) has the counters bound, as one that reads positions does.
-    let counts = file.bindings.iter().any(|b| {
-        b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(SLOT_RT_COUNTS))
-    });
-    if counts && !with.root_uavs.contains(&SLOT_RT_COUNTS) {
-        with.root_uavs.push(SLOT_RT_COUNTS);
     }
     for &(b_reg, table_slot, entry) in &file.cbvs {
         if !with.root_cbvs.contains(&b_reg) {
