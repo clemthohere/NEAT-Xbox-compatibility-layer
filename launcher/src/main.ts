@@ -94,7 +94,6 @@ const TITLE_CASE: Values = {
   borderless: 'Borderless',
   windowed: 'Windowed',
   dlss: 'DLSS',
-  fsr: 'FSR',
   xess: 'XeSS',
   rcas: 'RCAS',
   cas: 'CAS',
@@ -254,12 +253,8 @@ function isIntelGpu(): boolean {
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr'
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  if (gen !== 'xess' || isIntelGpu()) return segmentedTitleControls.frame_generation
+  const reason = 'Intel XeSS Frame Generation runs at 2× on NVIDIA GPUs.'
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
@@ -327,25 +322,16 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
+    if (up === 'off' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
   }
-  if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).' }
-    }
-    const sharp = settingValue('upscaler_sharpening')
-    if (sharp === 'off') {
-      return { disabled: true, offHint: 'Turn on Upscaler Sharpening above to choose RCAS or CAS.' }
-    }
-  }
   if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
+    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS or XeSS.' }
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
+    if (gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
   return { disabled: false }
 }
@@ -548,7 +534,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  if (key === 'frame_generator' && nextValue === 'xess' && !isIntelGpu()) {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -1152,7 +1138,7 @@ function renderMfgBannerOnPlay(): string {
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
   const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
+  const usingDlssFg = fgActive && genVal !== 'xess'
 
   if (!stack.checked) return ''
 
@@ -1193,7 +1179,7 @@ function renderMfgBannerOnPlay(): string {
         <span class="dot warn"></span>
         <span>
           <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.</span>
+          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40).</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
@@ -1268,10 +1254,8 @@ function renderQuickGraphicsInner(): string {
       ${row(
         'Frame generation',
         !fgOff && gen === 'xess' && !isIntelGpu()
-          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
-          : !fgOff && gen === 'fsr'
-            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : 'Inserts generated frames between rendered ones.',
+          ? 'Intel XeSS runs at 2× on NVIDIA GPUs.'
+          : 'Inserts generated frames between rendered ones.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1643,11 +1627,8 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            <strong>Recommended Setup:</strong> Enable <strong>FSR Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on AMD and Intel GPUs.
+            <strong>NVIDIA only:</strong> Get27 supports NVIDIA GeForce RTX GPUs. DLSS needs one; Intel XeSS also runs on other GPUs.
           </p>
-        </div>
-        <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply FSR 2× Setup</button>
         </div>
       </div>`
   }
@@ -1658,7 +1639,7 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex.
         </p>
       </div>
       <div class="callout-actions">
@@ -3014,6 +2995,19 @@ async function refreshReady(): Promise<void> {
   }
 }
 
+/** FSR is no longer offered: a saved FSR choice moves to DLSS, so every saved choice stays visible. */
+function migrateRemovedChoices(): void {
+  const moved: string[] = []
+  for (const [key, label] of [['upscaler', 'Upscaler'], ['frame_generator', 'Frame generator']] as const) {
+    if (values[key] === 'fsr') {
+      values[key] = 'dlss'
+      pendingSettingWrites[key] = 'dlss'
+      moved.push(label)
+    }
+  }
+  if (moved.length) void flushSettingWrites(`${moved.join(' and ')}: DLSS`)
+}
+
 async function refreshSettings(report = false): Promise<void> {
   if (savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
   const request = ++settingsRequest
@@ -3022,6 +3016,7 @@ async function refreshSettings(report = false): Promise<void> {
     if (request !== settingsRequest) return
     const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
     values = snapshot
+    migrateRemovedChoices()
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
       else if (tab === 'Settings') refreshSettingsViewPreservingFocus()
@@ -3297,8 +3292,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 function applyBestPreset(): void {
-  const nvidia = isNvidiaGpu()
-  if (nvidia) {
+  if (isNvidiaGpu()) {
     config.launch.useMfgUnlocker = true
     void saveConfig('MFG-Unlocker: On').catch(() => undefined)
     pendingSettingWrites.upscaler = 'dlss'
@@ -3312,16 +3306,6 @@ function applyBestPreset(): void {
     values.frame_generator = 'dlss'
     values.reflex = 'on'
     void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
-  } else {
-    pendingSettingWrites.upscaler = 'fsr'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'fsr'
-    values.upscaler = 'fsr'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'fsr'
-    void flushSettingWrites('FSR Quality + FSR FG 2×')
   }
   refreshSettingsViewPreservingFocus()
 }
@@ -3382,7 +3366,8 @@ async function resetActiveSettingsTab(): Promise<void> {
     launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
-    launchChanged = resetKeys(upscalingTabFields)
+    // the sharpener choice is no longer shown, but a reset still puts it back to its default
+    launchChanged = resetKeys([...upscalingTabFields, 'upscaler_sharpener'])
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
     const allAdv = [
@@ -3470,8 +3455,6 @@ async function applySetupFix(id: string): Promise<boolean> {
         }
       }
       setupResults[id] = 'Recommended settings applied.'
-    } else if (id === 'gpu') {
-      await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
@@ -3487,7 +3470,7 @@ async function applySetupFix(id: string): Promise<boolean> {
 }
 
 async function applyAllSetupFixes(): Promise<void> {
-  // Links (AMD notice, driver page) are not fixes: leave them to their buttons.
+  // The driver link is not a fix: leave it to its button.
   const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
   for (const check of fixable) await applySetupFix(check.id)
   await refreshSetup()

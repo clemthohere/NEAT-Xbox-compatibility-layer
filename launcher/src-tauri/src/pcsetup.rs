@@ -355,14 +355,7 @@ fn check_gpu(facts: &Facts) -> Check {
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
     match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
-        0x1002 => Check::new(
-            "gpu",
-            title,
-            Status::Warn,
-            format!("{vram}. Whiskey is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build."),
-        )
-        .fix("Open LarpCity releases", false, false),
-        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Whiskey is tuned and tested on NVIDIA only.")),
+        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Get27 supports NVIDIA GPUs only.")),
     }
 }
 

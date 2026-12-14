@@ -183,35 +183,9 @@ const PACKAGES: &[Package] = &[
         ],
     },
     Package {
-        id: "fsr",
-        title: "AMD FidelityFX 2.4.0",
-        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
-        folder: "fsr",
-        source: Source::Files {
-            base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
-        },
-        members: &[
-            Member::new(
-                "amd_fidelityfx_loader_dx12.dll",
-                "",
-                "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb",
-            ),
-            Member::new(
-                "amd_fidelityfx_upscaler_dx12.dll",
-                "",
-                "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
-            ),
-            Member::new(
-                "amd_fidelityfx_framegeneration_dx12.dll",
-                "",
-                "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
-            ),
-        ],
-    },
-    Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
-        detail: "XeSS Super Resolution and Frame Generation + XeLL (2× on NVIDIA/AMD, 2×–4× on Intel Arc).",
+        detail: "XeSS Super Resolution and Frame Generation + XeLL (2× on NVIDIA GPUs).",
         folder: "xess",
         source: Source::Archive {
             url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
