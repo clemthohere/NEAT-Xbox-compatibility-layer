@@ -242,6 +242,22 @@ pub fn check() -> Result<UpdateInfo> {
     let response = request
         .send()
         .with_context(|| format!("Checking {name} for Whiskey updates"))?;
+    // A fork with no release yet: nothing to update to.
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(UpdateInfo {
+            signed_digest: None,
+            current_version: CURRENT_VERSION.to_owned(),
+            latest_version: CURRENT_VERSION.to_owned(),
+            update_available: false,
+            release_name: "No release yet".to_owned(),
+            release_url: format!("https://github.com/{REPO}"),
+            notes: String::new(),
+            asset_url: None,
+            asset_size: None,
+            checksums_url: None,
+            source: name.to_owned(),
+        });
+    }
     ensure!(
         response.status().is_success(),
         "{name} returned HTTP {}",

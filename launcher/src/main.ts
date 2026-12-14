@@ -3747,6 +3747,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'spotify-radio':
       await invoke<void>('open_link', { name: 'spotify-radio' })
       break
+    case 'fork-github':
+      await invoke<void>('open_link', { name: 'fork-github' })
+      break
     case 'check-update':
       await checkForUpdates(true)
       break
@@ -4402,8 +4405,8 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <p class="foundation-credit">
-              <span class="creator-tag">creator @frizzynero on X</span>
-              credit goes to Skuza and Vodka for the foundation
+              <button type="button" class="creator-tag" data-action="fork-github" title="Open Whiskey-multithread on GitHub">Whiskey-multithread on GitHub ↗</button>
+              based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation
             </p>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub)">
               <span class="rail-update-ver"></span>

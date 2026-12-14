@@ -246,6 +246,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("spotify-radio", "https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("fork-github", "https://github.com/clemthohere/whiskey-multithread"),
 ];
 
 /// The folder `whiskey.exe` runs from (its runtimes, the MFG ini), or the
