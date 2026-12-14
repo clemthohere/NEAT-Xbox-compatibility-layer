@@ -32,6 +32,17 @@ The wait for the game's lists to be translated moved off the game's thread too (
 
 The second run drew 3.5% more; if frame time followed draws one for one, the gain would be +2%, so it lies between +2% and +5.5%. The game's present now waits longer for the submit thread (1.95 ms), which is where the next gain is.
 
+The game's graphics heap is now written straight into video memory where the PC supports it, instead of being copied there on the copy queue before each submission (`adf6069`). Same exe, the switch alone changed, back to back, 4 minutes each over the same quiet then busy street:
+
+| | Copy queue (`LARP_HEAP_DIRECT=0`) | Written in place (default) | Change |
+| --- | --- | --- | --- |
+| Submit thread's work a frame, quiet street (about 5,300 draws) | 13.3 ms | 10.3 ms | **−22%** |
+| Submit thread's work a frame, busy street (about 8,600 draws) | 17.3 ms | 10.8 ms | **−38%** |
+| Of it, small sends (quiet / busy) | 3.1 / 4.9 ms | 1.5 / 1.6 ms | |
+| Frame rate, mean (quiet / busy) | 32.4 / 28.8 fps | 32.2 / 29.2 fps | Same |
+
+The frame rate stays because the card is now the limit. Its timestamps show it busy 89 to 92% of the frame, counting a 2.6 ms stretch at every present that the layer's timers do not cover (most likely frame generation). Of the rest, up to 1 ms is the game's thread not having submitted yet, about 1 ms is Whiskey preparing a submission the game has made, and well under 1 ms is waiting for the copy queue. The lighter submit thread leaves more of Whiskey's cores free, which matters most where the CPU, not the card, sets the pace.
+
 Without submit ahead the frame rate did not move: it was set by the game's own main thread (100% of one core running game code) and the GPU. What changed was how often a frame comes late.
 
 ## What changes
@@ -47,6 +58,7 @@ Without submit ahead the frame rate did not move: it was set by the game's own m
 | Compile workers by installed RAM (≤16 / 24 / 32 / 64 GB) | 4 / 6 / 8 / 16 | 6 / 8 / 12 / 20, capped by free RAM at launch and throttled live when Windows runs low (now also in game) |
 | Where the frame's time goes | Only with a profiler build | A log line every 5 s: ms a frame in each stage of the submit path, the game's present and its frame wait |
 | F9 overlay | Busiest thread's load | Also its name |
+| The game's graphics heap | Copied into video memory on the copy queue ahead of each submission, which waits for the copy | Written straight into video memory where the PC has GPU upload heaps (Windows 11 24H2 or later with Resizable BAR); the copy queue elsewhere |
 | Ray tracing programs that sort a ray's front and back faces (18: the V-buffer rays, the gathers, the screen probes) | Every surface the ray crosses goes back to the shader, which keeps the nearest front face and commits the back faces | Two opaque ray queries the RTX hardware runs whole; the original walk only for the rays they cannot settle exactly |
 
 The changes, one commit each:
@@ -58,6 +70,8 @@ The changes, one commit each:
 5. **Submit-path timer** (`1dac2d0`): the stage times above, in every build, for about 20 clock reads per submission.
 6. **Translation wait on the submit thread** (`50a7f84`): when every list of a submission was recorded for deferred translation, the game's thread only closes them and hands them over; `larp-submit-ahead` waits for their translation, then submits them, in the same order. Mixed submissions keep the old path.
 7. **Ray tracing facing walks** (`1805346`, `9a8858e`, `1d3b8cb`; `shaders/replace/facing_walk.hlsli`): 18 of the game's ray tracing programs walked their structure with every triangle non-opaque, so each surface a ray crossed went back to the shader to be sorted into front and back faces. They now ask the hardware two opaque questions: the nearest back face (front faces culled), then the nearest front face before it (back faces culled). The rays those two cannot settle exactly still run the original walk: rays that meet two-sided objects (culling is off for them) and rays with a front face at or just past the back face. Every ray therefore gets the walk's own result. A comparing build ran both on every ray, at the highest settings and at the base ones, and found no difference in hit, distance or front-face result; it stays in the history (`c0ec8d9`, `55eed13`). In the places measured these programs were about 1 ms of a 33–35 ms frame, and their time did not change measurably. The saving is per surface crossed, so it shows where those rays cross many surfaces.
+8. **Graphics heap written in place** (`adf6069`): upstream's `LARP_HEAP_DIRECT` is on by default. Each submission sees exactly the bytes the queued copy would have given it: a 64 KiB stripe that a submission in flight may read, or that a pending copy will still write, is copied as before. PCs without GPU upload heaps keep the copy queue.
+9. **Card timers that tell who held the card** (`db80068`, `436199f`): with `LARP_CARD_TIMES=1`, the time the card had nothing to run is split by whether the game had made its call yet, and the copy queue's line by kind of copy is logged in release builds.
 
 ## Who benefits
 
@@ -89,6 +103,7 @@ On 6 + 6 alike, no single complex holds the 14 processors the console gives the 
 | `LARP_IN_WORLD_PIPELINE_WORKERS` | Compiles at once in game | All steady workers when split |
 | `LARP_SUBMIT_AHEAD` | `0` prepares submissions on the game's thread, as in 0.1.1 | On |
 | `LARP_SUBMIT_AHEAD_WAIT` | `title` waits for the lists' translation on the game's thread, as before `50a7f84` | On `larp-submit-ahead` |
+| `LARP_HEAP_DIRECT` | `0` copies the game's graphics heap on the copy queue, as in 0.1.1 | Written in place where the PC has GPU upload heaps |
 
 For comparison, `LARP_CORES=fast` puts the threads where 0.1.1 does, and `LARP_SUBMIT_AHEAD=0` prepares submissions where 0.1.1 does.
 
