@@ -59,6 +59,33 @@
 // three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
 // stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
 // fully lit one at 62/63, beside constant tiles at 0 and 255.
+// Departure from the console code (tiles of moving shadows get N rays): when a lane's first shadow hit is on an
+// occluder that moved, the console drops the history of the wave's 8x8 tile for the frame (_17624): every pixel stores
+// class 0 and the visibility of this frame's one ray, 0 or 1. This keeps shadows from trailing, but a tile that holds a
+// moving character's shadow resets every frame and never averages. Later passes spread the flag three tiles out: around
+// a reset, and into the traced tiles beside tiles that no pass traced, where nothing clears it (a light's border, a
+// depth edge). A tile that comes in flagged (_377) reads frame 0's noise every frame, and many of its pixels have no
+// history to blend with: the history is last frame's denoised mask, class 0 where the tile had reset or had no mask.
+// Recorded noise of this pass's half-lit tiles: 0.38 in reset tiles, 0.36 in flagged ones (55% of their pixels without
+// usable history; 0.17 where all have it), 0.17 elsewhere.
+// Here, in waves with either flag, the visibility of each traced pixel is the mean of RESET_RAYS (4) rays: the
+// program's own and three more (reset_rays.hlsli), set up as trace 1 and trace 2 set up theirs but with the
+// light-sample noise of the table's next three slices at the same pixel (the program reads slice (frame / 2) mod 8 of
+// 8). Every slice draws the light point from the same distribution, so the mean estimates what the one ray does, with
+// about a quarter of its variance. In a wave that came in flagged the noise stays still from frame to frame, as the
+// console's does.
+// The first ray alone still decides the motion test and the reset, the votes that gate trace 2 (all lanes agree; an
+// occluder of class 3), the hit kind trace 2 starts with, and the hit distances the denoiser's radius comes from; the
+// classes are the program's. A pixel that neither trace reaches keeps its history, or copies or averages the lanes'
+// means as it did their rays. Because those votes look at the first ray and the mean holds only a quarter of it, a
+// pixel's average over frames can shift toward lit, by 3/4 q P: q the chance that its first ray hits the moving
+// occluder, P the chance that no lane's does. That is under 0.01 for a tile's mean, but 0.05 to 0.1 (0.19 at the limit)
+// for the darkest pixel of a tile that only a few lanes of a penumbra reach. It applies to waves that did not come in
+// flagged, where a frame without a reset keeps its one ray; 98% of this pass's recorded resets came in flagged, and
+// there every frame takes the mean.
+// Other waves run the program's code unchanged. A light whose own motion (the half at record +132, when +108 bit 22 is
+// set) passes the threshold resets all its tiles, and the global reset constant (byte +212 of the constants at table
+// +5824) resets every tile; those trace these rays too.
 float shadow_atlas_q(float v)
 {
     float s = 63.0f * v;
@@ -100,6 +127,8 @@ groupshared uint _77[640];
 
 // view_shifts (t253 space1), table_cbv and spvTextureSize come with the include.
 #include "trace_shadow_rays.hlsli"
+#define RESET_TABLES table_lists
+#include "reset_rays.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1860,6 +1889,7 @@ void comp_main()
         uint _17461;
         bool _35269;
         bool _36543;
+        ResetPixel _rx1 = (ResetPixel)0; // trace 1's set-up for the extra rays of a moving shadow (header); not traced yet
         if ((_659 <= _431) || (_650 <= _552))
         {
             _17450 = _2120;
@@ -2681,6 +2711,19 @@ void comp_main()
                     float _3319 = _3318 + _3304;
                     uint _3320 = asuint(_3319);
                     uint _3328 = asuint((((_3320 | _3307) & 2147483647u) == 0u) ? asfloat(_3320 & _3307) : max(_3319, _3306));
+                    // For the extra rays of a reset tile (header): this ray's set-up, read by nothing else.
+                    _rx1.traced = true;
+                    _rx1.pos = float3(_1152, _1163, _1156);
+                    _rx1.normal = float3(_2569, _2573, _2579);
+                    _rx1.slope = clamp(_2489, 0.0f, 1.0f) * _2500;
+                    _rx1.off_min = asfloat(_2365);
+                    _rx1.off_add = asfloat(((1u == (1u & (_739 >> 7u))) ? _1251 : (_1251 && (75.0f < _1139))) ? 1042200658u : 0u);
+                    _rx1.thick = asfloat(_2455);
+                    _rx1.back = _2458;
+                    _rx1.curve = _2126;
+                    _rx1.cls = _1244;
+                    _rx1.material = _828;
+                    _rx1.tmin_add = asfloat((6u != _822) ? asuint(_3083) : 0u);
                     uint _17343;
                     uint _17344;
                     uint _17345;
@@ -4298,6 +4341,16 @@ void comp_main()
             bool _17688 = _17687 != 0u;
             heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat(WaveReadLaneFirst(asuint(heap_RWTexture2D_float4(_17645)[uint2(_360, _361)].xxxx.x)) | (_366 & 16u)).x;
             bool _17699 = !_17688;
+            // Departure (header, "tiles of moving shadows get N rays"): the traced pixel's visibility is the mean of RESET_RAYS
+            // rays. The votes on the first ray (_17569, _17492, _17624) are done; what reads _17455 from here on takes it as this
+            // frame's visibility: stored, averaged over the quad, or blended into the history.
+            if (_17624 || _377)
+            {
+                if (_rx1.traced)
+                {
+                    _17455 = asuint(reset_mean(asfloat(_17455), _rx1, _110, _264, uint2(_458, _415), _378, 0u, _72));
+                }
+            }
             uint _30633;
             uint _30634;
             uint _30635;
@@ -7182,6 +7235,24 @@ void comp_main()
                                 _35487 = _35486;
                                 _35495 = _35494;
                                 _36658 = _36657;
+                            }
+                            // Departure (header, "tiles of moving shadows get N rays"): the same for trace 2's pixel, whose rays are
+                            // entered with trace 1's hit kind as trace 2 is. Only waves with _17624 or _377 get here.
+                            {
+                                ResetPixel _rx2;
+                                _rx2.traced = true;
+                                _rx2.pos = float3(_18476, _18466, _18481);
+                                _rx2.normal = float3(_20059, _20063, _20070);
+                                _rx2.slope = clamp(_19962, 0.0f, 1.0f) * _19952;
+                                _rx2.off_min = asfloat(_19810);
+                                _rx2.off_add = asfloat(_20020 ? 1042200658u : 0u);
+                                _rx2.thick = asfloat(_19896);
+                                _rx2.back = _19898;
+                                _rx2.curve = _19609;
+                                _rx2.cls = _18593;
+                                _rx2.material = _18059;
+                                _rx2.tmin_add = asfloat(_20586 ? asuint(_20578) : 0u);
+                                _35495 = asuint(reset_mean(asfloat(_35495), _rx2, _110, _264, uint2(_17727, _17832), _378, _17453, _72));
                             }
                             _35464 = _35463;
                             _35472 = _35471;
