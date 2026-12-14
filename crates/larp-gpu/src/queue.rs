@@ -339,6 +339,20 @@ pub(crate) struct Ahead {
 // which drains `submitahead` first.
 unsafe impl Send for Ahead {}
 
+/// A submission whose lists' calls are written down, on `larp-submit-ahead`
+/// (`crate::submitahead::push_written`): its lists of ours once translated,
+/// taken and run as [`submit_cut`] takes and runs them, in the order of the
+/// title's calls.
+pub(crate) fn run_written(this: usize, closed: crate::list::ThinClosed) {
+    let (lists, translated) = crate::list::thin_finish_written(closed);
+    let this = this as This;
+    let ahead = Ahead::take(this, &lists);
+    crate::dlssfg::submitted(&lists);
+    // Their recordings may go now: the lists of ours are taken.
+    drop(translated);
+    ahead.run();
+}
+
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
@@ -801,6 +815,19 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
+            // With submit ahead, the wait for their translation goes to
+            // `larp-submit-ahead` too, when every list's calls are written
+            // down (diagnostics builds note the lists here, so they wait).
+            #[cfg(not(feature = "diagnostics"))]
+            if !this.is_null() && crate::submitahead::on() && crate::submitahead::waits_for_translation() {
+                let began = std::time::Instant::now();
+                if let Some(closed) = crate::list::thin_close_written(lists) {
+                    larp_tracy::title_thread_name("title: submits");
+                    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                    crate::submitahead::push_written(this as usize, closed, began);
+                    return;
+                }
+            }
             made = crate::list::thin_submitted(lists);
             &made[..]
         } else {

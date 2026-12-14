@@ -1082,20 +1082,46 @@ fn promote_pending(
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Thin);
+    finish(close(lists)).0
+}
+
+/// A submission's lists closed on the submitting thread ([`close`]): what
+/// [`finish`] waits for and makes the lists of ours from, there or on
+/// `larp-submit-ahead` ([`close_written`]).
+pub(crate) struct Closed {
+    t0: std::time::Instant,
+    closed_us: u64,
+    lists: usize,
+    /// In the submission's order: a list whose calls are not written down
+    /// (its own pointer), or 0 for one of ours to come.
+    out: Vec<usize>,
+    slots: Vec<Option<Arc<Recording>>>,
+    pending: Vec<Arc<Recording>>,
+    priority: Option<Submission>,
+}
+
+/// Closes a submission's lists whose calls are all written down, for
+/// [`finish_written`] on `larp-submit-ahead`; `None`, with nothing done, if
+/// any is not. Their translation may end after the title's call returns, as it may
+/// run after the call is written down: what it reads stays as it is until
+/// the list has run (the module's notes), and a list runs after its
+/// submission. Each recording is held until its list of ours is taken, so
+/// the title's reset of its list makes a new recording and a new list.
+pub(crate) fn close_written(lists: &[This]) -> Option<Closed> {
+    lists.iter().all(|&l| is_front(l)).then(|| close(lists))
+}
+
+/// The first half of [`submitted`], on the submitting thread.
+fn close(lists: &[This]) -> Closed {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let mut priority = None;
-    let mut inline_us = 0u64;
-    let mut sleep_us = 0u64;
-    let mut inline_lists = 0usize;
-    let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
+            out.push(l as usize);
             slots.push(None);
             continue;
         }
@@ -1111,11 +1137,48 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
+            out.push(0);
             slots.push(Some(recording));
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    Closed { t0: thin_t0, closed_us, lists: lists.len(), out, slots, pending, priority }
+}
+
+impl Closed {
+    /// Lists in the submission.
+    pub(crate) fn lists(&self) -> usize {
+        self.lists
+    }
+}
+
+/// The recordings of a submission closed by [`close_written`]: while held,
+/// no recording takes their lists of ours (a recording gives its list back
+/// when it goes), so the lists can be taken from them.
+pub(crate) struct Translated(#[allow(dead_code)] Vec<Arc<Recording>>);
+
+/// [`finish`] on `larp-submit-ahead`, for a submission closed by
+/// [`close_written`]: hold the [`Translated`] until the lists of ours are
+/// taken (`crate::list::detach`), as the title may have reset its lists and
+/// let their recordings go.
+pub(crate) fn finish_written(closed: Closed) -> (Vec<This>, Translated) {
+    let (lists, recordings) = finish(closed);
+    (lists, Translated(recordings))
+}
+
+/// The second half of [`submitted`]: waits until the closed lists are
+/// translated (translating those no thread has begun) and gives the
+/// submission's lists, those of ours in place of the title's, and the
+/// recordings. On `larp-submit-ahead`, the times count from its start here.
+fn finish(closed: Closed) -> (Vec<This>, Vec<Arc<Recording>>) {
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Thin);
+    let Closed { t0, closed_us, lists, out, slots, mut pending, priority } = closed;
+    let thin_t0 = if crate::submitahead::on_worker() { std::time::Instant::now() } else { t0 };
+    let threshold = trace_us();
+    let mut inline_us = 0u64;
+    let mut sleep_us = 0u64;
+    let mut inline_lists = 0usize;
+    let mut waits = 0usize;
     let incomplete = pending.len();
     if !pending.is_empty() {
         let mut run_inline = |rec: Arc<Recording>| {
@@ -1177,14 +1240,16 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         None
     };
     let mut final_out = Vec::with_capacity(out.len());
+    let mut recordings = Vec::with_capacity(slots.len());
     for (i, slot) in slots.into_iter().enumerate() {
         match slot {
-            None => final_out.push(out[i]),
+            None => final_out.push(out[i] as This),
             Some(recording) => {
                 let back = recording.back();
                 if !back.is_null() {
                     final_out.push(back);
                 }
+                recordings.push(recording);
             }
         }
     }
@@ -1193,7 +1258,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
-            lists = lists.len(),
+            lists,
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
             "deferred lists: submission time on the calling thread"
         );
@@ -1208,7 +1273,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             );
         }
     }
-    final_out
+    (final_out, recordings)
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the

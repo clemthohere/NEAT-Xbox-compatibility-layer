@@ -2981,6 +2981,21 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+pub(crate) use thin::{Closed as ThinClosed, Translated as ThinTranslated};
+
+/// A submission's lists, if their calls are all written down, closed on the
+/// title's thread; their translation is waited for on `larp-submit-ahead`
+/// ([`thin_finish_written`]).
+pub(crate) fn thin_close_written(lists: &[This]) -> Option<ThinClosed> {
+    thin::close_written(lists)
+}
+
+/// The lists of ours of a submission [`thin_close_written`] closed, once
+/// translated; hold the [`ThinTranslated`] until they are taken ([`detach`]).
+pub(crate) fn thin_finish_written(closed: ThinClosed) -> (Vec<This>, ThinTranslated) {
+    thin::finish_written(closed)
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless
