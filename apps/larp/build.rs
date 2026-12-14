@@ -104,10 +104,11 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, define: Option<&str>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(define.map(|d| ["-D", d]).into_iter().flatten())
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -147,13 +148,27 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        // The facing walks' other builds (`FACING_BUILDS`), each in its folder.
+        for (folder, _) in FACING_BUILDS {
+            let names: Vec<_> = built.iter().filter_map(|b| b.file_name()).collect();
+            let variants: Vec<PathBuf> =
+                names.iter().map(|n| out.join(folder).join(n)).filter(|p| p.is_file()).collect();
+            if !variants.is_empty() {
+                stage(&dir.join(folder), &variants);
+            }
+        }
     }
 }
+
+/// The other builds of a source that includes `facing_walk.hlsli` (LARP_RT_FACING picks one at
+/// run time, `larp-gpu` shader_replace.rs): its folder and the define it is compiled with. The
+/// source's own `.dxil` is the default build, the two opaque queries.
+const FACING_BUILDS: [(&str, &str); 2] = [("facing0", "FACING_FAST=0"), ("facingv", "FACING_VALIDATE=1")];
 
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, Option<&str>)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -167,7 +182,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt, define)| compile(&compiler, from, &to, profile, opt, define).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -236,7 +251,17 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+            jobs.push((path.as_path(), to, profile, "-O3", None));
+        }
+        if std::fs::read_to_string(path).is_ok_and(|text| text.contains("#include \"facing_walk.hlsli\"")) {
+            for (folder, define) in FACING_BUILDS {
+                let dir = out.join(folder);
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let variant = dir.join(format!("{name}.dxil"));
+                if !fresh(&variant) {
+                    jobs.push((path.as_path(), variant, profile, "-O3", Some(define)));
+                }
+            }
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -244,7 +269,7 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+                jobs.push((path.as_path(), od, profile, "-Od", None));
             }
         }
     }

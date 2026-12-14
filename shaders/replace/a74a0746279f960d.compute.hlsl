@@ -112,6 +112,8 @@
 //   barycentrics [I: the hit's material and surface point for the probe's gather].
 // - Site 3: only whether a triangle was committed and its t, with the front-face t the body kept.
 
+#include "facing_walk.hlsli"
+
 static uint _491;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -3108,6 +3110,94 @@ void comp_main()
                     float _3608 = asfloat(_3530);
                     float _3609 = asfloat(_3529);
                     float _3610 = asfloat(_3528);
+#if FACING_FAST || FACING_VALIDATE
+                    bool _3640 = (((((!(isnan(_3605) || isnan(_3605))) && (!(isnan(_3606) || isnan(_3606)))) && (!(isnan(_3607) || isnan(_3607)))) && (!(isnan(_3608) || isnan(_3608)))) && (!(isnan(_3609) || isnan(_3609)))) && (!(isnan(_3610) || isnan(_3610)));
+                    // Facing walk site 8 (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they
+                    // do not answer (and on every lane in the validate build, which keeps its results and counts the differences).
+                    // F is read only as X > F and B < F, on a hit or a capped lane; X = asfloat(_2042).
+                    bool cap_ok3 = 4294967295u >= 65535u;
+                    float x3 = asfloat(_2042);
+                    FacingFast ff3 = facing_walk_needed();
+                    if (_3640 && cap_ok3)
+                    {
+                        ff3 = facing_fast(_53, float3(_3605, _3606, _3607), float3(_3608, _3609, _3610), 10000.0f, 1176256512u, true, facing_band_end(x3, 1176256512u, 10000.0f), false);
+                    }
+                    bool walk3 = facing_walks(_3640, ff3);
+                    if (walk3)
+                    {
+                        RayDesc _8ident = {float3(_3605, _3606, _3607), 0.0f, float3(_3608, _3609, _3610), 10000.0f};
+                        // Site 3 (console entry 0x38d0): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
+                        _3611.TraceRayInline(_53, 2u, 255u, _8ident);
+                    }
+                    uint _3645;
+                    _3645 = facing_front0(ff3, 1176256512u);
+                    uint _3646;
+                    uint site3_count = 0u;
+                    uint site3_cap = 0u;
+                    for (;;)
+                    {
+                        bool _3648;
+                        if (walk3)
+                        {
+                            bool _3647 = _3611.Proceed();
+                            _3648 = _3647;
+                        }
+                        else
+                        {
+                            _3648 = false;
+                        }
+                        if (!(0u != uint(_3648)))
+                        {
+                            break;
+                        }
+                        // The title's stop (console 0x3a8c-0x3a94): the count reaching 0xffffffff ends the walk with
+                        // the cap flag all ones.
+                        site3_count = site3_count + 1u;
+                        if (site3_count == 4294967295u)
+                        {
+                            _3611.Abort();
+                            site3_cap = 4294967295u;
+                            break;
+                        }
+                        float _4768 = _3611.CandidateTriangleRayT();
+                        bool _4769 = _3611.CandidateTriangleFrontFace();
+                        uint _4771 = _4769 ? 254u : 255u;
+                        uint _4774 = _3645 | asuint(_4768);
+                        _3646 = (254u == _4771) ? asuint(((_4774 & 2147483647u) == 0u) ? asfloat(_4774) : min(asfloat(_3645), _4768)) : _3645;
+                        if (_4771 != 254u)
+                        {
+                            _3611.CommitNonOpaqueTriangleHit();
+                        }
+                        _3645 = _3646;
+                    }
+                    uint _5451;
+                    uint _5453;
+                    uint _5455;
+                    bool _5774;
+                    {
+                        bool _3654;
+                        float _3655;
+                        if (walk3)
+                        {
+                            uint _3651 = _3611.CommittedStatus();
+                            float _3653 = _3611.CommittedRayT();
+                            _3654 = _3651 == 1u;
+                            _3655 = _3653;
+                        }
+                        else if (_3640)
+                        {
+                            _3654 = ff3.hit;
+                            _3655 = ff3.t;
+                        }
+                        else
+                        {
+                            _3654 = false;
+                            _3655 = 0.0f;
+                        }
+#if FACING_VALIDATE
+                        facing_count(8u, _3640 && cap_ok3, ff3, _3640 && !cap_ok3, (4294967295u == site3_cap), _3654, _3655, _3645, site3_count, x3);
+#endif
+#else
                     bool _3640 = (((((!(isnan(_3605) || isnan(_3605))) && (!(isnan(_3606) || isnan(_3606)))) && (!(isnan(_3607) || isnan(_3607)))) && (!(isnan(_3608) || isnan(_3608)))) && (!(isnan(_3609) || isnan(_3609)))) && (!(isnan(_3610) || isnan(_3610)));
                     if (_3640)
                     {
@@ -3175,6 +3265,7 @@ void comp_main()
                             _3654 = false;
                             _3655 = 0.0f;
                         }
+#endif
                         uint _3657 = uint(_3654);
                         uint _3685;
                         // The walk's cap flag counts as a hit (0x4058, 0x407c).

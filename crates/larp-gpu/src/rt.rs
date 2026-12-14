@@ -171,7 +171,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -296,7 +295,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -349,8 +347,46 @@ pub(crate) const POSITION_COUNTS_AT: u32 = 34000 / 4;
 const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
+/// The counts buffer has [`FACING_CELLS`] dwords per facing-walk site from here: what the
+/// validate build of the facing walks counts (`shaders/replace/facing_walk.hlsli`,
+/// `LARP_RT_FACING=validate`), at byte 4 x this (34064), which the include states
+/// (`FACING_COUNTS_AT`). Each site's number is its place in [`FACING_SITES`].
+pub(crate) const FACING_COUNTS_AT: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+const FACING_CELLS: u32 = 12;
+/// The facing-walk sites the validate build counts, by number (the `site` its sources pass).
+const FACING_SITES: [&str; 32] = [
+    "0fa0a1 RaytraceVBuffer",
+    "08e50a RaytraceVBuffer",
+    "381ef1 RaytraceVBuffer",
+    "41d943 RaytraceVBuffer",
+    "6d7fe7 RaytraceVBuffer",
+    "8e5d07 RaytraceVBuffer",
+    "aeb93e Primary_GatherVBuffer",
+    "3592426e Primary_GatherVBuffer_WithFar",
+    "a74a07 GatherVBuffer",
+    "b58eb3 IrradianceCache_GatherVBuffer",
+    "f76abe ScreenProbes site 4",
+    "f76abe ScreenProbes site 5",
+    "0f9382 ScreenProbes site 4",
+    "0f9382 ScreenProbes site 5",
+    "306e80 ScreenProbes site 4",
+    "306e80 ScreenProbes site 5",
+    "3adb6f ScreenProbes site 4",
+    "3adb6f ScreenProbes site 5",
+    "9ac4b1 ScreenProbes site 4",
+    "9ac4b1 ScreenProbes site 5",
+    "f22a76 ScreenProbes site 4",
+    "f22a76 ScreenProbes site 5",
+    "ca91c1 ScreenProbes site 4",
+    "ca91c1 ScreenProbes site 5",
+    "d5f612 ScreenProbes site 4",
+    "d5f612 ScreenProbes site 5",
+    "", "", "", "", "", "",
+];
+const FACING_COUNTS: u32 = FACING_SITES.len() as u32 * FACING_CELLS;
+
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+const COUNTS_DWORDS: u32 = FACING_COUNTS_AT + FACING_COUNTS;
 
 // ---- the pool ----
 
@@ -5643,6 +5679,64 @@ fn positions_report(frames: f64, delta: &[u32]) {
 /// Counter values at the last report: the sites' cells, instance misses.
 #[cfg(feature = "diagnostics")]
 static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The facing walks' line (`LARP_RT_FACING=validate`, any build): per site that ran since the
+/// last one, its lanes per frame, the share the two opaque queries answered, why the others
+/// walked, and the differences between the queries and the walk (each must be 0).
+pub(crate) fn facing_report(frames: f64) {
+    static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let Some(ready) = made() else {
+        return;
+    };
+    let at = FACING_COUNTS_AT as usize;
+    let n = FACING_COUNTS as usize;
+    // SAFETY: the counts buffer's mapping, COUNTS_DWORDS dwords, of which these are the last;
+    // shaders add to it while it is read (a count may be one behind).
+    let now: Vec<u32> = unsafe { std::slice::from_raw_parts((ready.counts_data as *const u32).add(at), n).to_vec() };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.len() != n {
+        *last = vec![0; n];
+    }
+    let mut lines = Vec::new();
+    let mut differing = 0u64;
+    for (site, name) in FACING_SITES.iter().enumerate() {
+        let c = |i: usize| {
+            let k = site * FACING_CELLS as usize + i;
+            u64::from(now[k].wrapping_sub(last[k]))
+        };
+        let lanes = c(0);
+        if lanes == 0 {
+            continue;
+        }
+        let differ = c(6) + c(7) + c(8);
+        differing += differ;
+        lines.push(format!(
+            "{name}: lanes {:.0}/frame, answered {:.2}%, walked for a front face in the first query {:.0}, for one at or \
+             past the back face {:.0}, not tried (cap) {:.0}; walk capped {}; differ: hit {}, back t {}, front class {} \
+             (front bits only {}); most candidates {}",
+            lanes as f64 / frames,
+            100.0 * c(1) as f64 / lanes as f64,
+            c(2) as f64,
+            c(3) as f64,
+            c(4) as f64,
+            c(5),
+            c(6),
+            c(7),
+            c(8),
+            c(9),
+            now[site * FACING_CELLS as usize + 10],
+        ));
+    }
+    *last = now;
+    if lines.is_empty() {
+        return;
+    }
+    if differing == 0 {
+        tracing::info!("facing walks (LARP_RT_FACING=validate), over {frames:.0} frames: no difference; {}", lines.join("; "));
+    } else {
+        tracing::warn!("facing walks (LARP_RT_FACING=validate), over {frames:.0} frames: {differing} lanes differ; {}", lines.join("; "));
+    }
+}
 
 /// The title's failed allocations of structure memory at the last report.
 #[cfg(feature = "diagnostics")]

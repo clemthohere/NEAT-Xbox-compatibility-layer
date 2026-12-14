@@ -122,6 +122,8 @@
 //   component of the normal on the paths where the position reads are not taken (with no copy); what the
 //   console leaves in it there is not read.
 
+#include "facing_walk.hlsli"
+
 static uint _768;
 static bool _40282;
 
@@ -11101,6 +11103,22 @@ void comp_main()
                                                 float rq_tmax = asfloat(1176256512u);
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
+#if FACING_FAST || FACING_VALIDATE
+                                                    // Facing walk site 2 (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not
+                                                    // answer (and on every lane in the validate build, which keeps its results and counts the differences).
+                                                    // F is read only as X > F and B < F, on a hit or a capped lane; X = table row +720 .x + _32073 (_36310).
+                                                    bool cap_ok7 = _1304 >= 65535u;
+                                                    uint xs7 = asuint(asfloat(table_lists.Load<uint>((_751 >> 2u) * 4 + 0)));
+                                                    bool xc7 = (xs7 >> 31u) != 0u;
+                                                    float x7 = asfloat(heap_ByteAddressBuffer(min((xc7 ? 606783u : xs7), 999999u)).Load<uint>((min(((xc7 ? (xs7 << 4u) : 0u) + 720u), 2147483584u) >> 2u) * 4 + 0)) + _32073;
+                                                    FacingFast ff7 = facing_walk_needed();
+                                                    if (cap_ok7)
+                                                    {
+                                                        ff7 = facing_fast(scene2, rq_o, rq_d, rq_tmax, 1176256512u, true, facing_band_end(x7, 1176256512u, rq_tmax), false);
+                                                    }
+                                                    if (facing_walks(true, ff7))
+                                                    {
+#endif
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                     rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -11133,6 +11151,18 @@ void comp_main()
                                                         rq7_bary = rq.CommittedTriangleBarycentrics();
                                                         rq7_front = rq.CommittedTriangleFrontFace();
                                                     }
+#if FACING_FAST || FACING_VALIDATE
+                                                    }
+                                                    else
+                                                    {
+                                                        _33595 = ff7.front;
+                                                        rq7_hit = ff7.hit;
+                                                        rq7_t = ff7.t;
+                                                    }
+#if FACING_VALIDATE
+                                                    facing_count(2u, cap_ok7, ff7, !cap_ok7, (_1304 <= rq7_n), rq7_hit, rq7_t, _33595, rq7_n, x7);
+#endif
+#endif
                                                 }
                                             }
                                             // At X: the committed t, or 10000; the nearest front t; the triangle pointer as 1 on a hit;

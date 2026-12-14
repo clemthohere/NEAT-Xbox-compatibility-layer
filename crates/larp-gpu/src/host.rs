@@ -15833,6 +15833,9 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::submitzones::say();
+            if crate::shader_replace::facing_validate() {
+                crate::rt::facing_report(frames);
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

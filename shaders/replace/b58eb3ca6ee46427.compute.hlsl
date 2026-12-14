@@ -184,6 +184,8 @@
 //   The candidate: t v47, hit kind v57, triangle pointer v33, instance pointer v34. The body
 //   reads the candidate instance's +52, +60 and +48 and its triangle's +48.
 
+#include "facing_walk.hlsli"
+
 static uint _491;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -7409,6 +7411,92 @@ void comp_main()
                         float _5704 = asfloat(_5625);
                         float _5705 = asfloat(_5624);
                         float _5706 = asfloat(_5623);
+#if FACING_FAST || FACING_VALIDATE
+                        bool _5736 = (((((!(isnan(_5701) || isnan(_5701))) && (!(isnan(_5702) || isnan(_5702)))) && (!(isnan(_5703) || isnan(_5703)))) && (!(isnan(_5704) || isnan(_5704)))) && (!(isnan(_5705) || isnan(_5705)))) && (!(isnan(_5706) || isnan(_5706)));
+                        // Facing walk site 9 (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they
+                        // do not answer (and on every lane in the validate build, which keeps its results and counts the differences).
+                        // F is read only as X > F and B < F, on a hit or a capped lane; X = asfloat(_4113).
+                        bool cap_ok8 = 4294967295u >= 65535u;
+                        float x8 = asfloat(_4113);
+                        FacingFast ff8 = facing_walk_needed();
+                        if (_5736 && cap_ok8)
+                        {
+                            ff8 = facing_fast(_54, float3(_5701, _5702, _5703), float3(_5704, _5705, _5706), 10000.0f, 1176256512u, true, facing_band_end(x8, 1176256512u, 10000.0f), false);
+                        }
+                        bool walk8 = facing_walks(_5736, ff8);
+                        if (walk8)
+                        {
+                            RayDesc _23ident = {float3(_5701, _5702, _5703), 0.0f, float3(_5704, _5705, _5706), 10000.0f};
+                            // Site 7 (console entry 0x7050): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
+                            _5707.TraceRayInline(_54, 2u, 255u, _23ident);
+                        }
+                        uint _5741;
+                        _5741 = facing_front0(ff8, 1176256512u);
+                        uint _5742;
+                        uint site7_count = 0u;
+                        uint site7_cap = 0u;
+                        for (;;)
+                        {
+                            bool _5744;
+                            if (walk8)
+                            {
+                                bool _5743 = _5707.Proceed();
+                                _5744 = _5743;
+                            }
+                            else
+                            {
+                                _5744 = false;
+                            }
+                            if (!(0u != uint(_5744)))
+                            {
+                                break;
+                            }
+                            // The title's stop (console 0x720c-0x7214): the count reaching 0xffffffff ends the walk
+                            // with the cap flag all ones.
+                            site7_count = site7_count + 1u;
+                            if (site7_count == 4294967295u)
+                            {
+                                _5707.Abort();
+                                site7_cap = 4294967295u;
+                                break;
+                            }
+                            float _6872 = _5707.CandidateTriangleRayT();
+                            bool _6873 = _5707.CandidateTriangleFrontFace();
+                            uint _6875 = _6873 ? 254u : 255u;
+                            uint _6878 = _5741 | asuint(_6872);
+                            _5742 = (254u == _6875) ? asuint(((_6878 & 2147483647u) == 0u) ? asfloat(_6878) : min(asfloat(_5741), _6872)) : _5741;
+                            if (_6875 != 254u)
+                            {
+                                _5707.CommitNonOpaqueTriangleHit();
+                            }
+                            _5741 = _5742;
+                        }
+                        uint _7968;
+                        bool _9025;
+                        {
+                            bool _5750;
+                            float _5751;
+                            if (walk8)
+                            {
+                                uint _5747 = _5707.CommittedStatus();
+                                float _5749 = _5707.CommittedRayT();
+                                _5750 = _5747 == 1u;
+                                _5751 = _5749;
+                            }
+                            else if (_5736)
+                            {
+                                _5750 = ff8.hit;
+                                _5751 = ff8.t;
+                            }
+                            else
+                            {
+                                _5750 = false;
+                                _5751 = 0.0f;
+                            }
+#if FACING_VALIDATE
+                            facing_count(9u, _5736 && cap_ok8, ff8, _5736 && !cap_ok8, (4294967295u == site7_cap), _5750, _5751, _5741, site7_count, x8);
+#endif
+#else
                         bool _5736 = (((((!(isnan(_5701) || isnan(_5701))) && (!(isnan(_5702) || isnan(_5702)))) && (!(isnan(_5703) || isnan(_5703)))) && (!(isnan(_5704) || isnan(_5704)))) && (!(isnan(_5705) || isnan(_5705)))) && (!(isnan(_5706) || isnan(_5706)));
                         if (_5736)
                         {
@@ -7474,6 +7562,7 @@ void comp_main()
                                 _5750 = false;
                                 _5751 = 0.0f;
                             }
+#endif
                             uint _5753 = uint(_5750);
                             uint _5781;
                             // The walk's cap flag counts as a hit (0x77d8, 0x77fc).
