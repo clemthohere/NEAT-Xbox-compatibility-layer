@@ -2628,6 +2628,8 @@ void comp_main()
                                     }
 #if FACING_VALIDATE
                                 facing_count(20u, _2013 && cap_ok4, ff4, _2013 && !cap_ok4, _capped4, _2049, _2050, _2019, _2017, x4);
+                                facing_probe(26u, _37, _2013 && cap_ok4, float3(_658, _661, _664), float3(_460, _471, _476), 10000.0f, 1176256512u, _cap, x4);
+                                facing_probe(28u, _36, _2013 && cap_ok4, float3(_658, _661, _664), float3(_460, _471, _476), 10000.0f, 1176256512u, _cap, x4);
 #endif
 #else
                                 bool _2013 = (((((!(isnan(_658) || isnan(_658))) && (!(isnan(_661) || isnan(_661)))) && (!(isnan(_664) || isnan(_664)))) && (!(isnan(_460) || isnan(_460)))) && (!(isnan(_471) || isnan(_471)))) && (!(isnan(_476) || isnan(_476)));
@@ -2897,6 +2899,8 @@ void comp_main()
                                         }
 #if FACING_VALIDATE
                                     facing_count(21u, _2203 && cap_ok5, ff5, _2203 && !cap_ok5, _capped5, _2217, _2218, _2208, _2206, x5);
+                                    facing_probe(27u, _37, _2203 && cap_ok5, float3(_658, _661, _664), float3(_460, _471, _476), 10000.0f, 1176256512u, _cap, x5);
+                                    facing_probe(29u, _36, _2203 && cap_ok5, float3(_658, _661, _664), float3(_460, _471, _476), 10000.0f, 1176256512u, _cap, x5);
 #endif
 #else
                                     bool _2203 = (((((!(isnan(_658) || isnan(_658))) && (!(isnan(_661) || isnan(_661)))) && (!(isnan(_664) || isnan(_664)))) && (!(isnan(_460) || isnan(_460)))) && (!(isnan(_471) || isnan(_471)))) && (!(isnan(_476) || isnan(_476)));

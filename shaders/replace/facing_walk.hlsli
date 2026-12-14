@@ -130,7 +130,7 @@ uint facing_front0(FacingFast ff, uint f0) {
 #if FACING_VALIDATE
 // Per site, 12 dwords from FACING_COUNTS_AT + 48 * site: lanes, exact, why 1, why 2, the cap guard
 // off, walk capped, hit differs, B differs, F class differs, F bits differ (same class), the most
-// candidates a walk ran (max), spare.
+// candidates a walk ran (max), the lanes whose walk hit.
 #ifndef FACING_COUNTS_AT
 #define FACING_COUNTS_AT 34064u
 #endif
@@ -179,15 +179,68 @@ void facing_count(uint site, bool lane, FacingFast ff, bool guard_off, bool walk
         WaveActiveCountBits(f_class),
         WaveActiveCountBits(f_bits),
     };
+    uint hits = WaveActiveCountBits(lane && walk_hit);
     uint most = WaveActiveMax(lane ? walk_n : 0u);
     if (WaveIsFirstLane()) {
         [unroll] for (uint i = 0u; i < 10u; i++) {
             facing_add(site, i, counts[i]);
         }
+        facing_add(site, 11u, hits);
         if (most != 0u) {
             uint was;
             facing_counts.InterlockedMax(FACING_COUNTS_AT + 48u * site + 40u, most, was);
         }
+    }
+}
+// The validate build's probe: the original walk (every triangle non-opaque, a front face keeps the
+// least t, a back face commits, stopped at the cap) and the two queries on another structure with
+// the same ray and X, counted at their own site. The facing walks' own structure can be empty where
+// a run stands; the probe checks the queries against a walk that meets triangles.
+struct FacingRef {
+    bool hit;
+    float t;
+    uint front;
+    uint n;
+    bool capped;
+};
+
+FacingRef facing_walk_ref(RaytracingAccelerationStructure s, float3 o, float3 d, float tmax, uint f0, uint cap) {
+    FacingRef r;
+    r.hit = false;
+    r.t = 0.0f;
+    r.front = f0;
+    r.n = 0u;
+    r.capped = false;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayDesc ray = { o, 0.0f, d, tmax };
+    q.TraceRayInline(s, RAY_FLAG_FORCE_NON_OPAQUE, 0xFFu, ray);
+    while (q.Proceed()) {
+        r.n += 1u;
+        if (cap <= r.n) {
+            q.Abort();
+            r.capped = true;
+            break;
+        }
+        float ct = q.CandidateTriangleRayT();
+        if (q.CandidateTriangleFrontFace()) {
+            r.front = facing_min(r.front, ct);
+        } else {
+            q.CommitNonOpaqueTriangleHit();
+        }
+    }
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        r.hit = true;
+        r.t = q.CommittedRayT();
+    }
+    return r;
+}
+
+void facing_probe(uint site, RaytracingAccelerationStructure s, bool lane, float3 o, float3 d, float tmax, uint f0,
+                  uint cap, float x) {
+    if (lane) {
+        FacingRef w = facing_walk_ref(s, o, d, tmax, f0, cap);
+        FacingFast ff = facing_fast(s, o, d, tmax, f0, true, facing_band_end(x, f0, tmax), false);
+        facing_count(site, true, ff, false, w.capped, w.hit, w.t, w.front, w.n, x);
     }
 }
 #endif

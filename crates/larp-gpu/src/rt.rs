@@ -381,7 +381,12 @@ const FACING_SITES: [&str; 32] = [
     "ca91c1 ScreenProbes site 5",
     "d5f612 ScreenProbes site 4",
     "d5f612 ScreenProbes site 5",
-    "", "", "", "", "", "",
+    // The validate build's probes: the queries against the walk on another structure, same rays.
+    "f22a76 site 4's rays on view 1 (probe)",
+    "f22a76 site 5's rays on view 1 (probe)",
+    "f22a76 site 4's rays on view 0 (probe)",
+    "f22a76 site 5's rays on view 0 (probe)",
+    "", "",
 ];
 const FACING_COUNTS: u32 = FACING_SITES.len() as u32 * FACING_CELLS;
 
@@ -5711,10 +5716,11 @@ pub(crate) fn facing_report(frames: f64) {
         let differ = c(6) + c(7) + c(8);
         differing += differ;
         lines.push(format!(
-            "{name}: lanes {:.0}/frame, answered {:.2}%, walked for a front face in the first query {:.0}, for one at or \
+            "{name}: lanes {:.0}/frame, hit {:.0}/frame, answered {:.2}%, walked for a front face in the first query {:.0}, for one at or \
              past the back face {:.0}, not tried (cap) {:.0}; walk capped {}; differ: hit {}, back t {}, front class {} \
              (front bits only {}); most candidates {}",
             lanes as f64 / frames,
+            c(11) as f64 / frames,
             100.0 * c(1) as f64 / lanes as f64,
             c(2) as f64,
             c(3) as f64,
