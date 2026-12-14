@@ -76,6 +76,7 @@ import type {
   UpdateProgress,
   Values,
 } from './types'
+import { mountScene, readScene, SCENES, setScene, setSceneStill, type SceneId } from './scene'
 import './theme.css'
 import './style.css'
 import './shell.css'
@@ -742,6 +743,59 @@ function updatePaletteTrigger(): void {
   }
 }
 
+/** What Play starts with, in a few words: "Series X · DLSS Perf · 2× DLSS FG · 60 FPS". */
+function loadoutSummary(): string {
+  const parts = [isSeriesS() ? 'Series S' : 'Series X']
+  const up = settingValue('upscaler')
+  if (up === 'off') {
+    parts.push('Native res')
+  } else if (up !== 'default') {
+    const mode = settingValue('upscaler_mode')
+    const modeLabel = mode === 'default' ? '' : ' ' + formatChoiceLabel(mode).replace(/\s*\(Experimental\)$/, '')
+    parts.push(formatChoiceLabel(up) + modeLabel)
+  }
+  const fg = settingValue('frame_generation')
+  if (fg !== 'default' && fg !== 'off') {
+    const gen = settingValue('frame_generator')
+    parts.push(`${formatChoiceLabel(fg)} ${gen === 'default' ? '' : formatChoiceLabel(gen) + ' '}FG`)
+  }
+  const cap = settingValue('frame_rate')
+  if (cap !== 'default') parts.push(`${cap} FPS`)
+  return parts.join(' · ')
+}
+
+/** Every Play / Stop button: the page header's and the big one on Home. */
+function updateLaunchButtons(): void {
+  const isRunning = !!process?.active
+  const label = isRunning
+    ? stopping
+      ? process?.kind === 'play' ? 'Stopping…' : 'Canceling…'
+      : process?.kind === 'play' ? 'Stop' : 'Cancel'
+    : starting
+      ? 'Starting…'
+      : 'Play'
+  let sub = loadoutSummary()
+  if (isRunning && process?.kind === 'play') {
+    const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
+    sub = `Running ${elapsed}${telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''}`
+  } else if (isRunning) {
+    sub = process?.kind === 'shaders' ? 'Preparing shaders' : 'Applying NVIDIA profile'
+  } else if (!ready) {
+    sub = 'Finish setup first'
+  }
+  const icon = isRunning ? icons.stop : icons.play
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="topbar-launch"]')) {
+    if (btn.classList.contains('hero-play')) {
+      btn.innerHTML = `<span class="hero-play-icon">${icon}</span><span class="hero-play-text"><span class="hero-play-label">${label}</span><span class="hero-play-sub">${esc(sub)}</span></span>`
+    } else {
+      btn.innerHTML = `${icon}<span>${label}</span>`
+    }
+    btn.classList.toggle('is-running', isRunning)
+    btn.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    btn.title = !isRunning && !ready ? 'Finish setup on the Home page first' : ''
+  }
+}
+
 function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) {
     const selected = btn.dataset.tab === tab
@@ -805,28 +859,22 @@ function updateChrome(): void {
     }
   }
 
-  const titleEl = el('topbar-title')
-  const metaEl = el('topbar-meta')
-  if (titleEl) titleEl.innerHTML = getPageTitleHtml()
-  if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  const frame = el('app-frame')
+  if (frame) frame.dataset.view = tab
+  // The backdrop only moves on Home and never while the game runs.
+  setSceneStill(tab !== 'Play' || (!!process?.active && process.kind === 'play'))
+
+  for (const id of ['topbar-title', 'hero-title']) {
+    const titleEl = el(id)
+    if (titleEl) titleEl.innerHTML = getPageTitleHtml()
+  }
+  for (const id of ['topbar-meta', 'hero-meta']) {
+    const metaEl = el(id)
+    if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  }
   updateTopbarLiveChip()
   updatePaletteTrigger()
-
-  const quickLaunch = el<HTMLButtonElement>('topbar-launch')
-  if (quickLaunch) {
-    const isRunning = !!process?.active
-    const label = isRunning
-      ? stopping
-        ? process?.kind === 'play' ? 'Stopping…' : 'Canceling…'
-        : process?.kind === 'play' ? 'Stop' : 'Cancel'
-      : starting
-        ? 'Starting…'
-        : 'Play'
-    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${label}</span>`
-    quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
-    quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Home page first' : ''
-  }
+  updateLaunchButtons()
 
   updateHeroButtons()
   updateShaderDrawer()
@@ -1192,7 +1240,7 @@ function renderQuickGraphicsInner(): string {
   const gen = settingValue('frame_generator')
 
   const row = (label: string, hint: string, control: string): string => `
-      <div class="quick-item">
+      <div class="quick-item" title="${esc(hint)}">
         <div class="quick-copy">
           <span class="quick-label">${label}</span>
           <small class="quick-hint">${hint}</small>
@@ -1279,33 +1327,49 @@ function updateFactsBar(): void {
 }
 
 function renderPlay(): string {
+  const facts = `<div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>`
   if (!ready) {
     return `
-      <div class="play-stack">
-        ${renderFirstRunSetup()}
-        <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
+      <div class="home is-setup">
+        <section class="hero" aria-label="Get27">
+          <div class="hero-copy">
+            <h1 class="hero-title" id="hero-title">${getPageTitleHtml()}</h1>
+            <p class="hero-meta" id="hero-meta">${esc(getTopbarSubtitle())}</p>
+          </div>
+          ${facts}
+        </section>
+        <aside class="loadout glass" aria-label="First-time setup">
+          <div class="loadout-head">
+            <h2 class="section-title">First start</h2>
+          </div>
+          ${renderFirstRunSetup()}
+        </aside>
       </div>`
   }
 
   return `
-    <div class="play-stack">
-      <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
-      <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
-        <div class="live-stat">
-          <span class="live-stat-label">Frame rate</span>
-          <span class="live-stat-val" id="telemetry-fps">—</span>
+    <div class="home">
+      <section class="hero" aria-label="Launch">
+        <div class="hero-copy">
+          <h1 class="hero-title" id="hero-title">${getPageTitleHtml()}</h1>
+          <p class="hero-meta" id="hero-meta">${esc(getTopbarSubtitle())}</p>
         </div>
-        <div class="live-stat">
-          <span class="live-stat-label">Frame time</span>
-          <span class="live-stat-val" id="telemetry-ms">—</span>
-        </div>
-        <div class="live-stat">
-          <span class="live-stat-label">Session</span>
-          <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
-        </div>
-        <div class="live-runtime" id="telemetry-runtime"></div>
-      </section>
-        <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
+        <section class="live-panel glass" id="hero-telemetry" aria-label="Live game stats" hidden>
+          <div class="live-stat">
+            <span class="live-stat-label">Frame rate</span>
+            <span class="live-stat-val" id="telemetry-fps">—</span>
+          </div>
+          <div class="live-stat">
+            <span class="live-stat-label">Frame time</span>
+            <span class="live-stat-val" id="telemetry-ms">—</span>
+          </div>
+          <div class="live-stat">
+            <span class="live-stat-label">Session</span>
+            <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
+          </div>
+          <div class="live-runtime" id="telemetry-runtime"></div>
+        </section>
+        <div class="shader-drawer glass" id="shader-drawer" aria-label="Shader preparation" hidden>
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
               <span class="dot live"></span>
@@ -1327,17 +1391,21 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
         </div>
+        <div class="hero-actions">
+          <button type="button" class="hero-play" data-action="topbar-launch" disabled></button>
+        </div>
+        ${facts}
+      </section>
 
-      <section class="quick-card" aria-label="Quick graphics settings">
-        <div class="section-head">
-          <h2 class="section-title">Quick settings</h2>
+      <aside class="loadout glass" aria-label="Quick graphics settings">
+        <div class="loadout-head">
+          <h2 class="section-title">Loadout</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
             <span>All settings</span>${icons.arrowRight}
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </section>
-
+      </aside>
     </div>`
 }
 
@@ -1882,6 +1950,15 @@ function renderAppearanceSection(): string {
             <p class="setting-desc">Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.</p>
           </div>
           <div class="setting-control-cell">${renderUiScaleControl()}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">Backdrop</span>
+            </div>
+            <p class="setting-desc">The art behind Home, drawn by the launcher in your theme's colors. It holds still while the game runs.</p>
+          </div>
+          <div class="setting-control-cell">${renderSceneControl()}</div>
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -3919,7 +3996,14 @@ function wireEvents(): void {
     if (!button) return
 
     try {
-      if (button.dataset.uiScale) {
+      if (button.dataset.scene) {
+        const id = button.dataset.scene as SceneId
+        setScene(id)
+        for (const b of document.querySelectorAll<HTMLButtonElement>('[data-scene]')) {
+          b.setAttribute('aria-pressed', String(b.dataset.scene === id))
+        }
+        return
+      } else if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ui-scale]')) {
           b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
@@ -4274,6 +4358,7 @@ function wireEvents(): void {
     updateTopbarLiveChip()
     updateHeroLiveReadout()
     updateShaderDrawer()
+    updateLaunchButtons()
     const statusText = el('rail-status-text')
     if (statusText && process.kind === 'play') {
       statusText.textContent = `Running · ${formatDuration(Date.now() - telemetry.startedAt)}`
@@ -4342,6 +4427,14 @@ async function applyUiScale(): Promise<void> {
   }
 }
 
+function renderSceneControl(): string {
+  const current = readScene()
+  return `<div class="segmented" role="radiogroup" aria-label="Backdrop">${SCENES.map(
+    ({ id, label }) =>
+      `<button type="button" class="seg-btn" data-scene="${id}" aria-pressed="${id === current}">${label}</button>`,
+  ).join('')}</div>`
+}
+
 function renderUiScaleControl(): string {
   const current = readUiScale()
   return `<div class="segmented" role="radiogroup" aria-label="Interface size">${UI_SCALE_CHOICES.map(
@@ -4368,82 +4461,77 @@ async function syncWindowMaxState(): Promise<void> {
 
 function mountShell(): void {
   app.innerHTML = `
-    <div class="app-frame" id="app-frame">
-      <div class="titlebar" data-tauri-drag-region>
-        <div class="win-controls" aria-label="Window controls">
-          <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
-          <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="Maximize" aria-label="Maximize window">${icons.winMax}</button>
-          <button type="button" class="win-btn close" data-action="win-close" title="Close" aria-label="Close window">${icons.winClose}</button>
-        </div>
-      </div>
+    <div class="app-frame" id="app-frame" data-view="${tab}">
+      <div class="scene" id="scene" aria-hidden="true"></div>
+      <div class="scene-shade" aria-hidden="true"></div>
 
-      <div class="shell">
-        <aside class="rail" aria-label="Launcher navigation">
-          <div class="wordmark" data-tauri-drag-region aria-label="Get27">
-            <svg class="rocks" viewBox="0 0 32 34" aria-hidden="true">
-              <path d="M16 2L24 13H20L27 22H22L29 31H3L10 22H5L12 13H8Z" fill="var(--accent)"/>
-              <path d="M14.5 31H17.5V34H14.5Z" fill="currentColor"/>
-            </svg>
-            <span class="wordmark-name" data-tauri-drag-region>Get27</span>
-          </div>
-          <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
-            ${TABS.map(
-              item => `
-              <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
-                data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
-                ${item.icon}
-                <span class="nav-label">${item.label}</span>
-                <span class="nav-meta">
-                  ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
-                  ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
-                  ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
-                </span>
-              </button>`,
-            ).join('')}
-          </nav>
-          <div class="rail-footer">
-            <p class="foundation-credit">
-              <button type="button" class="creator-tag" data-action="fork-github" title="Open Get27 on GitHub">Get27 on GitHub ↗</button>
-              based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation
-            </p>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub)">
-              <span class="rail-update-ver"></span>
-              <span class="rail-update-label">Check updates</span>
-            </button>
-          </div>
-        </aside>
-
-        <div class="workspace">
-          <header class="page-head">
-            <div>
-              <h1 class="page-title" id="topbar-title">Home</h1>
-              <p class="page-meta" id="topbar-meta"></p>
-            </div>
-            <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch" disabled>
-              ${icons.play}<span>Play</span>
-            </button>
-          </header>
-          <main class="canvas" id="canvas">
-            <div class="canvas-inner">
-              <div class="update-banner" id="update-banner" role="region" aria-label="Get27 update" hidden></div>
-              <div class="notice" id="notice" role="status" hidden></div>
-              <div id="pane" role="tabpanel"></div>
-            </div>
-          </main>
-          <footer class="actionbar">
-            <button type="button" class="foot-status" data-action="rail-status" title="Show details">
-              <span class="dot" id="rail-status-dot"></span>
-              <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
-              <span class="live-chip" id="topbar-live-chip" hidden>
-                <span class="dot live"></span>
-                <span class="live-chip-label" id="topbar-live-label"></span>
-              </span>
-            </button>
-            <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
-              ${icons.shaders}<span>Prepare Shaders</span>
-            </button>
-          </footer>
+      <header class="appbar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region aria-label="Get27">
+          <svg class="brand-mark" viewBox="0 0 32 34" aria-hidden="true">
+            <path d="M16 2L24 13H20L27 22H22L29 31H3L10 22H5L12 13H8Z" fill="var(--accent)"/>
+            <path d="M14.5 31H17.5V34H14.5Z" fill="currentColor"/>
+          </svg>
+          <span class="brand-name" data-tauri-drag-region>Get<b>27</b></span>
         </div>
+        <nav class="rail-nav appnav" role="tablist" aria-orientation="horizontal" aria-label="Primary views">
+          ${TABS.map(
+            item => `
+            <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
+              data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
+              <span class="nav-label">${item.label}</span>
+              ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
+              ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
+              ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
+            </button>`,
+          ).join('')}
+        </nav>
+        <div class="appbar-end" data-tauri-drag-region>
+          <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub)">
+            <span class="rail-update-ver"></span>
+            <span class="rail-update-label">Check updates</span>
+          </button>
+          <div class="win-controls" aria-label="Window controls">
+            <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
+            <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="Maximize" aria-label="Maximize window">${icons.winMax}</button>
+            <button type="button" class="win-btn close" data-action="win-close" title="Close" aria-label="Close window">${icons.winClose}</button>
+          </div>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <header class="page-head">
+          <div>
+            <h1 class="page-title" id="topbar-title">Home</h1>
+            <p class="page-meta" id="topbar-meta"></p>
+          </div>
+          <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch" disabled>
+            ${icons.play}<span>Play</span>
+          </button>
+        </header>
+        <main class="canvas" id="canvas">
+          <div class="canvas-inner">
+            <div class="update-banner" id="update-banner" role="region" aria-label="Get27 update" hidden></div>
+            <div class="notice" id="notice" role="status" hidden></div>
+            <div id="pane" role="tabpanel"></div>
+          </div>
+        </main>
+        <footer class="actionbar">
+          <button type="button" class="foot-status" data-action="rail-status" title="Show details">
+            <span class="dot" id="rail-status-dot"></span>
+            <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
+            <span class="live-chip" id="topbar-live-chip" hidden>
+              <span class="dot live"></span>
+              <span class="live-chip-label" id="topbar-live-label"></span>
+            </span>
+          </button>
+          <p class="foundation-credit" title="Get27 is based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation">
+            <button type="button" class="creator-tag" data-action="fork-github" title="Open Get27 on GitHub">Get27 on GitHub ↗</button>
+            <span>based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation</span>
+          </p>
+          <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
+            ${icons.shaders}<span>Prepare Shaders</span>
+          </button>
+        </footer>
       </div>
     </div>
 
@@ -4459,6 +4547,8 @@ function mountShell(): void {
         <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>Copy CSS Tokens</span></button>
       </div>
     </aside>`
+  const scene = el('scene')
+  if (scene) mountScene(scene)
 }
 
 async function main(): Promise<void> {
