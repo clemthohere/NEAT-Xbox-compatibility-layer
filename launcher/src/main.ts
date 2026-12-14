@@ -580,7 +580,21 @@ function scheduleColorSave(): void {
  * Live Process Log Parsing (FPS & Shader Prep Counters)
  * ============================================================================ */
 
+// Only show paths observed in the current game session. A queue can be
+// available while the title submits no work to it.
+const runtime = { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false }
+function observeRuntime(text: string): void {
+  const workers = text.match(/Whiskey runtime workers=([5-8])\b/)
+  if (workers) runtime.workers = Number(workers[1])
+  if (text.includes('Whiskey runtime async_work=disabled')) runtime.async = 'off'
+  if (text.includes('Whiskey runtime async_work=observed')) runtime.async = 'active'
+  if (text.includes('title queue calls run in order on larp-submit-ahead')) runtime.ahead = true
+  if (/LARP_REBAR_FAST_PATH:.*cpu_detile=true/.test(text)) runtime.cpuDetile = true
+  if (/LARP_(HEAP|OBJECT)_DIRECT=1.*?\b(?!0+(?:\.0+)? %)[0-9.]+ % in place/.test(text)) runtime.direct = true
+}
+
 function resetLiveMetrics(kind: ProcessKind): void {
+  Object.assign(runtime, { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   if (kind === 'shaders') {
     shaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -591,6 +605,7 @@ function resetLiveMetrics(kind: ProcessKind): void {
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
   if (process?.active && process.kind === 'play') {
+    observeRuntime(text)
     const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
     if (fpsMatch) {
       const fps = Number.parseFloat(fpsMatch[1])
@@ -958,6 +973,17 @@ function updateHeroLiveReadout(): void {
   box.hidden = !show
   if (!show) return
 
+  const effective = el('telemetry-runtime')
+  if (effective) {
+    const asyncState = runtime.workers > 5 ? 'off (worker limit)' : runtime.async
+    effective.textContent = [
+      'Workers ' + (runtime.workers || '…'),
+      'Game async ' + asyncState,
+      'ReBAR writes ' + (runtime.direct ? 'active' : 'not observed'),
+      ...(runtime.ahead ? ['Submit ahead active'] : []),
+      ...(runtime.cpuDetile ? ['CPU detiling requested'] : []),
+    ].join(' · ')
+  }
   const elapsedEl = el('telemetry-elapsed')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
@@ -1277,6 +1303,7 @@ function renderPlay(): string {
           <span class="live-stat-label">Session</span>
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
+        <div class="live-runtime" id="telemetry-runtime"></div>
       </section>
         <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
           <div class="shader-drawer-top">
@@ -1400,6 +1427,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
   let extraAction = ''
+  if (field.key === 'asyncCompute' && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
+    desc = 'Inactive with the selected worker count. Select Auto or 5 in Subrender Workers to enable game async compute.'
+  }
 
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
@@ -3166,7 +3196,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
-  const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }

@@ -326,7 +326,7 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading Whiskey v{}…", info.latest_version),
+        format!("Downloading Whiskey v{}â€¦", info.latest_version),
         0,
         info.asset_size,
     );
@@ -370,7 +370,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading Whiskey v{}…", info.latest_version),
+                format!("Downloading Whiskey v{}â€¦", info.latest_version),
                 downloaded,
                 total,
             );
@@ -383,7 +383,7 @@ fn download_verified_zip(
     emit_progress(
         app,
         "verifying",
-        "Verifying SHA-256 checksum…",
+        "Verifying SHA-256 checksumâ€¦",
         downloaded,
         total,
     );
@@ -437,26 +437,96 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
     temp.write_all(bytes)
         .with_context(|| format!("Writing {}", dest.display()))?;
     temp.flush()?;
-    match temp.persist(dest) {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            // On Windows `persist` fails if destination is read-only or locked; try explicit replace.
-            let file = err.file;
-            if dest.exists() {
-                fs::remove_file(dest).with_context(|| {
-                    format!(
-                        "Could not replace {} — close Whiskey / the game before updating",
-                        dest.display()
-                    )
-                })?;
-            }
-            file.persist(dest)
-                .map(|_| ())
-                .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
-        }
-    }
+    temp.as_file().sync_all()?;
+    temp.persist(dest)
+        .map(|_| ())
+        .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
 }
 
+// Keep the previous package until the new launcher actually starts.
+// Publish the rollback directory with one rename, before the first live write.
+const JOURNAL: &str = ".whiskey-rollback";
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    launcher_sha: String,
+    // Backups use indices, never paths from the ZIP.
+    files: Vec<(PathBuf, Option<String>)>,
+}
+
+fn install_lock(root: &Path) -> Result<File> {
+    let file = File::options().read(true).write(true).create(true).truncate(false)
+        .open(root.join(".whiskey-install.lock"))?;
+    file.try_lock().context("Another Whiskey installation is running")?;
+    Ok(file)
+}
+
+fn plan_rollback(root: &Path, launcher: &[u8], paths: &[PathBuf]) -> Result<()> {
+    let temp = tempfile::Builder::new().prefix(".whiskey-backup-").tempdir_in(root)?;
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        ensure!(seen.insert(path.as_os_str().to_ascii_lowercase()), "Duplicate update destination");
+        let dest = root.join(path);
+        let original = if dest.try_exists()? {
+            let bytes = fs::read(&dest)?;
+            let mut copy = File::create(temp.path().join(files.len().to_string()))?;
+            copy.write_all(&bytes)?;
+            copy.sync_all()?;
+            Some(format!("{:x}", Sha256::digest(&bytes)))
+        } else {
+            None
+        };
+        files.push((path.clone(), original));
+    }
+    let journal = Journal { launcher_sha: format!("{:x}", Sha256::digest(launcher)), files };
+    let mut manifest = File::create(temp.path().join("index.json"))?;
+    serde_json::to_writer(&mut manifest, &journal)?;
+    manifest.sync_all()?;
+    drop(manifest);
+    fs::rename(temp.path(), root.join(JOURNAL))?;
+    Ok(())
+}
+
+fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
+    let dir = root.join(JOURNAL);
+    if !dir.try_exists()? { return Ok(()); }
+    let info: Journal = serde_json::from_slice(&fs::read(dir.join("index.json"))?)?;
+    let committed = match launched {
+        Some(exe) => dir.join("complete").is_file() && format!("{:x}", Sha256::digest(fs::read(exe)?)) == info.launcher_sha,
+        None => false,
+    };
+    if !committed {
+        for (i, (path, old)) in info.files.iter().enumerate().rev() {
+            let checked = allowed_release_entry(path.to_str().context("Invalid update path")?);
+            ensure!(checked.as_ref() == Some(path) && path != Path::new("whiskey-launcher.exe"),
+                "Unexpected rollback destination");
+            let dest = root.join(path);
+            if let Some(expected) = old {
+                let bytes = fs::read(dir.join(i.to_string()))?;
+                ensure!(&format!("{:x}", Sha256::digest(&bytes)) == expected, "Damaged update backup");
+                if fs::read(&dest).ok().as_ref() != Some(&bytes) {
+                    write_atomic_file(&dest, &bytes)?;
+                }
+            } else if dest.try_exists()? {
+                fs::remove_file(dest)?;
+            }
+        }
+    }
+    // A second interruption during cleanup can only leave an inert temp dir.
+    let retired = tempfile::Builder::new().prefix(".whiskey-done-").tempdir_in(root)?;
+    fs::rename(dir, retired.path().join("completed"))?;
+    Ok(())
+}
+
+pub fn recover_installation() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let root = exe.parent().context("Missing install directory")?;
+    if root.join(JOURNAL).try_exists()? {
+        let _lock = install_lock(root)?;
+        recover(root, Some(&exe)).context("Restoring an interrupted Whiskey update")?;
+    }
+    Ok(())
+}
 fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     let parent = current_exe
         .parent()
@@ -469,7 +539,7 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("Staging {}", staged.display()))?;
         f.write_all(new_bytes)
             .with_context(|| format!("Writing {}", staged.display()))?;
-        f.flush()?;
+        f.sync_all()?;
     }
 
     if backup.exists() {
@@ -497,6 +567,7 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
 /// Returns the new `whiskey-launcher.exe` bytes separately so the caller can perform
 /// self-replacement only after every non-launcher file (including `whiskey.exe`) succeeds.
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
+    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart Whiskey to recover the previous update");
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut remaining = 512 * 1024 * 1024u64;
@@ -552,15 +623,14 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     // Track shipped shader-replace/ files so retired .dxil/.views files left over from
     // older releases are pruned once the new release is written.
     let mut new_shader_files = std::collections::HashSet::new();
-    for (rel, bytes) in entries {
+    let mut destinations = Vec::new();
+    for (rel, _) in &entries {
+        destinations.push(rel.clone());
         if let Ok(inner) = rel.strip_prefix("shader-replace") {
-            if let Some(name) = inner.file_name() {
-                new_shader_files.insert(name.to_ascii_lowercase());
-            }
+            new_shader_files.insert(inner.as_os_str().to_ascii_lowercase());
         }
-        let dest = install_dir.join(&rel);
-        write_atomic_file(&dest, &bytes)?;
     }
+    let retained = destinations.len();
     if !new_shader_files.is_empty() {
         let shader_dir = install_dir.join("shader-replace");
         if let Ok(read_dir) = fs::read_dir(&shader_dir) {
@@ -571,12 +641,20 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
                     && crate::pcsetup::SHIPPED_SHADERS.binary_search(&filename.as_str()).is_ok()
                     && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
                 {
-                    let _ = fs::remove_file(&path);
+                    destinations.push(Path::new("shader-replace").join(entry.file_name()));
                 }
             }
         }
     }
 
+    plan_rollback(install_dir, &launcher, &destinations)?;
+    for (rel, bytes) in entries {
+        write_atomic_file(&install_dir.join(rel), &bytes)?;
+    }
+    for rel in &destinations[retained..] {
+        fs::remove_file(install_dir.join(rel))?;
+    }
+    File::create(install_dir.join(JOURNAL).join("complete"))?.sync_all()?;
     Ok(launcher)
 }
 
@@ -601,19 +679,26 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     emit_progress(
         app,
         "installing",
-        format!("Installing Whiskey v{}…", info.latest_version),
+        format!("Installing Whiskey v{}â€¦", info.latest_version),
         0,
         None,
     );
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
-    let launcher = apply_archive(archive_file, install_dir)?;
+    let lock = install_lock(install_dir)?;
+    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
+    let apply = apply_archive(archive_file, install_dir)
+        .and_then(|launcher| self_replace_executable(&current_exe, &launcher));
+    if let Err(error) = apply {
+        recover(install_dir, None).context("Update failed and recovery needs a restart")?;
+        return Err(error);
+    }
     drop(temp);
-    self_replace_executable(&current_exe, &launcher)?;
+    drop(lock);
 
     emit_progress(
         app,
         "restarting",
-        format!("Updated to v{} — restarting Whiskey…", info.latest_version),
+        format!("Updated to v{} â€” restarting Whiskeyâ€¦", info.latest_version),
         0,
         None,
     );
@@ -661,6 +746,74 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
         assert!(!is_newer("0.2.0", "not-a-version"));
+    }
+
+    // Run the exact updater replacement/launch path in a disposable directory.
+    // A child running from the installed name replaces its own mapped image,
+    // then launches the new one to process the committed journal.
+    #[test]
+    #[cfg(windows)]
+    fn live_self_replace_and_relaunch() {
+        const NAME: &str = "updater::tests::live_self_replace_and_relaunch";
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_name().is_some_and(|n| n == "whiskey-launcher.exe")
+            && exe.parent().unwrap().file_name().is_some_and(|n| n.to_string_lossy().starts_with("whiskey-test-"))
+        {
+            let root = exe.parent().unwrap();
+            if root.join(JOURNAL).exists() {
+                recover_installation().unwrap();
+                assert!(!root.join(JOURNAL).exists());
+                assert_eq!(fs::read(root.join("whiskey.exe")).unwrap(), b"new core");
+                fs::write(root.join("restarted"), b"ok").unwrap();
+                return;
+            }
+            let mut bytes = fs::read(&exe).unwrap();
+            // Harmless PE overlay distinguishes the two process images.
+            bytes.extend_from_slice(b"Whiskey test fixture");
+            let lock = install_lock(root).unwrap();
+            plan_rollback(root, &bytes, &[PathBuf::from("whiskey.exe")]).unwrap();
+            write_atomic_file(&root.join("whiskey.exe"), b"new core").unwrap();
+            fs::write(root.join(JOURNAL).join("complete"), b"").unwrap();
+            self_replace_executable(&exe, &bytes).unwrap();
+            drop(lock);
+            assert!(process::command(&exe).args(["--exact", NAME]).status().unwrap().success());
+            return;
+        }
+        let temp = tempfile::Builder::new().prefix("whiskey-test-").tempdir().unwrap();
+        let target = temp.path().join("whiskey-launcher.exe");
+        fs::copy(exe, &target).unwrap();
+        fs::write(temp.path().join("whiskey.exe"), b"old core").unwrap();
+        assert!(process::command(&target).args(["--exact", NAME]).status().unwrap().success());
+        assert_eq!(fs::read(temp.path().join("restarted")).unwrap(), b"ok");
+        assert!(append_suffix(&target, ".old").is_file());
+    }
+
+    #[test]
+    fn recovery_is_repeatable_and_keeps_the_active_release_coherent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let core = root.join("whiskey.exe");
+        let launcher = root.join("whiskey-launcher.exe");
+        let added = root.join("README.md");
+        fs::write(&core, b"original").unwrap();
+        fs::write(&launcher, b"old launcher").unwrap();
+        let paths = vec![PathBuf::from("whiskey.exe"), PathBuf::from("README.md")];
+        plan_rollback(root, b"next", &paths).unwrap();
+        fs::write(&core, b"incomplete").unwrap();
+        fs::write(&added, b"partial").unwrap();
+        recover(root, Some(&launcher)).unwrap();
+        recover(root, Some(&launcher)).unwrap();
+        assert_eq!(fs::read(&core).unwrap(), b"original");
+        assert!(!added.exists());
+        plan_rollback(root, b"next", &paths).unwrap();
+        fs::write(&core, b"complete").unwrap();
+        fs::write(root.join(JOURNAL).join("complete"), b"").unwrap();
+        fs::write(&launcher, b"next").unwrap();
+        recover(root, Some(&launcher)).unwrap();
+        assert_eq!(fs::read(&core).unwrap(), b"complete");
+        assert!(!root.join(JOURNAL).exists());
+        let _lock = install_lock(root).unwrap();
+        assert!(install_lock(root).is_err());
     }
 
     #[test]

@@ -329,6 +329,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            updater::recover_installation()?;
             updater::cleanup_old_launcher();
             let user_data = Path::new("F:/UserData");
             let portable = std::env::current_exe()

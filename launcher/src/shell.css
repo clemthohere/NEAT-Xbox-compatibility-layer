@@ -835,6 +835,14 @@ select:disabled {
 }
 
 /* live stats while the game runs */
+.live-runtime {
+  grid-column: 1 / -1;
+  padding: 10px 18px;
+  background: var(--raise);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .live-panel {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

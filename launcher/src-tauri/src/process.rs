@@ -444,7 +444,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_RT", "hardware")
         .env(
             "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
+            match launch.subrender_workers {
+                0 => "auto".to_owned(),
+                n => n.to_string(),
+            },
         )
         .env(
             "LARP_LAZY_PIPELINES",
@@ -1056,6 +1059,35 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn worker_preferences_reach_the_engine() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("whiskey.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (count, expected) in [(0, "auto"), (5, "5"), (8, "8")] {
+            for enabled in [true, false] {
+                config.launch.subrender_workers = count;
+                config.launch.async_compute = enabled;
+                let child = prepare_command(&config, root, Kind::Play).unwrap();
+                let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+                assert_eq!(vars[OsStr::new("LARP_SUBRENDER_WORKERS")], Some(OsStr::new(expected)));
+                assert_eq!(vars.get(OsStr::new("LARP_ASYNC_COMPUTE")).copied().flatten(),
+                    (!enabled).then(|| OsStr::new("0")));
+            }
+        }
     }
 
     #[test]
