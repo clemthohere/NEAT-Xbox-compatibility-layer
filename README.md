@@ -111,6 +111,10 @@ On 6 + 6 alike, no single complex holds the 14 processors the console gives the 
 
 For comparison, `LARP_CORES=fast` puts the threads where 0.1.1 does, and `LARP_SUBMIT_AHEAD=0` prepares submissions where 0.1.1 does.
 
+## Pipelines compiled with the game closed
+
+`whiskey.exe prepare-pipelines <game folder>` makes the pipelines the game created in earlier runs, as its start would, but with the game closed: the same workers and memory guard, with the RAM the game would hold free for them. Each pipeline is written to the pipeline cache and released, so the game's next start loads it instead of compiling it. After an update that keys the translations anew, that start otherwise compiles some 100,000 pipelines, on a 16 GB PC with the 1 or 2 workers the game's RAM leaves. In this fork's launcher, **Prepare Shaders** runs it after the shaders, with Play's environment. A blob is named by its pipeline's whole description, so the game can only load one made for exactly its own pipeline. Measured on the test PC: all 99,920 graphics pipelines the game had made were found under the same names, so none was compiled again. The check took 0.9 min, then 6 s once the warm manifest was saved.
+
 ## Install
 
 This fork publishes no release yet. Build `whiskey.exe` from the `multithread` branch as described under *Build from source* below, then copy it over the one in an existing Whiskey 0.1.2 folder after keeping the original. The first start translates the shaders once more: 0.1.2 keys its translations anew. Copy the 18 ray tracing programs too: from the build's `shader-replace` folder, the `.dxil` files whose sources include `facing_walk.hlsli`, over the folder's own (keep those as well). The same goes for the seven lamp-shadow programs: `002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`, `96ccb14ef981fd85`, `b1eb5db361c10621`, `c07823591d4c66c0` and `dbdbf36298727135`. Turn off **Automatic updates** in the official launcher: an official update would replace the file. A `whiskey-launcher.exe` built from this branch checks this fork's releases instead and links here.

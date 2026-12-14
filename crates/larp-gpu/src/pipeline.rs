@@ -1523,6 +1523,10 @@ pub struct PreparedPipelines {
     pub passed_over: u64,
     /// Of those, passed over by the warm manifest without a translation.
     pub manifest_skipped: u64,
+    /// Host pipelines created with their blob (compute ones, which are
+    /// never passed over), and compiled without one.
+    pub loaded: u64,
+    pub compiled: u64,
     /// Whether every blob was written before the end.
     pub written: bool,
 }
@@ -1541,6 +1545,8 @@ pub fn prepare_listed(report: impl FnMut(u64, u64)) -> PreparedPipelines {
         done: made.done,
         passed_over: made.passed_over,
         manifest_skipped: made.manifest_skipped,
+        loaded: made.loaded,
+        compiled: made.compiled,
         written,
     }
 }

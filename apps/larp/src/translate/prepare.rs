@@ -608,17 +608,18 @@ pub fn prepare_pipelines(paths: Vec<PathBuf>) -> Result<()> {
     let made = larp_gpu::pipeline::prepare_listed(|done, total| {
         print_status(format!("PROGRESS {done}/{total} pipelines"));
     });
-    anyhow::ensure!(
-        made.done != 0,
-        "No pipelines are listed yet: play once, then prepare them for the next start."
-    );
+    if made.done == 0 {
+        println!("prepared     no pipelines: none are listed before the first start");
+        return Ok(());
+    }
     println!(
-        "prepared     {} pipelines ({} newly made, {} with a blob already, {} of those by the manifest) in {:.1} min",
+        "prepared     {} pipelines in {:.1} min: {} compiled, {} loaded with their blob, {} passed over with their blob on disk ({} of those by the manifest)",
         made.done,
-        made.done - made.passed_over.min(made.done),
+        start.elapsed().as_secs_f64() / 60.0,
+        made.compiled,
+        made.loaded,
         made.passed_over,
         made.manifest_skipped,
-        start.elapsed().as_secs_f64() / 60.0
     );
     anyhow::ensure!(made.written, "Pipeline blobs were still being written after 10 minutes; the next start makes the rest.");
     check_cache_writes(larp_gpu::shader_cache::store_failures().saturating_sub(failures_before))

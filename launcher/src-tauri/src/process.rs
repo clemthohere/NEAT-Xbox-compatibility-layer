@@ -752,6 +752,34 @@ impl Runner {
             report.compatibility_mode = true;
             return Ok(report);
         }
+        if kind == Kind::Shaders && report.exit.success() && !self.active.lock().unwrap().cancelled {
+            return self.pipelines(config, root, output, report);
+        }
+        Ok(report)
+    }
+
+    /// After the shaders, the title's pipelines of earlier runs, compiled
+    /// with the game closed (`whiskey.exe prepare-pipelines`), under Play's
+    /// environment so that their blobs carry the names Play looks for. A
+    /// whiskey.exe without the command, or a setup Play would refuse, leaves
+    /// them to the next start.
+    fn pipelines(&self, config: &Config, root: &Path, output: &mut Output, shaders: RunReport) -> Result<RunReport> {
+        let mut command = match prepare_command(config, root, Kind::Play) {
+            Ok(command) => command,
+            Err(error) => {
+                output.note(format!("Pipelines not compiled ahead: {error:#}"));
+                return Ok(shaders);
+            }
+        };
+        command.arg("prepare-pipelines").arg(&config.paths.game_dir);
+        output.status.done = None;
+        output.status.total = None;
+        output.message("Compiling pipelines");
+        let report = self.execute(command, output)?;
+        if !report.exit.success() && report.unknown_prepare {
+            output.note("This whiskey.exe cannot compile pipelines ahead; they compile at the next start.");
+            return Ok(shaders);
+        }
         Ok(report)
     }
 
@@ -811,7 +839,7 @@ impl Runner {
                 {
                     fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
                 }
-                unknown_prepare |= lower.contains("prepare-shaders")
+                unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("prepare-pipelines"))
                     && (lower.contains("unrecognized subcommand")
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")

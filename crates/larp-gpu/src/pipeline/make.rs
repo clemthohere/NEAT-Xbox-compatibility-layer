@@ -1900,6 +1900,10 @@ pub(crate) struct OfflineMade {
     pub(crate) passed_over: u64,
     /// Of those, passed over by the warm manifest without a translation.
     pub(crate) manifest_skipped: u64,
+    /// Host pipelines created with their blob (compute ones are never
+    /// passed over) and compiled without one.
+    pub(crate) loaded: u64,
+    pub(crate) compiled: u64,
 }
 
 /// Makes the pipelines the list of earlier runs names ([`listed`]), with
@@ -1936,6 +1940,8 @@ pub(crate) fn make_listed_offline(mut report: impl FnMut(u64, u64)) -> OfflineMa
         done: FINISHED.load(Ordering::Relaxed).saturating_sub(began),
         passed_over: super::blobs::PASSED_OVER.load(Ordering::Relaxed),
         manifest_skipped: super::manifest::SKIPPED.load(Ordering::Relaxed),
+        loaded: super::blobs::created_counts().0,
+        compiled: super::blobs::created_counts().1,
     }
 }
 

@@ -1257,6 +1257,12 @@ fn request_save() {
     send(Job::Created);
 }
 
+/// Host pipelines created with their blob and made without one (compiled)
+/// since the start.
+pub(crate) fn created_counts() -> (u64, u64) {
+    (COUNTS.with_blob.iter().map(Timed::n).sum(), COUNTS.without.iter().map(Timed::n).sum())
+}
+
 /// Waits up to `limit` for the writer's queue to be written, for
 /// `larp prepare-pipelines`, whose blobs are all its work; whether it was.
 pub(crate) fn drain(limit: Duration) -> bool {
