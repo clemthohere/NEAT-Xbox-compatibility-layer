@@ -82,6 +82,40 @@
 // | 16 | near | 0x1d0f8 | 0x1df58 | scene0 | const | _78543 (v37) | asfloat(1166016512u) | 65535u > v32 (0x1de84) | _85530 v28 BaryJ _85531 v29 BaryI _85532 v32 count _85533 v33 Hit _85534 v34 Instance _85535 v40 CommittedTOrEntry _85536 scratch _85537 scratch _85538 scratch _85539 scratch | none |
 // | 17 | far | 0x1e050 | 0x1eef8 | scene1 | _85567 (v24) | _78582 (v30) | asfloat(1166016512u) | 65535u > v32 (0x1ee24) | _100407 v28 BaryJ _100409 v29 BaryI _100411 v32 count _100413 v33 Hit _100415 v34 Instance _100417 v36 CommittedTOrEntry _100419 scratch _100421 scratch _100423 scratch | Contribution, Base, Geometry, Base, Primitive |
 //
+// Departure from the console code (tiles of moving sun shadows get 4 rays): the console traces one ray for each cell of 2x2
+// pixels, at another of the four pixels each frame, and leaves the rest to the history. A cell drops its history (_90109,
+// _59096) where its ray hits something that moved (by 0.0025 units a frame, more in a wide penumbra): its four pixels then
+// take the one ray's 0 or 1 (a pixel at another depth takes a mean of the four cells in its row of the tile) and the tile
+// is flagged. A tile that comes in flagged (bit 2 of its info, _360) takes 0 for the frame number: the same pixel of each
+// cell and the same noise every frame. So where the shadow of somebody walking falls, the mask is made of 2x2 blocks of one
+// ray each.
+// Here, in tiles that come in flagged and in waves where any lane drops its history this frame (a wave is two tiles side by
+// side), and only where the wave's first rays disagree (where they agree more rays would change little):
+// - the visibility of the traced pixel is the mean of SUN_RESET_RAYS (4) rays: the program's own and three more, set up and
+//   traced term for term as its own but with other samples of the sun's disc (sun_reset_rays.hlsli). Their noise goes by
+//   the real frame number, also in a flagged tile: slices of the table the first ray does not read, and another place in it
+//   every frame. What stands still in a flagged tile is then a quarter of what it was, and the rest can be averaged;
+// - the cell's other pixels take from the traced one what they took before, now the mean. They get no ray of their own:
+//   the program has none for them, unlike the half rate one (ffd9788ba9fec033).
+// The first ray alone decides, as before, the motion test, the reset, the flag, the hit distance, the occluder's class and
+// the blur radius. A tile with neither mark runs the program's code unchanged, also beside a flagged one in its wave.
+// The vote is ours: the program asks only whether the values it has blended with the history are all the same, which is too
+// late. It counts the lanes that traced, so that the 0 of a lane without a ray does not pass for a shadowed one.
+// One bias comes with the vote: a wave that agrees keeps its first rays. Where every lane has the same lit share p the mean
+// comes out low by 3/4 p (1 - p)^32, at most 0.9% of the sun (at p = 3%), and as much too high near full light; a pixel
+// alone in an otherwise dark wave by 3/4 p (1 - p). In a flagged tile the first rays stand still, and so does the vote:
+// there the error of a wave stays from frame to frame until something moves.
+// By arithmetic, not measured: four independent samples halve the noise of these tiles at any blur radius; the blocks stay
+// 2x2 pixels. By reading, the pass that picks the rates (9991e29feaa26e3e) sends a tile whose flag it meets to the half
+// rate program, so most of this should fall on the first frame of a reset. The time it costs and the picture in the game
+// are not measured.
+// The program holds its trace three times, chosen by depth. Two have this: the one for a surface at the traced pixel (from
+// _99522) and the one for sky there with a surface in the same 2x2 pixels (from _99524), whose values that surface's pixels
+// take (outlines, leaves); each votes among the lanes that run it. The first (_569) is as it was: all four pixels are sky,
+// and no surface takes its values.
+// SUN_MOVABLE_RAYS (1, which is off) is the number of rays of a traced pixel in waves that hold a pixel of something
+// movable (_63259, _32132), whose history the program caps at one sample: 2 to 4 would trade rays for calmer clothes.
+//
 // Not established:
 // - the scratch values above: the translation carries them through each walk because the code after X
 //   writes those registers under lane masks; the query leaves them their value at E;
@@ -114,6 +148,9 @@ SamplerState _68 : register(s3, space0);
 // The host top levels of the structure views (693d1d787d4a22eb.compute.views).
 RaytracingAccelerationStructure scene0 : register(t248, space1); // table at root parameter 1, dword 24 (+0x60): sites 0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16
 RaytracingAccelerationStructure scene1 : register(t249, space1); // table at root parameter 1, dword 8 (+0x20): sites 2, 5, 8, 11, 14, 17
+// Departure (header, "tiles of moving sun shadows get 4 rays"): the extra rays.
+#include "sun_reset_rays.hlsli"
+
 // The committed hit's fields the code after a site reads through the node pointers it leaves:
 // set at each commit, so that after a trace's last site they are those of the site that
 // committed last, as the console's shared committed registers are.
@@ -11199,6 +11236,8 @@ void comp_main()
                         bool _46896;
                         bool _99601;
                         bool _104307;
+                        // Departure (header, "tiles of moving sun shadows get 4 rays"): what the extra rays take from this pixel's ray set-up.
+                        SunPixel sun_first = sun_pixel(uint2(_566, _567), float3(_32724, _32729, _32791), float3(_32798, _32802, _32807), float3(_33916, _33920, _33925), asfloat(uint3(_34854, _34853, _34855)), _32719, _32170, asfloat(_32947), _34849, asfloat(_34851), _34852, _32042, _33532, _33272);
                         if (_32779)
                         {
                             float _34926 = asfloat(_34853);
@@ -11273,6 +11312,8 @@ void comp_main()
                             {
                                 _35150 = _35013;
                             }
+                            sun_first.traced = true;
+                            sun_first.far_flags = 516u | _35150;
                             float _35151 = _32802 * _33513;
                             bool _35153 = _33513 == 0.0f;
                             float _35157 = mad(_32807, _33515, mad(_32798, _33511, ((_32802 == 0.0f) || _35153) ? 0.0f : _35151));
@@ -13268,6 +13309,8 @@ void comp_main()
                                     {
                                         _47161 = _47021;
                                     }
+                                    sun_first.traced = true;
+                                    sun_first.far_flags = 516u | _47161;
                                     float _47163 = mad(_46910, _46909, mad(_46907, _46906, _46903));
                                     bool _47164 = 0.0f > _47163;
                                     uint _47312;
@@ -14600,6 +14643,26 @@ void comp_main()
                                 float _59087 = (-0.0f) - _59082;
                                 float _59090 = ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (0.0f <= _59070))))) ? _59087 : _59082) + _59070;
                                 bool _59096 = 4294967295u == _58940;
+                                // Departure (header, "tiles of moving sun shadows get 4 rays"): the traced pixel's visibility becomes the mean
+                                // of sun_rays rays, the program's own and more with other samples of the sun's disc, from the real frame number. The
+                                // vote: 1 where a first ray of the wave is lit, 2 where one is not, 4 where a lane drops its history.
+                                uint sun_vote = WaveActiveBitOr((sun_first.traced ? ((0.0f != asfloat(_58864)) ? 1u : 2u) : 0u) | (_59096 ? 4u : 0u));
+                                bool sun_differ = 3u == (3u & sun_vote);
+                                bool sun_flagged = 0u != (2u & asuint(_360.x));
+                                uint sun_rays = ((sun_flagged || (0u != (4u & sun_vote))) && sun_differ) ? uint(SUN_RESET_RAYS) : 1u;
+#if SUN_MOVABLE_RAYS > 1
+                                bool sun_movable = WaveActiveAnyTrue(_32132);
+                                if (sun_movable && sun_differ)
+                                {
+                                    sun_rays = max(sun_rays, uint(SUN_MOVABLE_RAYS));
+                                }
+#endif
+                                if (sun_rays > 1u)
+                                {
+                                    SunLight sun = { _33471, _33487, float3(-_32696, -_32705, -_32714) };
+                                    uint sun_frame = heap_ByteAddressBuffer(_346).Load<uint>(((min(((_342 ? (_340 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0);
+                                    _58864 = asuint(sun_mean(asfloat(_58864), sun_first, sun, _140, (114688u & (_367 << 12u)) >> 14u, sun_frame, sun_rays, _68));
+                                }
                                 float _59097 = _59090 * _59090;
                                 bool _59098 = _59090 == 0.0f;
                                 float _59100 = ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (0.0f <= _59068))))) ? _59087 : _59082) + _59068;
@@ -18104,6 +18167,8 @@ void comp_main()
                     bool _78100;
                     bool _99669;
                     bool _104344;
+                    // Departure (header, "tiles of moving sun shadows get 4 rays"): what the extra rays take from this pixel's ray set-up.
+                    SunPixel sun_first = sun_pixel(uint2(_388, _389), float3(_63862, _63867, _63811), float3(_63929, _63933, _63938), float3(_65039, _65043, _65048), asfloat(uint3(_65968, _65969, _65970)), _63806, _63283, asfloat(_64074), _65963, asfloat(_65965), _65967, _481, _64655, _64413);
                     if (_63917)
                     {
                         float _66037 = asfloat(_65969);
@@ -18178,6 +18243,8 @@ void comp_main()
                         {
                             _66261 = _66124;
                         }
+                        sun_first.traced = true;
+                        sun_first.far_flags = 516u | _66261;
                         float _66262 = _63933 * _64636;
                         bool _66264 = _64636 == 0.0f;
                         float _66268 = mad(_63938, _64638, mad(_63929, _64634, ((_63933 == 0.0f) || _66264) ? 0.0f : _66262));
@@ -20132,6 +20199,8 @@ void comp_main()
                                 {
                                     _78365 = _78225;
                                 }
+                                sun_first.traced = true;
+                                sun_first.far_flags = 516u | _78365;
                                 float _78367 = mad(_78114, _78113, mad(_78111, _78110, _78107));
                                 bool _78368 = 0.0f > _78367;
                                 uint _78516;
@@ -21374,6 +21443,26 @@ void comp_main()
                             float _90100 = (-0.0f) - _90095;
                             float _90103 = ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (0.0f <= _90083))))) ? _90100 : _90095) + _90083;
                             bool _90109 = 4294967295u == _89959;
+                            // Departure (header, "tiles of moving sun shadows get 4 rays"): the traced pixel's visibility becomes the mean
+                            // of sun_rays rays, the program's own and more with other samples of the sun's disc, from the real frame number. The
+                            // vote: 1 where a first ray of the wave is lit, 2 where one is not, 4 where a lane drops its history.
+                            uint sun_vote = WaveActiveBitOr((sun_first.traced ? ((0.0f != asfloat(_89885)) ? 1u : 2u) : 0u) | (_90109 ? 4u : 0u));
+                            bool sun_differ = 3u == (3u & sun_vote);
+                            bool sun_flagged = 0u != (2u & asuint(_360.x));
+                            uint sun_rays = ((sun_flagged || (0u != (4u & sun_vote))) && sun_differ) ? uint(SUN_RESET_RAYS) : 1u;
+#if SUN_MOVABLE_RAYS > 1
+                            bool sun_movable = WaveActiveAnyTrue(_63259);
+                            if (sun_movable && sun_differ)
+                            {
+                                sun_rays = max(sun_rays, uint(SUN_MOVABLE_RAYS));
+                            }
+#endif
+                            if (sun_rays > 1u)
+                            {
+                                SunLight sun = { _64594, _64610, float3(-_63836, -_63845, -_63854) };
+                                uint sun_frame = heap_ByteAddressBuffer(_346).Load<uint>(((min(((_342 ? (_340 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0);
+                                _89885 = asuint(sun_mean(asfloat(_89885), sun_first, sun, _140, (114688u & (_367 << 12u)) >> 14u, sun_frame, sun_rays, _68));
+                            }
                             float _90110 = _90103 * _90103;
                             bool _90111 = _90103 == 0.0f;
                             float _90113 = ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (0.0f <= _90081))))) ? _90100 : _90095) + _90081;
