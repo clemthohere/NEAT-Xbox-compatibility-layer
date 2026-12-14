@@ -11,6 +11,7 @@ Source: branch [`multithread`](https://github.com/clemthohere/Whiskey-multithrea
 | Game threads | The CPU's best core complex (largest L3), e.g. processors 0–15 | Same |
 | Whiskey's frame threads: the 8 list translators, relay, pacer, texture workers | Same cores as the game | The other complex(es) of the same core type, e.g. 16–31 |
 | In-world pipeline compiles and storage decompression | Any core, or E-cores on hybrid CPUs | Whiskey's cores |
+| Preparing each submission for the card (title memory copies, refreshes, its lists) | On the game's thread that submits, about 15 ms of its frame in the world | On a Whiskey thread (`larp-submit-ahead`) while the game goes on: same order, same work |
 | Driver's background shader threads ("D3D Background Thread") | Any idle processor, including the other half of a core the game is using | Whiskey's cores; Windows still picks the idlest one |
 | Pipelines compiled at once in game | Up to 3, at below-normal priority | Every steady worker, at normal priority, when Whiskey has its own cores |
 | Compile workers by installed RAM (≤16 / 24 / 32 / 64 GB) | 4 / 6 / 8 / 16 | 6 / 8 / 12 / 20, capped by free RAM at launch and throttled live when Windows runs low (now also in game) |
@@ -49,6 +50,8 @@ The first two rows leave out the one freeze each build had. Frame time percentil
 
 The frame rate does not change on this PC: it is set by the game's own main thread (100% of one core running game code) and the GPU (86%), and Whiskey can't shorten either. What changes is how often a frame comes late.
 
+Since these drives, submissions are prepared on a Whiskey thread (`LARP_SUBMIT_AHEAD`, opt-in upstream): in them the game's submitting thread spent 14.6 ms of a median 37.7 ms frame preparing, and frame time followed it. The GPU was 86% busy, so it will cap that gain; it is not measured in play yet.
+
 Both builds froze once for about 5 s. Each time, one new depth-pass pipeline took the NVIDIA driver 4.5 to 5 s to compile, and the draw must wait for it to keep the image identical. This fork does not change that yet.
 
 ## Settings
@@ -58,6 +61,7 @@ Both builds froze once for about 5 s. Each time, one new depth-pass pipeline too
 | `LARP_CORES` | `split`, `fast` (the 0.1.1 placement), `title`, `free` | `split` |
 | `LARP_PIPELINE_WORKERS` | Number of compile workers | From installed and free RAM |
 | `LARP_IN_WORLD_PIPELINE_WORKERS` | Compiles at once in game | All steady workers when split |
+| `LARP_SUBMIT_AHEAD` | `0` prepares submissions on the game's thread, as in 0.1.1 | On |
 
 `LARP_CORES=fast` restores the 0.1.1 behaviour for comparison.
 

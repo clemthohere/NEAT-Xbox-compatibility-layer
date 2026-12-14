@@ -1,4 +1,4 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! On unless `LARP_SUBMIT_AHEAD=0` (opt-in upstream): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -56,12 +56,15 @@ fn opted_value(v: &str) -> bool {
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` (or `LARP_REBAR_FAST_PATH`) is active.
+/// Whether submit ahead is active: unless `LARP_SUBMIT_AHEAD=0`. The
+/// title's thread spent a third of its frame preparing submissions in play
+/// (14.6 ms of a median 37.7 ms frame, and frame time follows it: frame
+/// ms = 22.7 + 0.81 x preparing, R^2 0.69, over 150 five-second windows);
+/// here that work runs on a layer thread, in the same order.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let wanted = crate::explicit_bool_env("LARP_SUBMIT_AHEAD")
-            .unwrap_or_else(|| crate::rebar_fast_path().submit_ahead);
+        let wanted = crate::explicit_bool_env("LARP_SUBMIT_AHEAD").unwrap_or(true);
         if !wanted {
             return false;
         }
@@ -70,7 +73,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+            "submit ahead (on; LARP_SUBMIT_AHEAD=0 turns it off): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
