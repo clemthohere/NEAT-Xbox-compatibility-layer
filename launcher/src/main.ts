@@ -669,7 +669,7 @@ function getPageTitleHtml(): string {
   if (tab !== 'Play') return esc(tab)
   if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
   if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
-  if (!ready) return 'Set up <b>Whiskey</b>'
+  if (!ready) return 'Set up <b>Get27</b>'
   return 'Grand Theft Auto <b>VI</b>'
 }
 
@@ -678,7 +678,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? 'Changes save automatically and apply on your next launch.'
-        : 'Two steps: point Whiskey at the game and at whiskey.exe. Everything else is set up for you.'
+        : 'Two steps: point Get27 at the game and at whiskey.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
@@ -1864,7 +1864,7 @@ function renderAppearanceSection(): string {
               <label for="auto-update" class="setting-label">Automatic updates</label>
             </div>
             <p class="setting-desc">${boot.updatesEnabled
-              ? 'Install verified updates and restart Whiskey on startup. Leave off to review updates first.'
+              ? 'Install verified updates and restart Get27 on startup. Leave off to review updates first.'
               : 'Updates are unavailable in this local build.'}</p>
           </div>
           <div class="setting-control-cell">
@@ -1888,7 +1888,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Color Theme</span>
             </div>
-            <p class="setting-desc">Applies to the Whiskey launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Bourbon is the default.</p>
+            <p class="setting-desc">Applies to the Get27 launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Forest is the default.</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -3483,7 +3483,7 @@ function renderSaves(): string {
         <div class="runtimes-summary-top">
           <span class="card-title">Coming from LarpCity?</span>
         </div>
-        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current Whiskey saves are backed up first, never deleted.</span></div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current Get27 saves are backed up first, never deleted.</span></div>
       </div>
       <div class="runtimes-top-actions">
         <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
@@ -3792,10 +3792,10 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `Whiskey v${updateInfo.latestVersion} is available — click to install`
+      railBtn.title = `Get27 v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `Whiskey v${version} — check for updates (GitHub)`
+      railBtn.title = `Get27 v${version} — check for updates (GitHub)`
     }
   }
 
@@ -3835,7 +3835,7 @@ function drawUpdateUi(): void {
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>Whiskey v${esc(updateInfo.latestVersion)} is available</strong>
+          <strong>Get27 v${esc(updateInfo.latestVersion)} is available</strong>
           <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
@@ -3868,7 +3868,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
         await installUpdate()
       }
     } else if (manual) {
-      setNotice(`Whiskey v${info.currentVersion} is up to date.`)
+      setNotice(`Get27 v${info.currentVersion} is up to date.`)
     }
   } catch (error) {
     if (manual) setNotice(error, true)
@@ -3881,7 +3881,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
 async function installUpdate(): Promise<void> {
   if (updateInstalling) return
   if (isBusyProcess()) {
-    setNotice('Stop Whiskey before installing an update.', true)
+    setNotice('Stop the game before installing an update.', true)
     return
   }
   if (runtimeBusy) {
@@ -4379,14 +4379,12 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="Launcher navigation">
-          <div class="wordmark" data-tauri-drag-region aria-label="Whiskey">
+          <div class="wordmark" data-tauri-drag-region aria-label="Get27">
             <svg class="rocks" viewBox="0 0 32 34" aria-hidden="true">
-              <path d="M3 14.5Q10 11 17 14T29 14L27 29H5Z" fill="var(--accent)"/>
-              <path d="M2 4H30L27.5 29Q27 31 25 31H7Q5 31 4.5 29Z" fill="none" stroke="currentColor" stroke-width="2"/>
-              <rect x="9" y="10" width="11" height="11" rx="2" transform="rotate(-22 14 15)" fill="currentColor" fill-opacity=".65"/>
-              <path d="M7 27H25" stroke="var(--bg)" stroke-width="1.5"/>
+              <path d="M16 2L24 13H20L27 22H22L29 31H3L10 22H5L12 13H8Z" fill="var(--accent)"/>
+              <path d="M14.5 31H17.5V34H14.5Z" fill="currentColor"/>
             </svg>
-            <span class="wordmark-name" data-tauri-drag-region>Whiskey</span>
+            <span class="wordmark-name" data-tauri-drag-region>Get27</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
             ${TABS.map(
@@ -4405,7 +4403,7 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <p class="foundation-credit">
-              <button type="button" class="creator-tag" data-action="fork-github" title="Open Whiskey-multithread on GitHub">Whiskey-multithread on GitHub ↗</button>
+              <button type="button" class="creator-tag" data-action="fork-github" title="Open Get27 on GitHub">Get27 on GitHub ↗</button>
               based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation
             </p>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub)">
@@ -4427,7 +4425,7 @@ function mountShell(): void {
           </header>
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
-              <div class="update-banner" id="update-banner" role="region" aria-label="Whiskey update" hidden></div>
+              <div class="update-banner" id="update-banner" role="region" aria-label="Get27 update" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>

@@ -232,7 +232,7 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop Whiskey before installing an update"
+                "Stop the game before installing an update"
             );
             updater::install_and_restart(&app, &larp_exe)
         })())
