@@ -87,6 +87,7 @@ enum Work {
     /// A title submission (to the queue at this address) whose lists' calls
     /// are written down: closed, and waited for here until translated
     /// ([`crate::queue::run_written`]).
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
     Written(usize, crate::list::ThinClosed),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
@@ -203,6 +204,7 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
 
 /// Enqueues a title submission to the queue at `queue` whose lists are
 /// closed and may still be translating (taken starting at `began`).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
 pub(crate) fn push_written(queue: usize, closed: crate::list::ThinClosed, began: Instant) {
     add(CALLS, 1);
     add(LISTS, closed.lists() as u64);
@@ -213,6 +215,7 @@ pub(crate) fn push_written(queue: usize, closed: crate::list::ThinClosed, began:
 /// Whether submissions whose lists' calls are written down wait for their
 /// translation here rather than on the title's thread: unless
 /// `LARP_SUBMIT_AHEAD_WAIT=title` (to compare).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
 pub(crate) fn waits_for_translation() -> bool {
     static HERE: OnceLock<bool> = OnceLock::new();
     *HERE.get_or_init(|| {
@@ -294,6 +297,7 @@ fn worker() {
             add(LATE, 1);
         }
         let began = Instant::now();
+        let _asked = crate::cardzones::Asked::at(at);
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");

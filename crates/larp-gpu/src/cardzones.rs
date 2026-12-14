@@ -521,12 +521,14 @@ fn behind_name(behind: u8) -> &'static str {
 
 /// How lists came to their queue: the submission they were sent as, by a
 /// number of its own (0: none taken); what the queue's clock read before
-/// the call that sent its first lists (0: not read); and the waits put on
-/// the queue ahead of them (`WAIT_` bits).
+/// the call that sent its first lists (0: not read); what it read when the
+/// title asked for the work they carry, by [`Asked`] (0: not known); and
+/// the waits put on the queue ahead of them (`WAIT_` bits).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
+    asked: u64,
     behind: u8,
 }
 
@@ -534,9 +536,17 @@ impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let (clock, hz) = host.queue_clock(queue).unwrap_or((0, 0));
+        // The title's call, on the queue's clock: as long before this
+        // reading as it is before now.
+        let asked = match ASKED.get() {
+            Some(at) if clock != 0 && hz != 0 => clock.saturating_sub((at.elapsed().as_secs_f64() * hz as f64) as u64),
+            _ => 0,
+        };
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock,
+            asked,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
@@ -545,7 +555,34 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, asked: 0, behind: 0 }) };
+    /// When the title made the call whose work this thread sends: set by
+    /// [`Asked`] while it lives.
+    static ASKED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// While it lives, the work this thread sends is of a title call made at
+/// the given time: the time a queue stood with nothing to run before it
+/// is told apart by whether the title had made the call yet ([`between`]).
+/// With the sums on only.
+pub(crate) struct Asked(bool);
+
+impl Asked {
+    pub(crate) fn at(at: std::time::Instant) -> Self {
+        let on = times();
+        if on {
+            ASKED.set(Some(at));
+        }
+        Asked(on)
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if self.0 {
+            ASKED.set(None);
+        }
+    }
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -824,6 +861,10 @@ struct Gaps {
     /// Before a submission's first list, until the submission was sent:
     /// the queue had nothing to run.
     unsent: Sum,
+    /// Of `unsent`, when the title's call is known ([`Asked`]): until the
+    /// call, and from it until the send (the layer preparing the work).
+    unasked: Sum,
+    asked: Sum,
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
@@ -881,6 +922,11 @@ fn between(queue: usize, late: u64) -> Gaps {
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
+                if s.sent.asked != 0 {
+                    let asked = s.sent.asked.clamp(spans.reach, cut);
+                    gaps.unasked.add(asked - spans.reach);
+                    gaps.asked.add(cut - asked);
+                }
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
@@ -1023,6 +1069,8 @@ pub(crate) fn report() {
         gap(gaps.all, format!("{BETWEEN}{tag}"));
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
+        gap(gaps.unasked, format!("{BETWEEN}: a submission not yet sent, the title's call not yet made{tag}"));
+        gap(gaps.asked, format!("{BETWEEN}: a submission not yet sent, the title's call made: the layer preparing it{tag}"));
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
         for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
             if s.stretches > 0 {
