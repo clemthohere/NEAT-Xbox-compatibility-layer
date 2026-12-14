@@ -3560,7 +3560,7 @@ function renderSaves(): string {
         <div class="runtimes-summary-top">
           <span class="card-title">Coming from LarpCity?</span>
         </div>
-        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current Get27 saves are backed up first, never deleted.</span></div>
+        <div class="runtimes-dir is-text"><span class="runtimes-dir-text">Bring your story saves over. Your current Get27 saves are backed up first, never deleted.</span></div>
       </div>
       <div class="runtimes-top-actions">
         <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
@@ -3587,7 +3587,7 @@ function renderSetup(): string {
               <span>${setupLoading ? 'Checking…' : problems.length ? `${problems.length} to look at` : setupChecks.length ? 'All good' : 'Not checked'}</span>
             </span>
           </div>
-          <div class="runtimes-dir"><span class="runtimes-dir-text">${needsAdmin ? 'Some fixes ask for administrator approval once. ' : ''}Nothing changes until you press a button.</span></div>
+          <div class="runtimes-dir is-text"><span class="runtimes-dir-text">${needsAdmin ? 'Some fixes ask for administrator approval once. ' : ''}Nothing changes until you press a button.</span></div>
         </div>
         <div class="runtimes-top-actions">
           <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>Recheck</span></button>
