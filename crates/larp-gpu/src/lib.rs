@@ -15,6 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod critical;
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
@@ -139,6 +140,8 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -149,9 +152,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread,
+    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
-    set_frame_threads, window_input,
+    require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -238,6 +241,12 @@ pub(crate) fn optimization(name: &str) -> bool {
 pub(crate) fn cut_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| optimization("LARP_CUT_BATCH"))
+}
+
+// Capture complete present intervals without per-draw resource logging.
+pub(crate) fn present_intervals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cut_trace() || std::env::var("LARP_PRESENT_INTERVALS").is_ok_and(|v| v == "1"))
 }
 
 pub(crate) fn cut_trace() -> bool {

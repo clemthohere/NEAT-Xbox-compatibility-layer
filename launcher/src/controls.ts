@@ -165,7 +165,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Runs compute workloads on a dedicated D3D12 compute queue for higher 1% lows. Turn Off if you experience GPU device-removed crashes on older drivers.',
+    description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
     control: 'toggle',
   },
   {
@@ -177,9 +177,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Command recording threads (valid range: 5–8; runtime clamps outside this range).',
+    description: 'Auto keeps 5 recording workers with async compute and requests up to 8 when it is off. Manual choices above 5 disable game async compute.',
     control: 'select',
-    choices: pairChoices('5', '6', '7', '8'),
+    choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
   {
     key: 'dlssPreset',

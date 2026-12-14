@@ -1,35 +1,28 @@
-# Whiskey 0.1.1
+# Whiskey 0.1.2
 
 **Windows x64 · NVIDIA RTX · Direct3D 12**  
 Created by [@frizzynero on X](https://x.com/frizzynero)  
 Credit goes to Skuza and Vodka for the foundation.
 
-Whiskey is a Windows compatibility layer for the Xbox Series platform. The Bourbon launcher lets you choose a game folder, install runtimes, prepare shaders, edit controls and manage graphics settings. Whiskey 0.1.1 uses the [VODKA v0.7.0 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.0).
+Whiskey is a Windows compatibility layer for the Xbox Series platform. The Bourbon launcher lets you choose a game folder, install runtimes, prepare shaders, edit controls and manage graphics settings. Whiskey 0.1.2 uses the [VODKA v0.7.1 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.1).
 
 **Bring your own legally obtained game files.** This independent project includes no game installation, saves, shader cache or proprietary runtime downloads. It has no affiliation with the publisher or platform holder.
 
 **[Download for Windows x64](https://github.com/nerofrizzy/Whiskey/releases/latest/download/whiskey-win64.zip)** · [Releases](https://github.com/nerofrizzy/Whiskey/releases) · [Report an issue](https://github.com/nerofrizzy/Whiskey/issues)
 
-## Visual hotfix
+## What’s new in 0.1.2
 
-Version 0.1.1 fixes the flickering black squares on sunlit surfaces. In **PC Setup**, the optional [Spotify Radio v2.0.1](https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1) link opens the third-party release page. The add-on requires a separate installation and has not been verified with Whiskey.
+- Updated the engine foundation to [VODKA v0.7.1](https://github.com/skuza-oss/vodka/releases/tag/v0.7.1) while preserving Whiskey's Bourbon launcher, isolated settings, and signed GitHub Releases updater. Credit goes to Skuza and VODKA for the foundation.
+- Fixed flickering and color-stippling on store doors, metal panels, and reflective surfaces (`AliasPolicy` `R11G11B10_FLOAT` isolation on both placed and tiled alias pools, `ACCESS_COMMON` barrier preservation, DLSS bias mask, and full-res reflection temporal resolve updates).
+- Fixed colorful neon-green and orange-red edge artifacts at night along shorelines, docks, water, and islands (`CS_TemporalResolve2_Water` guards + zero-clearing discarded pooled `R11G11B10_FLOAT` RT/UAV targets).
+- Smoother open-world traversal, shoreline/street transitions, driving, and close-up hair/shadow rendering via default first-visit pipeline prewarming, reusable VRAM slab ranges for small buffer copies, Wave32 wave-local shadow-mask bodies, and 128 KiB fed graphics/window heap alignment padding.
+- Retains **PC Setup** link to optional [Spotify Radio v2.0.1](https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1) (requires separate installation; compatibility unverified).
 
-## Graphics and performance from v0.1.0
+## Engine highlights
 
-**34.3 FPS median at native 4K** on an RTX 4080 16 GB and Core i9-12900K, with Series X rendering and hardware ray tracing. Upscaling and frame generation were off.
-
-| Controlled prologue run | Result |
-| --- | ---: |
-| Output and internal target | 3840 × 2160 at 1.0× |
-| Sample | 120 seconds · 4,289 frame intervals |
-| Median of reporting windows | 34.3 FPS |
-| Mean of reporting windows | 34.7 FPS |
-| Frame times at p50 / p95 / p99 | 29.1 / 33.3 / 41.5 ms |
-| Median CPU preparation time | 4.8 ms |
-
-The historical stock v0.5.4 run measured 21.95 FPS. That puts this result **about 56% higher** in the same prologue sequence. The builds differ in rendering fixes and runtime configuration, so this comparison shows progress across the project. It does not isolate the effect of any one change.
-
-These measurements are from the earlier v0.1.0 renderer with a warm cache. Hardware, scenes and drivers affect results.
+- Built on the [VODKA v0.7.1](https://github.com/skuza-oss/vodka/releases/tag/v0.7.1) engine with full hardware ray tracing and Direct3D 12 support for NVIDIA RTX GPUs.
+- Direct GPU resource bindings (`.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`) and NVIDIA-tuned shader translation with verified replacement shaders.
+- Overlapping graphics and compute execution with VRAM alias pooling and residency management.
 
 ## Start playing
 
@@ -70,7 +63,7 @@ The packaging script uses a clean Git commit for the build ID. If starting from 
 ```powershell
 git init -b main
 git add --all
-git -c user.name=Builder -c user.email=builder@localhost commit -m "Import Whiskey 0.1.1"
+git -c user.name=Builder -c user.email=builder@localhost commit -m "Import Whiskey 0.1.2"
 ```
 
 From a clean checkout run the following command.

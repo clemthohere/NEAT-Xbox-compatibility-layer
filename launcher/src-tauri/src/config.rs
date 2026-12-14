@@ -82,7 +82,7 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
             lazy_pipelines: false,
             perf_overlay: false,
             ultrawide: false,
@@ -197,7 +197,10 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
-                let clamped = config.launch.subrender_workers.clamp(5, 8);
+                let clamped = match config.launch.subrender_workers {
+                    0 => 0,
+                    n => n.clamp(5, 8),
+                };
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
@@ -269,8 +272,8 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
-            (5..=8).contains(&options.subrender_workers),
-            "Subrender workers must be between 5 and 8"
+            matches!(options.subrender_workers, 0 | 5..=8),
+            "Choose Auto or 5 to 8 subrender workers"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -435,6 +438,19 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_recording_is_only_the_default_for_new_profiles() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert_eq!(config.launch.subrender_workers, 0);
+        assert!(config.launch.async_compute);
+        for n in 0..=9 {
+            config.launch.subrender_workers = n;
+            assert_eq!(config.validate().is_ok(), matches!(n, 0 | 5..=8));
+        }
+        let existing: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":8}}"#).unwrap();
+        assert_eq!(existing.launch.subrender_workers, 8);
+    }
 
     #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
