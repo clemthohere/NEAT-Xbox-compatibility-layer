@@ -519,12 +519,25 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+/// The title presents: the frame its submission ends with, taken at the
+/// title's call (before its submit thread can begin the next one), for
+/// [`present_begin`]; 0 without the mode.
+pub(crate) fn present_frame() -> u64 {
+    if api().is_none() {
+        return 0;
+    }
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    frame
+}
+
+/// The present of `frame` ([`present_frame`]) is made now: its submission
+/// ends and its present begins; the frame for [`present_end`], 0 for none.
+pub(crate) fn present_begin(frame: u64) -> u64 {
+    if frame == 0 {
+        return 0;
+    }
+    let Some(api) = api() else { return 0 };
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);

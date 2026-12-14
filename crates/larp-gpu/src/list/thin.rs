@@ -1107,6 +1107,7 @@ pub(crate) struct Closed {
 /// the list has run (the module's notes), and a list runs after its
 /// submission. Each recording is held until its list of ours is taken, so
 /// the title's reset of its list makes a new recording and a new list.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
 pub(crate) fn close_written(lists: &[This]) -> Option<Closed> {
     lists.iter().all(|&l| is_front(l)).then(|| close(lists))
 }
@@ -1147,6 +1148,7 @@ fn close(lists: &[This]) -> Closed {
 
 impl Closed {
     /// Lists in the submission.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
     pub(crate) fn lists(&self) -> usize {
         self.lists
     }

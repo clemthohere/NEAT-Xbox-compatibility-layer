@@ -1129,6 +1129,12 @@ pub(crate) fn presented() -> u64 {
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
 /// state.
+///
+/// With [`crate::submitahead::presents_ahead`] the present is queued on
+/// `larp-submit-ahead` behind every call before it and the title goes on;
+/// else the title waits here until those calls have run. What it reads of
+/// the title's memory (the plane descriptions) and the frame's Reflex
+/// number are taken here, on the title's thread, in both cases.
 extern "system" fn present(
     _: This,
     planes: u32,
@@ -1138,7 +1144,73 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    crate::submitahead::drain(crate::submitahead::Drain::Present);
+    let ahead = crate::submitahead::presents_ahead();
+    if !ahead {
+        crate::submitahead::drain(crate::submitahead::Drain::Present);
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let shown = unsafe { Shown::read(planes, plane_parameters) };
+    let reflex = if shown.planes.is_some() { crate::reflex::present_frame() } else { 0 };
+    if ahead {
+        crate::submitahead::push_present(move || present_now(shown, reflex));
+    } else {
+        present_now(shown, reflex);
+    }
+    S_OK
+}
+
+/// What the title presents, read at its call: the base plane's first
+/// resource (its address), that resource's host copy, and the host copies
+/// of the planes laid over it in their order.
+struct Shown {
+    planes: Option<(usize, std::sync::Arc<crate::resource::HostTexture>, Vec<std::sync::Arc<crate::resource::HostTexture>>)>,
+}
+
+impl Shown {
+    /// # Safety
+    /// `plane_parameters` holds `planes` plane descriptions, or is null.
+    unsafe fn read(planes: u32, plane_parameters: *const Plane) -> Self {
+        if planes == 0 || plane_parameters.is_null() {
+            return Self { planes: None };
+        }
+        // SAFETY: the title passes `planes` plane descriptions.
+        let all = unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) };
+        // Under HDR10 with two planes (Series S), `frame_end` passes the sRGB HUD
+        // plane first and the HDR10 scene plane (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 = 12)
+        // second. The HDR10 scene is the base and the HUD blends over it.
+        const HDR10_COLOUR_SPACE: u32 = 12;
+        let base = all
+            .iter()
+            .position(|p| p.colour_space == HDR10_COLOUR_SPACE && p.count > 0 && !p.resources.is_null())
+            .unwrap_or(0);
+        let Some(plane) = all.get(base).filter(|plane| plane.count > 0 && !plane.resources.is_null()) else {
+            return Self { planes: None };
+        };
+        // SAFETY: the plane lists `count` resources.
+        let resource = unsafe { *plane.resources };
+        let Some((texture, _)) = crate::resource::host_side(resource) else {
+            return Self { planes: None };
+        };
+        // The remaining planes, laid over the base plane in order.
+        let over: Vec<_> = all
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != base)
+            // SAFETY: each plane lists `count` resources.
+            .filter_map(|(_, plane)| unsafe {
+                (plane.count > 0 && !plane.resources.is_null())
+                    .then(|| crate::resource::host_copy(*plane.resources))
+                    .flatten()
+            })
+            .collect();
+        Self { planes: Some((resource as usize, texture, over)) }
+    }
+}
+
+/// The present itself ([`present`]), on the title's thread or queued on
+/// `larp-submit-ahead`: what queues hold runs, then the picture is shown;
+/// `reflex` is the frame [`crate::reflex::present_frame`] took.
+fn present_now(shown: Shown, reflex: u64) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1199,49 +1271,24 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0 && !plane_parameters.is_null() {
-        // SAFETY: the title passes `planes` plane descriptions.
-        let all = unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) };
-        // Under HDR10 with two planes (Series S), `frame_end` passes the sRGB HUD
-        // plane first and the HDR10 scene plane (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 = 12)
-        // second. The HDR10 scene is the base and the HUD blends over it.
-        const HDR10_COLOUR_SPACE: u32 = 12;
-        let base = all
-            .iter()
-            .position(|p| p.colour_space == HDR10_COLOUR_SPACE && p.count > 0 && !p.resources.is_null())
-            .unwrap_or(0);
-        if let Some(plane) = all.get(base)
-            && plane.count > 0
-            && !plane.resources.is_null()
-            // SAFETY: the plane lists `count` resources.
-            && let resource = unsafe { *plane.resources }
-            && let Some((texture, _)) = crate::resource::host_side(resource)
-            && let Some(host) = crate::host::host()
-        {
-            #[cfg(feature = "diagnostics")]
-            if crate::capture::listed(frame) {
-                tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
-            }
-            // The remaining planes, laid over the base plane in order.
-            let over: Vec<_> = all
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i != base)
-                // SAFETY: each plane lists `count` resources.
-                .filter_map(|(_, plane)| unsafe {
-                    (plane.count > 0 && !plane.resources.is_null())
-                        .then(|| crate::resource::host_copy(*plane.resources))
-                        .flatten()
-                })
-                .collect();
-            let reflex = crate::reflex::present_begin();
-            let shown = host.present(&texture, &over, frame);
-            crate::reflex::present_end(reflex);
-            #[cfg(feature = "diagnostics")]
-            blinks(frame, resource, shown);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = shown;
+    if let Some((resource, texture, over)) = shown.planes
+        && let Some(host) = crate::host::host()
+    {
+        #[cfg(feature = "diagnostics")]
+        let resource = resource as This;
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = resource;
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::listed(frame) {
+            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
+        let reflex = crate::reflex::present_begin(reflex);
+        let shown = host.present(&texture, &over, frame);
+        crate::reflex::present_end(reflex);
+        #[cfg(feature = "diagnostics")]
+        blinks(frame, resource, shown);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = shown;
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
@@ -1251,7 +1298,6 @@ extern "system" fn present(
     }
     // The profiler's frame: from present to present.
     larp_tracy::frame_mark();
-    S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.

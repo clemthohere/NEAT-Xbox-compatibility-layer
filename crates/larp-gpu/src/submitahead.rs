@@ -22,8 +22,13 @@
 //!   (`crate::queue::Ahead::run`), plus any queue `Signal` or `Wait` made while
 //!   queued calls are still pending.
 //!
+//! The title's `PresentX` is queued too ([`push_present`], unless
+//! `LARP_PRESENT_AHEAD=0`): it runs behind every call before it, and the
+//! title waits only for the present before it, so at most one present is in
+//! flight.
+//!
 //! Drain points ([`drain`]) where the title thread waits until every call
-//! queued so far has executed: `PresentX`, final queue `Release`, blocking
+//! queued so far has executed: `PresentX` (with `LARP_PRESENT_AHEAD=0`), final queue `Release`, blocking
 //! `SetEventOnCompletion` with no event handle, and a null-queue
 //! `ExecuteCommandLists`. (Upstream also drains on queue `Suspend`; this tree
 //! has no queue suspend method, so there is no such drain point here.)
@@ -33,9 +38,10 @@
 //! Lease lifetimes are thread-independent: [`keep_small`](crate::host)'s
 //! `(lease, list)` holds and `Deferred::copies_held` travel with the
 //! detached lists and are kept until the flight the worker's `execute_late`
-//! starts lands, whichever thread started it. `cardzones::frame()` runs on
-//! the title's present after the present drain, so no detached list can race
-//! it.
+//! starts lands, whichever thread started it. `cardzones::frame()` runs in
+//! the present after every call queued before it (on `larp-submit-ahead`, or
+//! on the title's thread after the present drain), so no detached list can
+//! race it.
 //!
 //! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
 //! Logs a periodic summary line alongside the frame line ([`line`]).
@@ -87,6 +93,7 @@ enum Work {
     /// A title submission (to the queue at this address) whose lists' calls
     /// are written down: closed, and waited for here until translated
     /// ([`crate::queue::run_written`]).
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
     Written(usize, crate::list::ThinClosed),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
@@ -170,11 +177,12 @@ fn started() -> bool {
     })
 }
 
-/// Enqueues `work` in FIFO order behind previously queued calls.
-fn push(work: Work) {
+/// Enqueues `work` in FIFO order behind previously queued calls: the count
+/// of calls pushed so far, this one with them (0 if it ran here).
+fn push(work: Work) -> u64 {
     if !started() {
         run(work);
-        return;
+        return 0;
     }
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
@@ -189,8 +197,10 @@ fn push(work: Work) {
     line.pushed += 1;
     PUSHED.store(line.pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    let pushed = line.pushed;
     drop(line);
     GIVEN.notify_one();
+    pushed
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
@@ -203,6 +213,7 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
 
 /// Enqueues a title submission to the queue at `queue` whose lists are
 /// closed and may still be translating (taken starting at `began`).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
 pub(crate) fn push_written(queue: usize, closed: crate::list::ThinClosed, began: Instant) {
     add(CALLS, 1);
     add(LISTS, closed.lists() as u64);
@@ -213,6 +224,7 @@ pub(crate) fn push_written(queue: usize, closed: crate::list::ThinClosed, began:
 /// Whether submissions whose lists' calls are written down wait for their
 /// translation here rather than on the title's thread: unless
 /// `LARP_SUBMIT_AHEAD_WAIT=title` (to compare).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
 pub(crate) fn waits_for_translation() -> bool {
     static HERE: OnceLock<bool> = OnceLock::new();
     *HERE.get_or_init(|| {
@@ -235,6 +247,35 @@ pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     push(Work::Call(Box::new(call)));
 }
 
+/// Whether the title's present is queued behind its calls ([`push_present`])
+/// rather than waiting for them: unless `LARP_PRESENT_AHEAD=0`, and not in
+/// diagnostics builds (their present hooks look at the title's state).
+pub(crate) fn presents_ahead() -> bool {
+    static AHEAD: OnceLock<bool> = OnceLock::new();
+    *AHEAD.get_or_init(|| {
+        let ahead = cfg!(not(feature = "diagnostics"))
+            && on()
+            && crate::explicit_bool_env("LARP_PRESENT_AHEAD").unwrap_or(true);
+        if on() {
+            tracing::info!(ahead, "submit ahead: the title's present queued behind its calls on larp-submit-ahead (LARP_PRESENT_AHEAD=0: the title waits for them)");
+        }
+        ahead
+    })
+}
+
+/// The count of calls pushed once the last present was ([`push_present`]).
+static PRESENT_PUSHED: AtomicU64 = AtomicU64::new(0);
+
+/// Enqueues the title's present behind every call before it. First waits
+/// until the present before has run (counted as a wait at present): one
+/// present in flight at most, so the title is never more than a frame ahead
+/// of the picture shown.
+pub(crate) fn push_present(present: impl FnOnce() + Send + 'static) {
+    wait_until(PRESENT_PUSHED.load(Relaxed), Drain::Present);
+    let pushed = push(Work::Call(Box::new(present)));
+    PRESENT_PUSHED.store(pushed, Relaxed);
+}
+
 /// Waits until every call enqueued before this point has run.
 /// No-op on the worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
@@ -245,9 +286,17 @@ pub(crate) fn drain(why: Drain) {
 }
 
 fn wait_all(why: Drain) {
+    let target = lock().pushed;
+    wait_until(target, why);
+}
+
+/// Waits until `target` calls have run.
+fn wait_until(target: u64, why: Drain) {
+    if DONE.load(SeqCst) >= target {
+        return;
+    }
     let began = Instant::now();
     let mut line = lock();
-    let target = line.pushed;
     if line.done >= target {
         return;
     }

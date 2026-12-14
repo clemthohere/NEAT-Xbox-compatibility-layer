@@ -2986,6 +2986,7 @@ pub(crate) use thin::{Closed as ThinClosed, Translated as ThinTranslated};
 /// A submission's lists, if their calls are all written down, closed on the
 /// title's thread; their translation is waited for on `larp-submit-ahead`
 /// ([`thin_finish_written`]).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
 pub(crate) fn thin_close_written(lists: &[This]) -> Option<ThinClosed> {
     thin::close_written(lists)
 }
