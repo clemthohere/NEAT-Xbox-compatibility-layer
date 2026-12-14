@@ -561,7 +561,15 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    tracing::debug!(
+    // With the card's times on (`LARP_CARD_TIMES=1`), at info: a release
+    // build logs no debug line, and these say what the waits for the copy
+    // queue ([`Host::behind_copies`]) are behind.
+    macro_rules! said {
+        ($($line:tt)*) => {
+            if crate::cardzones::times() { tracing::info!($($line)*) } else { tracing::debug!($($line)*) }
+        };
+    }
+    said!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
