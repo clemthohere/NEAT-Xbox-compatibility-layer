@@ -1,18 +1,20 @@
 /* ============================================================================
- * Get27 launcher shell: "Canopy", Studio edition.
+ * Get27 launcher shell.
  *
  * Loaded after style.css and layered over it. Every colour comes from the 14
  * theme tokens (theme.css / Palette Studio), so all presets, light ones
  * included, keep working. The rules this file follows:
- *   - Home is a key-art screen: a backdrop drawn in code (scene.ts) fills the
- *     window, the title and one Play sit on it, the loadout panel beside it;
+ *   - Home is an overview: status and Play on top, the launch settings in a
+ *     two-column panel below; a faint backdrop drawn in code (scene.ts) sits
+ *     behind everything;
  *   - one bar on top holds the mark, the views and the window buttons;
  *   - one typeface (Inter, variable), sentence case, three weights
  *     (400 text, 500 labels and controls, 600 titles); no tracked capitals;
  *   - flat surfaces separated by hairlines; no glows, gradients or sheens;
  *     the only shadow is a soft one under floating panels;
  *   - the accent marks the main action, on states and focus, nothing else;
- *     selected choices are neutral.
+ *     selected choices are neutral. The default theme is a neutral graphite
+ *     whose accent is near-white.
  * Sizes are for a 1040x700 window; main.ts zooms the whole page with the window.
  * ============================================================================ */
 
@@ -51,8 +53,8 @@
   --glass: color-mix(in srgb, var(--bg-elevated) 80%, transparent);
   --glass-line: var(--line);
   --float-shadow: 0 24px 48px -28px rgba(0, 0, 0, 0.6);
-  --accent-hi: color-mix(in oklab, var(--accent) 86%, #ffffff);
-  --accent-lo: color-mix(in oklab, var(--accent) 88%, #000000);
+  --accent-hi: color-mix(in oklab, var(--accent) 88%, var(--bg));
+  --accent-lo: color-mix(in oklab, var(--accent) 78%, var(--bg));
   --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
@@ -143,14 +145,19 @@ select:disabled {
   transition: opacity 0.6s var(--ease);
 }
 
+
 .scene-svg {
   width: 100%;
   height: 100%;
   display: block;
 }
 
+.scene {
+  opacity: 0.6;
+}
+
 .app-frame:not([data-view="Play"]) .scene {
-  opacity: 0.4;
+  opacity: 0.35;
 }
 
 /* behind a page only the forest stays: no moon or aurora showing through text */
@@ -303,7 +310,7 @@ select:disabled {
 }
 
 .brand-name b {
-  color: var(--accent);
+  color: inherit;
   font-weight: 600;
 }
 
@@ -694,10 +701,10 @@ select:disabled {
   display: inline-flex;
   align-items: center;
   gap: 14px;
-  height: 56px;
-  min-width: 280px;
+  height: 54px;
+  min-width: 270px;
   max-width: 100%;
-  padding: 0 26px 0 20px;
+  padding: 0 24px 0 20px;
   border: 0;
   border-radius: var(--r);
   background: var(--accent);
@@ -1058,83 +1065,70 @@ select:disabled {
 }
 
 /* ---------------------------------------------------------------------------
- * Home: hero on the left, loadout on the right
+ * Home: an overview with Play, live stats while running, then the launch
+ * settings in a two-column grid
  * ------------------------------------------------------------------------ */
 
 .app-frame[data-view="Play"] .canvas-inner {
   max-width: none;
-  height: 100%;
-  min-height: 560px;
-  padding: 0 32px 28px 40px;
+  padding: 34px var(--page-inset) 28px;
 }
 
 .home {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 420px;
-  align-items: end;
-  gap: 40px;
-  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
 }
 
-.hero {
+.overview {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 32px;
+  padding-bottom: 4px;
+}
+
+.overview-copy {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 22px;
-  padding-bottom: 2px;
-}
-
-.hero-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .hero-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 44px;
+  font-size: 28px;
   font-weight: 600;
-  line-height: 1.05;
-  letter-spacing: -0.024em;
+  line-height: 1.15;
+  letter-spacing: -0.022em;
   text-transform: none;
-  text-wrap: balance;
   color: var(--fg);
-  text-shadow: none;
 }
 
 .hero-title b {
   color: inherit;
   font-weight: inherit;
-  text-shadow: none;
 }
 
 .hero-meta {
-  max-width: 56ch;
-  font-size: 14px;
+  max-width: 60ch;
+  font-size: 13.5px;
   color: var(--fg-muted);
 }
 
-.hero-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  max-width: 100%;
-  margin-top: 2px;
-}
-
-.hero .facts-bar {
+.overview .facts-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 22px;
+  gap: 6px 20px;
+  margin-top: 10px;
   padding: 0;
   background: transparent;
   border: 0;
   border-radius: 0;
 }
 
-.hero .fact-item {
+.overview .fact-item {
   height: auto;
   padding: 0;
   gap: 7px;
@@ -1146,28 +1140,44 @@ select:disabled {
   font-weight: 500;
 }
 
-.hero .fact-item.clickable:hover {
+.overview .fact-item.clickable:hover {
   background: transparent;
   color: var(--fg);
 }
 
-.hero .fact-item svg {
+.overview .fact-item svg {
   width: 13px;
   height: 13px;
 }
 
-/* the loadout: the quick settings as one panel */
+.overview-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+
+/* panels on Home: near-solid, one hairline, no shadow */
+.home .glass {
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  box-shadow: none;
+  backdrop-filter: blur(20px);
+}
+
+/* the launch settings */
 .loadout {
-  align-self: end;
   min-width: 0;
-  padding: 18px 20px 20px;
+  padding: 18px 22px 22px;
 }
 
 .loadout-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
+  margin: 0 0 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
 }
 
 .section-title {
@@ -1179,28 +1189,29 @@ select:disabled {
   color: var(--fg);
 }
 
-.loadout .quick-grid {
+/* the quick settings and the MFG card share one two-column grid */
+.loadout #quick-graphics-body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px 12px;
-  background: transparent;
+  gap: 20px 32px;
+  align-items: end;
+}
+
+.loadout .quick-grid {
+  display: contents;
 }
 
 .loadout .quick-item {
-  grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 7px;
+  gap: 8px;
+  min-width: 0;
   min-height: 0;
   margin: 0;
   padding: 0;
   border: 0;
   background: transparent;
-}
-
-.loadout .quick-item:nth-child(-n+2) {
-  grid-column: auto;
 }
 
 .loadout .quick-copy {
@@ -1213,7 +1224,7 @@ select:disabled {
 .loadout .quick-label {
   flex: none;
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   letter-spacing: -0.003em;
   text-transform: none;
@@ -1222,15 +1233,13 @@ select:disabled {
 
 .loadout .quick-hint {
   min-width: 0;
-  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
   font-weight: 400;
-  line-height: 1.35;
+  line-height: 1.4;
   color: var(--fg-subtle);
-}
-
-/* the two half-width items keep their hint as a tooltip */
-.loadout .quick-item:nth-child(-n+2) .quick-hint {
-  display: none;
 }
 
 .loadout .quick-pair {
@@ -1265,8 +1274,9 @@ select:disabled {
 }
 
 .loadout .mfg-inline-bar {
-  margin-top: 18px;
-  padding: 11px 12px 11px 14px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 10px 14px;
   gap: 12px;
   border: 0;
   border-radius: var(--r);
@@ -1274,14 +1284,10 @@ select:disabled {
   box-shadow: inset 0 0 0 1px var(--line);
 }
 
-.loadout .mfg-inline-bar + .mfg-inline-bar {
-  margin-top: 8px;
-}
-
 .mfg-inline-bar.is-missing {
   border: 0;
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+  box-shadow: inset 0 0 0 1px var(--line-hi);
 }
 
 .mfg-inline-info {
@@ -1291,6 +1297,7 @@ select:disabled {
 
 .loadout .mfg-inline-info {
   align-items: flex-start;
+  min-width: 0;
 }
 
 .loadout .mfg-inline-info > .dot {
@@ -1307,7 +1314,7 @@ select:disabled {
   color: var(--fg-subtle);
 }
 
-/* the onboarding card in the loadout's place */
+/* first start: the onboarding steps fill the panel */
 .loadout .onboarding-card {
   max-width: none;
   padding: 0;
@@ -1318,9 +1325,8 @@ select:disabled {
 /* live stats while the game runs */
 .live-panel {
   display: grid;
-  grid-template-columns: 1.3fr 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0;
-  width: min(100%, 460px);
   padding: 0;
   overflow: hidden;
 }
@@ -1329,7 +1335,7 @@ select:disabled {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px 18px 14px;
+  padding: 16px 22px 14px;
   background: transparent;
   border-right: 1px solid var(--line);
 }
@@ -1362,7 +1368,7 @@ select:disabled {
 }
 
 .live-stat:first-child .live-stat-val {
-  font-size: 34px;
+  font-size: 28px;
   color: var(--fg);
   text-shadow: none;
 }
@@ -1379,7 +1385,7 @@ select:disabled {
 
 .live-runtime {
   grid-column: 1 / -1;
-  padding: 9px 18px;
+  padding: 9px 22px;
   border-top: 1px solid var(--line);
   background: transparent;
   color: var(--fg-subtle);
@@ -1389,12 +1395,11 @@ select:disabled {
 
 /* shader prep */
 .shader-drawer {
-  width: min(100%, 520px);
-  padding: 16px 18px 18px;
+  padding: 16px 22px 18px;
 }
 
-/* the hero title already says "Preparing shaders" */
-.hero .shader-drawer-title > span:nth-child(2) {
+/* the page title already says "Preparing shaders" */
+.home .shader-drawer-title > span:nth-child(2) {
   display: none;
 }
 
@@ -1959,25 +1964,19 @@ select:disabled {
     display: none;
   }
 
-  .home {
-    grid-template-columns: minmax(0, 1fr) 390px;
-    gap: 24px;
-  }
-
-  .hero-title {
-    font-size: 38px;
-  }
-
   .hero-play {
-    min-width: 0;
+    min-width: 240px;
   }
 }
 
 @media (max-width: 860px) {
-  .home {
+  .overview {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .loadout #quick-graphics-body {
     grid-template-columns: minmax(0, 1fr);
-    align-items: start;
-    padding-top: 24px;
   }
 
   .foundation-credit > span {
@@ -1998,8 +1997,12 @@ select:disabled {
     font-size: 22px;
   }
 
-  .hero-title {
-    font-size: 36px;
+  .app-frame[data-view="Play"] .canvas-inner {
+    padding-top: 22px;
+  }
+
+  .home {
+    gap: 16px;
   }
 
   .page-head .btn-launch {

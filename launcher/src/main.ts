@@ -666,12 +666,12 @@ function ingestLogMetrics(line: LogLine): void {
  * ============================================================================ */
 
 function getPageTitleHtml(): string {
-  if (tab === 'Setup') return 'PC <b>Setup</b>'
+  if (tab === 'Setup') return 'PC Setup'
   if (tab !== 'Play') return esc(tab)
-  if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
-  if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
-  if (!ready) return 'Set up <b>Get27</b>'
-  return 'Grand Theft Auto <b>VI</b>'
+  if (process?.active && process.kind === 'play') return 'Game running'
+  if (process?.active && process.kind === 'shaders') return 'Preparing shaders'
+  if (!ready) return 'Set up Get27'
+  return 'Ready to play'
 }
 
 function getTopbarSubtitle(): string {
@@ -1295,8 +1295,7 @@ function renderFactsBarInner(): string {
   const gpuShort = compactGpuName(hardware?.gpu)
   const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
-  const folder = baseName(config.paths.gameDir)
-  const gameName = !folder ? 'Not set' : /^grand theft auto vi$/i.test(folder) ? 'Game folder' : folder
+  const gameFolder = config.paths.gameDir ? 'Game folder' : 'Game folder not set'
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
   const totalCount = packages.length || 9
   const rtOk = runtimesChecked && verifiedCount === totalCount
@@ -1313,7 +1312,7 @@ function renderFactsBarInner(): string {
     </span>
     <button type="button" class="fact-item clickable" data-jump-settings="game" title="${esc(config.paths.gameDir)}">
       ${icons.folder}
-      <span>${esc(gameName)}</span>
+      <span>${esc(gameFolder)}</span>
     </button>
     <button type="button" class="fact-item clickable" data-tab="Runtimes">
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
@@ -1331,81 +1330,80 @@ function renderPlay(): string {
   if (!ready) {
     return `
       <div class="home is-setup">
-        <section class="hero" aria-label="Get27">
-          <div class="hero-copy">
+        <section class="overview" aria-label="Get27">
+          <div class="overview-copy">
             <h1 class="hero-title" id="hero-title">${getPageTitleHtml()}</h1>
             <p class="hero-meta" id="hero-meta">${esc(getTopbarSubtitle())}</p>
+            ${facts}
           </div>
-          ${facts}
         </section>
-        <aside class="loadout glass" aria-label="First-time setup">
+        <section class="loadout glass" aria-label="First-time setup">
           <div class="loadout-head">
             <h2 class="section-title">First start</h2>
           </div>
           ${renderFirstRunSetup()}
-        </aside>
+        </section>
       </div>`
   }
 
   return `
     <div class="home">
-      <section class="hero" aria-label="Launch">
-        <div class="hero-copy">
+      <section class="overview" aria-label="Launch">
+        <div class="overview-copy">
           <h1 class="hero-title" id="hero-title">${getPageTitleHtml()}</h1>
           <p class="hero-meta" id="hero-meta">${esc(getTopbarSubtitle())}</p>
+          ${facts}
         </div>
-        <section class="live-panel glass" id="hero-telemetry" aria-label="Live game stats" hidden>
-          <div class="live-stat">
-            <span class="live-stat-label">Frame rate</span>
-            <span class="live-stat-val" id="telemetry-fps">—</span>
-          </div>
-          <div class="live-stat">
-            <span class="live-stat-label">Frame time</span>
-            <span class="live-stat-val" id="telemetry-ms">—</span>
-          </div>
-          <div class="live-stat">
-            <span class="live-stat-label">Session</span>
-            <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
-          </div>
-          <div class="live-runtime" id="telemetry-runtime"></div>
-        </section>
-        <div class="shader-drawer glass" id="shader-drawer" aria-label="Shader preparation" hidden>
-          <div class="shader-drawer-top">
-            <div class="shader-drawer-title">
-              <span class="dot live"></span>
-              <span>Preparing Shaders</span>
-              <span class="shader-drawer-msg" id="shader-msg">Starting…</span>
-            </div>
-            <div class="shader-drawer-right">
-              <span class="shader-pct" id="shader-pct">…</span>
-              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">Cancel</button>
-            </div>
-          </div>
-          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="Shader preparation progress">
-            <div class="progress-fill" id="shader-fill"></div>
-          </div>
-          <dl class="shader-counters">
-            <div class="shader-counter"><dt>Translated</dt><dd id="shader-c-translated">—</dd></div>
-            <div class="shader-counter"><dt>Cached</dt><dd id="shader-c-cached">—</dd></div>
-            <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">—</dd></div>
-            <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
-          </dl>
-        </div>
-        <div class="hero-actions">
+        <div class="overview-actions">
           <button type="button" class="hero-play" data-action="topbar-launch" disabled></button>
         </div>
-        ${facts}
       </section>
-
-      <aside class="loadout glass" aria-label="Quick graphics settings">
+      <section class="live-panel glass" id="hero-telemetry" aria-label="Live game stats" hidden>
+        <div class="live-stat">
+          <span class="live-stat-label">Frame rate</span>
+          <span class="live-stat-val" id="telemetry-fps">—</span>
+        </div>
+        <div class="live-stat">
+          <span class="live-stat-label">Frame time</span>
+          <span class="live-stat-val" id="telemetry-ms">—</span>
+        </div>
+        <div class="live-stat">
+          <span class="live-stat-label">Session</span>
+          <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
+        </div>
+        <div class="live-runtime" id="telemetry-runtime"></div>
+      </section>
+      <div class="shader-drawer glass" id="shader-drawer" aria-label="Shader preparation" hidden>
+        <div class="shader-drawer-top">
+          <div class="shader-drawer-title">
+            <span class="dot live"></span>
+            <span>Preparing Shaders</span>
+            <span class="shader-drawer-msg" id="shader-msg">Starting…</span>
+          </div>
+          <div class="shader-drawer-right">
+            <span class="shader-pct" id="shader-pct">…</span>
+            <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">Cancel</button>
+          </div>
+        </div>
+        <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="Shader preparation progress">
+          <div class="progress-fill" id="shader-fill"></div>
+        </div>
+        <dl class="shader-counters">
+          <div class="shader-counter"><dt>Translated</dt><dd id="shader-c-translated">—</dd></div>
+          <div class="shader-counter"><dt>Cached</dt><dd id="shader-c-cached">—</dd></div>
+          <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">—</dd></div>
+          <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
+        </dl>
+      </div>
+      <section class="loadout glass" aria-label="Launch settings">
         <div class="loadout-head">
-          <h2 class="section-title">Loadout</h2>
+          <h2 class="section-title">Launch settings</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
             <span>All settings</span>${icons.arrowRight}
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </aside>
+      </section>
     </div>`
 }
 
@@ -1965,7 +1963,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Color Theme</span>
             </div>
-            <p class="setting-desc">Applies to the Get27 launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Forest is the default.</p>
+            <p class="setting-desc">Applies to the Get27 launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Graphite is the default.</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -2088,7 +2086,7 @@ function renderKeybindsTab(): string {
     <div class="callout">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
+        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure the game's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
       </div>
     </div>
 
@@ -2187,7 +2185,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">Native PC Actions</span></div>
-            <p class="setting-desc">Hooks GTA VI's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
+            <p class="setting-desc">Hooks the game's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
@@ -2226,7 +2224,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">Vehicle Camera Auto-Center</span></div>
-            <p class="setting-desc">Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.</p>
+            <p class="setting-desc">Auto holds the camera free for 1.5s after mouse motion (classic PC feel). F8 cycles live in-game.</p>
           </div>
           <div class="setting-control-cell">
             <div class="segmented" role="radiogroup" aria-label="Vehicle Camera Auto-Center">${autoCenterOptions
