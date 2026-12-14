@@ -3,9 +3,9 @@
  * third-party art). Every colour comes from the theme tokens, so each palette,
  * light ones included, gets its own version.
  *
+ *   contours  slow topographic lines (the default)
  *   pines     a conifer forest at night: five ridges of trees, mist, a moon,
  *             fireflies; the ridges shift a little with the pointer
- *   contours  slow topographic lines
  *   off       the plain page colour
  *
  * Motion stops while the game runs, while the window is hidden and when the
@@ -16,8 +16,8 @@
 export type SceneId = 'pines' | 'contours' | 'off'
 
 export const SCENES: { id: SceneId; label: string }[] = [
-  { id: 'pines', label: 'Pines' },
   { id: 'contours', label: 'Contours' },
+  { id: 'pines', label: 'Pines' },
   { id: 'off', label: 'Off' },
 ]
 
@@ -26,7 +26,7 @@ const W = 1600
 const H = 1000
 
 let host: HTMLElement | null = null
-let current: SceneId = 'pines'
+let current: SceneId = 'contours'
 let pointerFrame = 0
 
 /** Seeded random numbers, so the forest is the same on every start. */
@@ -215,9 +215,9 @@ function contoursSvg(): string {
 export function readScene(): SceneId {
   try {
     const value = localStorage.getItem(SCENE_KEY)
-    return SCENES.some(s => s.id === value) ? (value as SceneId) : 'pines'
+    return SCENES.some(s => s.id === value) ? (value as SceneId) : 'contours'
   } catch {
-    return 'pines'
+    return 'contours'
   }
 }
 

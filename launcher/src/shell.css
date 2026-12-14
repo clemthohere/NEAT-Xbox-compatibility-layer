@@ -34,12 +34,13 @@
 :root {
   --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
-  --r: 10px;
-  --r-in: 7px;
-  --r-lg: 18px;
+  --r: 6px;
+  --r-in: 4px;
+  --r-lg: 8px;
   --radius-xs: var(--r-in);
   --radius-sm: var(--r);
-  --radius-md: 12px;
+  --radius-md: 8px;
+  --radius-pill: 4px;
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --appbar-height: 56px;
   --footer-height: 44px;
@@ -326,7 +327,7 @@ select:disabled {
   padding: 0 13px;
   gap: 7px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 5px;
   background: transparent;
   color: var(--fg-muted);
   font-size: 13.5px;
@@ -368,7 +369,7 @@ select:disabled {
   min-width: 18px;
   padding: 2px 5px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 4px;
   background: color-mix(in srgb, var(--warn) 18%, transparent);
   color: var(--warn);
   font-family: var(--font-sans);
@@ -392,7 +393,7 @@ select:disabled {
   height: 30px;
   padding: 0 11px;
   border: 1px solid var(--glass-line);
-  border-radius: 999px;
+  border-radius: 5px;
   background: var(--glass);
   color: var(--fg-muted);
   font-size: 12px;
@@ -611,7 +612,7 @@ select:disabled {
   flex: none;
   padding: 3px 8px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 5px;
   background: var(--accent-soft);
   color: var(--accent-hi);
   font: inherit;
@@ -647,7 +648,7 @@ select:disabled {
   min-width: 150px;
   padding: 0 26px;
   gap: 10px;
-  border-radius: 12px;
+  border-radius: 6px;
   font-family: var(--font-display);
   font-size: 18px;
   font-weight: 800;
@@ -692,7 +693,7 @@ select:disabled {
   max-width: 100%;
   padding: 0 30px 0 13px;
   border: 0;
-  border-radius: 18px;
+  border-radius: 8px;
   background: linear-gradient(180deg, var(--accent-hi) 0%, var(--accent) 62%);
   color: var(--accent-fg);
   text-align: left;
@@ -735,7 +736,7 @@ select:disabled {
   place-items: center;
   width: 46px;
   height: 46px;
-  border-radius: 13px;
+  border-radius: 5px;
   background: color-mix(in srgb, var(--accent-fg) 90%, transparent);
   color: var(--accent-hi);
 }
@@ -950,6 +951,7 @@ select:disabled {
   width: 42px;
   height: 24px;
   border: 0;
+  border-radius: 999px;
   background: var(--raise-hi);
 }
 
@@ -1151,7 +1153,7 @@ select:disabled {
   padding: 0 11px;
   gap: 7px;
   border: 1px solid var(--glass-line);
-  border-radius: 999px;
+  border-radius: 4px;
   background: var(--glass);
   color: var(--fg-muted);
   font-size: 12px;
@@ -1475,7 +1477,7 @@ select:disabled {
   width: 28px;
   height: 28px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 4px;
   background: var(--raise-hi);
   font-family: var(--font-sans);
   font-size: 13px;
