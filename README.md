@@ -1,6 +1,6 @@
 # Whiskey-multithread
 
-A fork of [Whiskey 0.1.1](https://github.com/nerofrizzy/Whiskey) by [@frizzynero](https://x.com/frizzynero), built on [VODKA](https://github.com/skuza-oss/vodka). It changes **where and when Whiskey's own CPU work runs**, so the game's threads keep their cores and are not held up by Whiskey's work. Rendering is not touched: nothing is skipped, and every draw still waits for its pipeline exactly as in 0.1.1, so the image is identical.
+A fork of [Whiskey 0.1.1](https://github.com/nerofrizzy/Whiskey) by [@frizzynero](https://x.com/frizzynero), built on [VODKA](https://github.com/skuza-oss/vodka). It changes **where and when Whiskey's own CPU work runs**, so the game's threads keep their cores and are not held up by Whiskey's work, and **how 18 of the game's ray tracing programs use the RTX hardware**. Rendering is otherwise untouched, and that ray tracing change gives every ray the same result as before: nothing is skipped, and every draw still waits for its pipeline exactly as in 0.1.1, so the image is identical.
 
 Source: branch [`multithread`](https://github.com/clemthohere/Whiskey-multithread/tree/multithread). Its first commit is the 0.1.1 release source, unmodified; every change is a commit after it.
 
@@ -47,6 +47,7 @@ Without submit ahead the frame rate did not move: it was set by the game's own m
 | Compile workers by installed RAM (≤16 / 24 / 32 / 64 GB) | 4 / 6 / 8 / 16 | 6 / 8 / 12 / 20, capped by free RAM at launch and throttled live when Windows runs low (now also in game) |
 | Where the frame's time goes | Only with a profiler build | A log line every 5 s: ms a frame in each stage of the submit path, the game's present and its frame wait |
 | F9 overlay | Busiest thread's load | Also its name |
+| Ray tracing programs that sort a ray's front and back faces (18: the V-buffer rays, the gathers, the screen probes) | Every surface the ray crosses goes back to the shader, which keeps the nearest front face and commits the back faces | Two opaque ray queries the RTX hardware runs whole; the original walk only for the rays they cannot settle exactly |
 
 The changes, one commit each:
 
@@ -56,6 +57,7 @@ The changes, one commit each:
 4. **Submit ahead** (`d04f696`): the game's `ExecuteCommandLists` returns as soon as its lists are handed over, and a Whiskey thread prepares and submits them in the same order. Fences still signal only after the work has run, and the game's present waits until everything queued before it has been sent. Upstream has this switch (`LARP_SUBMIT_AHEAD`), off; here it is on.
 5. **Submit-path timer** (`1dac2d0`): the stage times above, in every build, for about 20 clock reads per submission.
 6. **Translation wait on the submit thread** (`50a7f84`): when every list of a submission was recorded for deferred translation, the game's thread only closes them and hands them over; `larp-submit-ahead` waits for their translation, then submits them, in the same order. Mixed submissions keep the old path.
+7. **Ray tracing facing walks** (`1805346`, `9a8858e`, `1d3b8cb`; `shaders/replace/facing_walk.hlsli`): 18 of the game's ray tracing programs walked their structure with every triangle non-opaque, so each surface a ray crossed went back to the shader to be sorted into front and back faces. They now ask the hardware two opaque questions: the nearest back face (front faces culled), then the nearest front face before it (back faces culled). The rays those two cannot settle exactly still run the original walk: rays that meet two-sided objects (culling is off for them) and rays with a front face at or just past the back face. Every ray therefore gets the walk's own result. A comparing build ran both on every ray, at the highest settings and at the base ones, and found no difference in hit, distance or front-face result; it stays in the history (`c0ec8d9`, `55eed13`). In the places measured these programs were about 1 ms of a 33–35 ms frame, and their time did not change measurably. The saving is per surface crossed, so it shows where those rays cross many surfaces.
 
 ## Who benefits
 
@@ -92,7 +94,7 @@ For comparison, `LARP_CORES=fast` puts the threads where 0.1.1 does, and `LARP_S
 
 ## Install
 
-This fork publishes no release yet. Build `whiskey.exe` from the `multithread` branch as described under *Build from source* below, then copy it over the one in an existing Whiskey 0.1.1 folder after keeping the original. Turn off **Automatic updates** in the launcher: an official update would replace the file.
+This fork publishes no release yet. Build `whiskey.exe` from the `multithread` branch as described under *Build from source* below, then copy it over the one in an existing Whiskey 0.1.1 folder after keeping the original. Copy the 18 ray tracing programs too: from the build's `shader-replace` folder, the `.dxil` files whose sources include `facing_walk.hlsli`, over the folder's own (keep those as well). Turn off **Automatic updates** in the launcher: an official update would replace the file.
 
 Licensed under GPL-3.0-or-later, like Whiskey. All credit for Whiskey goes to its authors; the original README follows.
 
