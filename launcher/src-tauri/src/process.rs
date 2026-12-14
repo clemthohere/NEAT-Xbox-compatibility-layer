@@ -258,6 +258,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
+    "LARP_DISTRICT_LOGOS",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -469,6 +470,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
+    }
+    if launch.district_logos {
+        child.env("LARP_DISTRICT_LOGOS", "1");
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).

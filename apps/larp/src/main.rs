@@ -6,6 +6,7 @@
 mod agility;
 mod census;
 mod copyback;
+mod district_logos;
 mod first_person_fov;
 mod heap_events;
 mod hooks;

@@ -163,6 +163,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'districtLogos',
+    label: 'District Logos Every Entry',
+    description: 'Shows a district\'s logo each time you enter a different district, not only when you first discover it. Discovery and saves are unchanged. Off by default.',
+    control: 'toggle',
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
@@ -414,7 +420,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix', 'districtLogos']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
