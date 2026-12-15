@@ -907,6 +907,19 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
             bool need_pass1 = (uint(disagree) | uint(any_dissimilar1)) != 0u;
             if (!need_pass1)
             {
+                uint prev_vt = 4294967295u;
+                if (WaveIsFirstLane())
+                {
+                    prev_vt = lamp_prev_value_fast(v, l, !(wave_hit_moved || l.light_moved || v.global_reset), tile);
+                }
+                prev_vt = WaveReadLaneFirst(prev_vt);
+                if ((prev_vt >= 256u) && (prev_vt != 4294967295u))
+                {
+                    need_pass1 = true;
+                }
+            }
+            if (!need_pass1)
+            {
                 break;
             }
             did_pass1 = true;

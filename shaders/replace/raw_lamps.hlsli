@@ -9,8 +9,6 @@
 //   0  a lane traces one pixel of its cell, as the program chooses it, and the cell's other pixels copy that ray;
 //   2  as 1, but where a tile's first rays (one a lane) all agree, each lane traces one more pixel, its program's own,
 //      and its cell's other pixels copy that ray.
-// LAMP_SURE: how many rays of a tile must agree, counted over consecutive frames, before the tile is stored as a constant
-// 0 or 255 (below, lamp_constant).
 //
 // Include after reset_rays.hlsli (reset_slot, reset_load).
 #ifndef RAW_LAMPS_HLSLI
@@ -22,12 +20,6 @@
 #ifndef LAMP_EVERY
 #define LAMP_EVERY 1
 #endif
-#ifndef LAMP_SURE
-#define LAMP_SURE 512u
-#endif
-
-// The highest step of the count kept in a constant tile's value (lamp_constant): 15 / 255 at most off the true 0 or 255.
-static const uint LAMP_TOP = 15u;
 
 // The programs' changes, as macros that leave the program's own expression where LAMP_RAW is off.
 // LAMP_NOISE: the light-sample noise index (lamp_noise_index). LAMP_SPREAD: the test that makes a tile constant when its
@@ -98,51 +90,20 @@ uint lamp_prev_value(uint table1, bool casts, uint slot, uint2 tile)
 
 // The word a tile stores when the program makes it constant. The programs make a tile constant when its 64 values are
 // equal, or when their spread is below a threshold, or when no page is left; with raw rays the threshold is 0 (the
-// callers), so `agree` says the 64 values are equal: every ray of the tile this frame said 0, or every ray said 1.
+// callers), so `agree` says the tile's rays this frame all agreed on 0 or 1.
 //
-// A constant 0 is not harmless: the classifier (2620618869072a85) counts last frame's 0 words around a tile, lowers its
-// weight and can stop tracing it, and a tile that is not traced stays 0. So a dark tile is confirmed only when LAMP_SURE
-// rays in a row agreed, over consecutive frames: until then it stores the count of frames so far, 1 to LAMP_TOP (1/255
-// to 15/255, which the lighting reads as nearly dark and the classifier as a tile with light), and 0 once enough frames
-// agreed. A lit tile does the same downwards from 254, so a half-lit tile does not drop to the lowest rate either. A tile
-// whose visibility is v becomes a wrong constant 0 with odds (1 - v)^LAMP_SURE: at 512 rays, 0.6% at v = 0.01 and
-// 4e-12 at v = 0.05.
+// When `agree` is true, return `value` (0u or 255u) directly without encoding a multi-frame counter into vtable_out
+// (any non-zero value 1..15 is read by lighting as real shadow visibility, leaking up to 15/255 linear across newly
+// shadowed 8x8 tiles during camera motion). Premature false-0 on soft penumbra edges is prevented at the caller by
+// running Pass 1 (all 64 rays) whenever the tile was paged last frame.
 //
-// `rays` is this frame's rays of the tile (0 where the light casts no traced shadow: its values are 1 by rule, not by
-// chance); `prev` is lamp_prev_value. Where `agree` is false the tile was made constant for want of a page: it stores its
-// mean, kept off 0, 255 and the counts.
+// Where `agree` is false the tile was made constant for want of a page: it stores its mean clamped to 1..254 so
+// overflowed mixed tiles stay off constant 0 and 255.
 uint lamp_constant(bool agree, uint value, float mean, uint prev, uint rays)
 {
     if (!agree)
     {
-        return clamp(uint(mad(mean, 255.0f, 0.5f)), LAMP_TOP + 1u, 254u - LAMP_TOP);
-    }
-    if (rays == 0u)
-    {
-        return value;
-    }
-    uint need = min((LAMP_SURE + rays - 1u) / rays, LAMP_TOP + 1u);
-    if (need <= 1u)
-    {
-        return value;
-    }
-    if (value == 0u)
-    {
-        if (prev == 0u)
-        {
-            return 0u;
-        }
-        uint c = ((prev >= 1u) && (prev <= LAMP_TOP)) ? prev : 0u;
-        return ((c + 1u) >= need) ? 0u : (c + 1u);
-    }
-    if (value == 255u)
-    {
-        if (prev == 255u)
-        {
-            return 255u;
-        }
-        uint c = ((prev >= (255u - LAMP_TOP)) && (prev <= 254u)) ? (255u - prev) : 0u;
-        return ((c + 1u) >= need) ? 255u : (254u - c);
+        return clamp(uint(mad(mean, 255.0f, 0.5f)), 1u, 254u);
     }
     return value;
 }
