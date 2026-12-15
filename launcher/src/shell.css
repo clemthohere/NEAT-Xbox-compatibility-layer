@@ -1539,10 +1539,46 @@ select:disabled {
 }
 
 .underline-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 10px 12px;
   font-size: 13px;
   font-weight: 500;
   color: var(--fg-subtle);
+}
+
+.tab-mod-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--raise-hi);
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 6px;
+}
+
+.settings-tools .search-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.search-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .underline-tab:hover {
@@ -1855,6 +1891,16 @@ select:disabled {
   font-family: var(--font-sans);
   font-weight: 600;
   letter-spacing: 0;
+}
+
+.console-search {
+  width: 190px;
+  min-width: 140px;
+}
+
+.console-search .input {
+  height: 30px;
+  font-size: 12.5px;
 }
 
 .console-surface {

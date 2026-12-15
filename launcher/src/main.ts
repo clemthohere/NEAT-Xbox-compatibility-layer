@@ -162,8 +162,10 @@ type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
 let logLines: StoredLogLine[] = []
 let logFilter: LogFilter = 'all'
+let logSearch = ''
 let autoScroll = true
 let search = ''
+let onlyModified = false
 let settingsTab: SettingsTab = 'graphics'
 let untestedOpen = false
 let paletteOpen = false
@@ -768,6 +770,9 @@ function loadoutSummary(): string {
     const mode = settingValue('upscaler_mode')
     const modeLabel = mode === 'default' ? '' : ' ' + formatChoiceLabel(mode).replace(/\s*\(Experimental\)$/, '')
     parts.push(formatChoiceLabel(up) + modeLabel)
+    if (up === 'dlss' && settingValue('ray_reconstruction') === 'on') {
+      parts.push('RR')
+    }
   }
   const fg = settingValue('frame_generation')
   if (fg !== 'default' && fg !== 'off') {
@@ -1226,6 +1231,8 @@ function renderRequiredRuntimesBanner(): string {
 
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
+  const rr = settingValue('ray_reconstruction')
+  const rrDim = getFieldDimState('ray_reconstruction')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
@@ -1255,6 +1262,11 @@ function renderQuickGraphicsInner(): string {
         'Draws at a lower resolution and upscales the picture.',
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
+      )}
+      ${row(
+        'Ray Reconstruction',
+        rrDim.disabled && rrDim.offHint ? rrDim.offHint : 'DLSS AI denoiser for ray-traced shadows and reflections.',
+        renderSegmentedHtml('setting', 'ray_reconstruction', rr, segmentedTitleControls.ray_reconstruction, rrDim.disabled),
       )}
       ${row(
         'Frame generation',
@@ -1293,6 +1305,15 @@ function renderFactsBarInner(): string {
       ? `${verifiedCount}/${totalCount} runtimes verified`
       : `${totalCount - verifiedCount} runtime${totalCount - verifiedCount === 1 ? '' : 's'} missing`
 
+  const setupProblems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn').length
+  const setupChip =
+    setupProblems > 0
+      ? `<button type="button" class="fact-item clickable" data-tab="Setup">
+          <span class="dot warn"></span>
+          <span>${setupProblems} PC Setup ${setupProblems === 1 ? 'check' : 'checks'}</span>
+        </button>`
+      : ''
+
   return `
     <span class="fact-item" title="${esc(hardware?.gpu ?? '')}">
       <span class="dot ok"></span>
@@ -1305,7 +1326,8 @@ function renderFactsBarInner(): string {
     <button type="button" class="fact-item clickable" data-tab="Runtimes">
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
       <span>${esc(rtLabel)}</span>
-    </button>`
+    </button>
+    ${setupChip}`
 }
 
 function updateFactsBar(): void {
@@ -2242,20 +2264,155 @@ function renderKeybindsTab(): string {
     ${groupsHtml}`
 }
 
+function countModifiedKeys(keys: string[]): number {
+  let count = 0
+  for (const key of keys) {
+    if (isFieldModified(key)) count++
+  }
+  return count
+}
+
+function settingsModifiedCounts(): Record<SettingsTab | 'total', number> {
+  const graphics = countModifiedKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+  const upscaling = countModifiedKeys(upscalingTabFields)
+  const keybinds = countModifiedKeys(dualsenseFields)
+  const game = countModifiedKeys(gameTabLaunchFields)
+  const untestedKeys = [...definitions.values()].filter(d => d.advanced).map(d => d.key)
+  const advanced = countModifiedKeys([...advancedEngineFields, ...advancedOverrideFields, ...untestedKeys])
+  return {
+    graphics,
+    upscaling,
+    keybinds,
+    game,
+    advanced,
+    total: graphics + upscaling + keybinds + game + advanced,
+  }
+}
+
+function updateSettingsHeaderMeta(): void {
+  const counts = settingsModifiedCounts()
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
+    const id = btn.dataset.settingsTab as SettingsTab
+    const active = !search.trim() && !onlyModified && id === settingsTab
+    btn.setAttribute('aria-selected', String(active))
+    const badge = btn.querySelector<HTMLElement>('.tab-mod-count')
+    if (badge) {
+      const n = counts[id] ?? 0
+      badge.hidden = n === 0
+      badge.textContent = String(n)
+    }
+  }
+  const modBtn = el<HTMLButtonElement>('filter-modified-btn')
+  if (modBtn) {
+    modBtn.setAttribute('aria-pressed', String(onlyModified))
+    const cnt = el('settings-modified-count')
+    if (cnt) cnt.textContent = String(counts.total)
+  }
+  const clearBtn = el<HTMLButtonElement>('search-clear')
+  if (clearBtn) clearBtn.hidden = !search
+  const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
+  if (resetBtn) {
+    resetBtn.hidden = settingsTab === 'game' || Boolean(search.trim()) || onlyModified
+  }
+}
+
+function renderFilteredSettingsView(): string {
+  const words = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const matches = (key: string, ...parts: string[]): boolean => {
+    if (onlyModified && !isFieldModified(key)) return false
+    if (!words.length) return true
+    const hay = parts.join(' ').toLowerCase()
+    return words.every(w => hay.includes(w))
+  }
+
+  const filterKeys = (keys: string[], groupLabel: string): string =>
+    keys
+      .map(key => {
+        const def = definitions.get(key)
+        if (def && matches(key, groupLabel, key, def.label, friendlyDescriptions[key] ?? def.description, ...def.choices)) {
+          return renderTitleSettingRow(def)
+        }
+        const lf = launchFields.find(f => f.key === key)
+        if (lf && matches(key, groupLabel, key, lf.label, lf.description, ...(lf.choices?.map(c => c[1]) ?? []))) {
+          return renderLaunchFieldRow(lf)
+        }
+        return ''
+      })
+      .join('')
+
+  const groups: { title: string; tab?: SettingsTab; html: string }[] = [
+    { title: 'Graphics', tab: 'graphics', html: filterKeys(graphicsTabFields, 'graphics display resolution') },
+    { title: 'Post-Processing & Screen Effects', tab: 'graphics', html: filterKeys(postfxFields, 'post processing screen effects') },
+    { title: 'World & Performance', tab: 'graphics', html: filterKeys(worldFields, 'world crowd traffic draw distance') },
+    { title: 'Upscaling & Frame Gen', tab: 'upscaling', html: filterKeys(upscalingTabFields, 'upscaling dlss xess frame generation reflex') },
+    { title: 'DualSense Controller', tab: 'keybinds', html: filterKeys(dualsenseFields, 'dualsense controller triggers haptics lightbar') },
+    { title: 'Game & Launch', tab: 'game', html: filterKeys(gameTabLaunchFields, 'game launch intro weather district logos') },
+    { title: 'Engine & Performance Tuning', tab: 'advanced', html: filterKeys(advancedEngineFields, 'engine performance tuning advanced') },
+    { title: 'Overrides & Entitlements', tab: 'advanced', html: filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') },
+  ]
+
+  let sections = groups
+    .filter(g => g.html)
+    .map(
+      g => `
+        <div class="adv-section">
+          <div class="search-section-head">
+            <h3 class="adv-section-title">${esc(g.title)}</h3>
+            ${g.tab ? `<button type="button" class="link-btn quiet" data-jump-settings-tab="${g.tab}">Open tab</button>` : ''}
+          </div>
+          <div class="flat-rows">${g.html}</div>
+        </div>`,
+    )
+    .join('')
+
+  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
+  let untestedCount = 0
+  const untestedGroupsHtml = advancedGroups
+    .map(group => {
+      const defs = advancedDefs.filter(
+        def =>
+          advancedGroup(def) === group &&
+          matches(def.key, 'untested engine graphics advanced', group, def.key, def.label, def.description, ...def.choices),
+      )
+      if (!defs.length) return ''
+      untestedCount += defs.length
+      return `<div class="adv-group-title">${esc(group)} · ${defs.length}</div>
+        <div class="flat-rows inset">${defs.map(renderTitleSettingRow).join('')}</div>`
+    })
+    .join('')
+
+  if (untestedGroupsHtml) {
+    sections += `
+      <details class="card adv-disclosure" id="advanced-disclosure" open>
+        <summary>
+          <span class="card-head-left">
+            <span class="card-title">Untested Title Graphics</span>
+            <span class="card-subtitle">${untestedCount} matching raw engine setting${untestedCount === 1 ? '' : 's'}</span>
+          </span>
+          <span class="chevron">${icons.chevron}</span>
+        </summary>
+        ${untestedGroupsHtml}
+      </details>`
+  }
+
+  if (!sections) {
+    if (onlyModified && !words.length) {
+      return `<div class="empty-state">All settings match Get27 defaults.</div>`
+    }
+    return `<div class="empty-state">No${onlyModified ? ' modified' : ''} settings match “${esc(search.trim())}”.</div>`
+  }
+  return sections
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
 
-  // Update underline tabs active state
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
-    const active = btn.dataset.settingsTab === settingsTab
-    btn.setAttribute('aria-selected', String(active))
-  }
+  updateSettingsHeaderMeta()
 
-  // Update Reset Tab button label/visibility
-  const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
-  if (resetBtn) {
-    resetBtn.hidden = settingsTab === 'game'
+  if (search.trim() || onlyModified) {
+    host.innerHTML = renderFilteredSettingsView()
+    return
   }
 
   if (settingsTab === 'graphics') {
@@ -2315,43 +2472,15 @@ function drawSettingsTabContent(): void {
     return
   }
 
-  // Advanced tab: search bar + Engine Tuning + Overrides + Untested 65 engine fields
-  const words = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
-  const matches = (...parts: string[]): boolean => {
-    if (!words.length) return true
-    const hay = parts.join(' ').toLowerCase()
-    return words.every(w => hay.includes(w))
-  }
-
-  const filterKeys = (keys: string[], groupLabel: string): string =>
-    keys
-      .map(key => {
-        const def = definitions.get(key)
-        if (def && matches(groupLabel, key, def.label, def.description, ...def.choices)) {
-          return renderTitleSettingRow(def)
-        }
-        const lf = launchFields.find(f => f.key === key)
-        if (lf && matches(groupLabel, key, lf.label, lf.description, ...(lf.choices?.map(c => c[1]) ?? []))) {
-          return renderLaunchFieldRow(lf)
-        }
-        return ''
-      })
-      .join('')
-
-  const engineHtml = filterKeys(advancedEngineFields, 'engine performance tuning')
-  const overridesHtml =
-    filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') +
-    (matches('shader replacements folder override', 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
+  // Advanced tab: Engine Tuning + Overrides + Untested engine fields
+  const engineHtml = advancedEngineFields.map(renderFieldByKey).join('')
+  const overridesHtml = advancedOverrideFields.map(renderFieldByKey).join('') + renderPathSettingRow('shaderReplace')
 
   const advancedDefs = [...definitions.values()].filter(def => def.advanced)
   let untestedCount = 0
   const untestedGroupsHtml = advancedGroups
     .map(group => {
-      const defs = advancedDefs.filter(
-        def =>
-          advancedGroup(def) === group &&
-          matches('untested engine graphics', group, def.key, def.label, def.description, ...def.choices),
-      )
+      const defs = advancedDefs.filter(def => advancedGroup(def) === group)
       if (!defs.length) return ''
       untestedCount += defs.length
       return `<div class="adv-group-title">${esc(group)} · ${defs.length}</div>
@@ -2359,59 +2488,39 @@ function drawSettingsTabContent(): void {
     })
     .join('')
 
-  let sections = ''
-  if (engineHtml) {
-    sections += `
-      <div class="adv-section">
-        <h3 class="adv-section-title">Engine &amp; Performance Tuning</h3>
-        <div class="flat-rows">${engineHtml}</div>
-      </div>`
-  }
-  if (overridesHtml) {
-    sections += `
-      <div class="adv-section">
-        <h3 class="adv-section-title">Overrides &amp; Entitlements</h3>
-        <div class="flat-rows">${overridesHtml}</div>
-      </div>`
-  }
-  if (untestedGroupsHtml) {
-    const isOpen = words.length > 0 || untestedOpen
-    sections += `
-      <details class="card adv-disclosure" id="advanced-disclosure"${isOpen ? ' open' : ''}>
-        <summary>
-          <span class="card-head-left">
-            <span class="card-title">Untested Title Graphics</span>
-            <span class="card-subtitle">${untestedCount} raw engine settings · host effect untested</span>
-          </span>
-          <span class="chevron">${icons.chevron}</span>
-        </summary>
-        ${untestedGroupsHtml}
-      </details>`
-  }
-
   host.innerHTML = `
-    <div class="adv-search-row">
-      <div class="search-wrap">
-        <span class="search-icon">${icons.search}</span>
-        <input type="text" class="input" id="setting-search" value="${esc(search)}"
-          placeholder="Filter advanced &amp; engine settings…" autocomplete="off" spellcheck="false" aria-label="Filter advanced settings">
-        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${search ? '' : ' hidden'}>${icons.close}</button>
-      </div>
-      <button type="button" class="btn sm ghost" data-action="reload-settings" title="Reload settings.ini from disk">
-        ${icons.refresh}<span>Reload INI</span>
-      </button>
+    <div class="adv-section">
+      <h3 class="adv-section-title">Engine &amp; Performance Tuning</h3>
+      <div class="flat-rows">${engineHtml}</div>
     </div>
-    ${sections || `<div class="empty-state">No advanced settings match “${esc(search.trim())}”.</div>`}`
+    <div class="adv-section">
+      <h3 class="adv-section-title">Overrides &amp; Entitlements</h3>
+      <div class="flat-rows">${overridesHtml}</div>
+    </div>
+    <details class="card adv-disclosure" id="advanced-disclosure"${untestedOpen ? ' open' : ''}>
+      <summary>
+        <span class="card-head-left">
+          <span class="card-title">Untested Title Graphics</span>
+          <span class="card-subtitle">${untestedCount} raw engine settings · host effect untested</span>
+        </span>
+        <span class="chevron">${icons.chevron}</span>
+      </summary>
+      ${untestedGroupsHtml}
+    </details>`
 }
 
 function renderSettings(): string {
+  const counts = settingsModifiedCounts()
   return `
     <div class="settings-shell">
       <div class="tabs-row">
         <div class="underline-tabs" role="tablist" aria-label="Settings categories">
           ${settingsTabs
             .map(
-              t => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${t.id}" aria-selected="${settingsTab === t.id}">${esc(t.label)}</button>`,
+              t => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${t.id}" aria-selected="${!search.trim() && !onlyModified && settingsTab === t.id}">
+                <span>${esc(t.label)}</span>
+                <span class="tab-mod-count"${counts[t.id] ? '' : ' hidden'}>${counts[t.id]}</span>
+              </button>`,
             )
             .join('')}
         </div>
@@ -2421,6 +2530,20 @@ function renderSettings(): string {
             ${icons.revert}<span>Reset tab</span>
           </button>
         </div>
+      </div>
+      <div class="adv-search-row settings-tools">
+        <div class="search-wrap">
+          <span class="search-icon">${icons.search}</span>
+          <input type="text" class="input" id="setting-search" value="${esc(search)}"
+            placeholder="Search all settings… (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="Search all settings">
+          <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${search ? '' : ' hidden'}>${icons.close}</button>
+        </div>
+        <button type="button" class="filter-pill" id="filter-modified-btn" data-action="toggle-modified-filter" aria-pressed="${onlyModified}" title="Show only settings changed from Get27 defaults">
+          <span>Modified</span><span class="filter-pill-count" id="settings-modified-count">${counts.total}</span>
+        </button>
+        <button type="button" class="btn sm ghost" data-action="reload-settings" title="Reload settings.ini from disk">
+          ${icons.refresh}<span>Reload INI</span>
+        </button>
       </div>
       <div class="settings-content" id="settings-content"></div>
     </div>`
@@ -2441,6 +2564,7 @@ function syncSliderInPlace(key: string): void {
   }
   const row = slider.closest<HTMLElement>('.setting-row')
   if (row) row.classList.toggle('is-modified', isTitleModified(key))
+  updateSettingsHeaderMeta()
 }
 
 function refreshSettingsViewPreservingFocus(): void {
@@ -2632,19 +2756,38 @@ function drawRuntimeProgress(): void {
  * CONSOLE VIEW
  * ============================================================================ */
 
-function filteredLogs(): StoredLogLine[] {
-  if (logFilter === 'all') return logLines
-  return logLines.filter(line => line.category === logFilter)
+function isErrorOrWarnLog(line: StoredLogLine): boolean {
+  return (
+    line.source === 'stderr' ||
+    /\b(?:error|warn(?:ing)?|panic|exception|failed|fatal|crash|0x[8ce][0-9a-f]{7})\b/i.test(line.text)
+  )
 }
 
-function logFilterCounts(): { all: number; game: number; shaders: number } {
+function matchesLogLine(line: StoredLogLine): boolean {
+  if (logFilter === 'errors') {
+    if (!isErrorOrWarnLog(line)) return false
+  } else if (logFilter !== 'all' && line.category !== logFilter) {
+    return false
+  }
+  const q = logSearch.trim().toLowerCase()
+  if (q && !line.text.toLowerCase().includes(q)) return false
+  return true
+}
+
+function filteredLogs(): StoredLogLine[] {
+  return logLines.filter(matchesLogLine)
+}
+
+function logFilterCounts(): { all: number; game: number; shaders: number; errors: number } {
   let game = 0
   let shaders = 0
+  let errors = 0
   for (const line of logLines) {
     if (line.category === 'shaders') shaders++
     else game++
+    if (isErrorOrWarnLog(line)) errors++
   }
-  return { all: logLines.length, game, shaders }
+  return { all: logLines.length, game, shaders, errors }
 }
 
 function formatPlainLog(line: StoredLogLine): string {
@@ -2677,9 +2820,11 @@ function updateConsoleFilterCounts(): void {
   const cAll = el('log-count-all')
   const cGame = el('log-count-game')
   const cShaders = el('log-count-shaders')
+  const cErrors = el('log-count-errors')
   if (cAll) cAll.textContent = String(counts.all)
   if (cGame) cGame.textContent = String(counts.game)
   if (cShaders) cShaders.textContent = String(counts.shaders)
+  if (cErrors) cErrors.textContent = String(counts.errors)
   if (tab === 'Console') {
     const meta = el('topbar-meta')
     if (meta) meta.textContent = getTopbarSubtitle()
@@ -2701,8 +2846,17 @@ function renderConsole(): string {
           <button type="button" class="filter-pill" data-log-filter="shaders" aria-pressed="${logFilter === 'shaders'}">
             <span>Shaders</span><span class="filter-pill-count" id="log-count-shaders">${counts.shaders}</span>
           </button>
+          <button type="button" class="filter-pill" data-log-filter="errors" aria-pressed="${logFilter === 'errors'}">
+            <span>Errors</span><span class="filter-pill-count" id="log-count-errors">${counts.errors}</span>
+          </button>
         </div>
         <div class="console-actions">
+          <div class="search-wrap console-search">
+            <span class="search-icon">${icons.search}</span>
+            <input type="text" class="input" id="console-search" value="${esc(logSearch)}"
+              placeholder="Filter logs…" autocomplete="off" spellcheck="false" aria-label="Filter console logs">
+            <button type="button" class="search-clear" id="console-search-clear" data-action="clear-console-search" aria-label="Clear log filter"${logSearch ? '' : ' hidden'}>${icons.close}</button>
+          </div>
           <button type="button" class="filter-pill" id="toggle-autoscroll" data-action="toggle-autoscroll" aria-pressed="${autoScroll}">
             <span>Auto-scroll</span>
           </button>
@@ -2722,12 +2876,15 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
   const output = el('log-console')
   if (!output) return
 
-  const matching = logFilter === 'all' ? lines : lines.filter(l => l.category === logFilter)
+  const matching = lines.filter(matchesLogLine)
 
   if (reset) {
     output.replaceChildren()
     if (!matching.length) {
-      output.innerHTML = `<div class="console-empty">No ${logFilter === 'all' ? '' : logFilter + ' '}output yet. Launch the game or prepare shaders and pipelines to stream live logs.</div>`
+      const msg = logSearch.trim()
+        ? `No log lines match “${esc(logSearch.trim())}”.`
+        : `No ${logFilter === 'all' ? '' : logFilter + ' '}output yet. Launch the game or prepare shaders and pipelines to stream live logs.`
+      output.innerHTML = `<div class="console-empty">${msg}</div>`
       return
     }
   } else {
@@ -3440,10 +3597,12 @@ async function refreshSetup(): Promise<void> {
 
 function updateSetupBadge(): void {
   const badge = el('nav-badge-setup')
-  if (!badge) return
   const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn').length
-  badge.hidden = problems === 0
-  badge.textContent = String(problems)
+  if (badge) {
+    badge.hidden = problems === 0
+    badge.textContent = String(problems)
+  }
+  if (tab === 'Play') updateFactsBar()
 }
 
 async function applySetupFix(id: string): Promise<boolean> {
@@ -3694,6 +3853,22 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         inp.focus()
       }
       drawSettingsTabContent()
+      break
+    }
+    case 'toggle-modified-filter':
+      onlyModified = !onlyModified
+      drawSettingsTabContent()
+      break
+    case 'clear-console-search': {
+      logSearch = ''
+      const inp = el<HTMLInputElement>('console-search')
+      if (inp) {
+        inp.value = ''
+        inp.focus()
+      }
+      const clr = el('console-search-clear')
+      if (clr) clr.hidden = true
+      appendConsoleLines(logLines, true)
       break
     }
     case 'apply-best-preset':
@@ -4043,13 +4218,29 @@ function wireEvents(): void {
         return
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
+        search = ''
+        onlyModified = false
         settingsTab = button.dataset.jumpSettings as SettingsTab
         selectTab('Settings')
+      } else if (button.dataset.jumpSettingsTab) {
+        capturingBind = null
+        search = ''
+        onlyModified = false
+        const inp = el<HTMLInputElement>('setting-search')
+        if (inp) inp.value = ''
+        settingsTab = button.dataset.jumpSettingsTab as SettingsTab
+        drawSettingsTabContent()
+        const canvas = el('canvas')
+        if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.tab) {
         capturingBind = null
         selectTab(button.dataset.tab as Tab)
       } else if (button.dataset.settingsTab) {
         capturingBind = null
+        search = ''
+        onlyModified = false
+        const inp = el<HTMLInputElement>('setting-search')
+        if (inp) inp.value = ''
         settingsTab = button.dataset.settingsTab as SettingsTab
         drawSettingsTabContent()
         const canvas = el('canvas')
@@ -4164,13 +4355,12 @@ function wireEvents(): void {
     if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
-      const caret = target.selectionStart
       drawSettingsTabContent()
-      const nextInp = el<HTMLInputElement>('setting-search')
-      if (nextInp) {
-        nextInp.focus()
-        if (caret != null) nextInp.setSelectionRange(caret, caret)
-      }
+    } else if (target.id === 'console-search') {
+      logSearch = target.value
+      const clr = el('console-search-clear')
+      if (clr) clr.hidden = !logSearch
+      appendConsoleLines(logLines, true)
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -4245,13 +4435,31 @@ function wireEvents(): void {
         setPaletteOpen(false)
         return
       }
+      if (event.key === 'Escape' && document.activeElement instanceof HTMLInputElement) {
+        if (document.activeElement.id === 'setting-search' && search) {
+          event.preventDefault()
+          search = ''
+          document.activeElement.value = ''
+          drawSettingsTabContent()
+          return
+        }
+        if (document.activeElement.id === 'console-search' && logSearch) {
+          event.preventDefault()
+          logSearch = ''
+          document.activeElement.value = ''
+          const clr = el('console-search-clear')
+          if (clr) clr.hidden = true
+          appendConsoleLines(logLines, true)
+          return
+        }
+      }
 
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault()
-      settingsTab = 'advanced'
       if (tab !== 'Settings') selectTab('Settings')
-      else drawSettingsTabContent()
-      el<HTMLInputElement>('setting-search')?.focus()
+      const inp = el<HTMLInputElement>('setting-search')
+      inp?.focus()
+      inp?.select()
       return
     }
 
