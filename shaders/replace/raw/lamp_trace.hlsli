@@ -870,7 +870,7 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
                     float v0_probe = mine ? (reached ? 1.0f : 0.0f) : vis0;
                     bool any_lit0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe > 0.5f)) != 0u);
                     bool any_dark0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe < 0.5f)) != 0u);
-                    if (any_lit0 && any_dark0 && (tile_moving || wave_hit_moved))
+                    if (any_lit0 && any_dark0)
                     {
                         extra_rays = 3u;
                         ray_count = 4u;

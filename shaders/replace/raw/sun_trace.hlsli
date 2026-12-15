@@ -186,6 +186,7 @@ void sun_block_of(SunView v, uint group, uint lane)
     uint extra_rays = 0u;
     bool wave_hit_moved = false;
     bool wave_movable = false;
+    bool wave_glossy = false;
 
     [loop] for (uint turn = 0u; turn < 2u; turn++)
     {
@@ -199,16 +200,18 @@ void sun_block_of(SunView v, uint group, uint lane)
             SunPixel s = (SunPixel)0;
             bool away = true;
             bool movable = false;
+            bool glossy = false;
             if (mine)
             {
                 // The second pixel takes the first one's layer, as the game's program does.
-                away = sun_surface_fast(v, px, dp, flags, layer, s, movable);
+                away = sun_surface_fast(v, px, dp, flags, layer, s, movable, glossy);
             }
             if (turn == 0u)
             {
                 // Non-short-circuiting bitwise uint ops: DXC -HV 2021 -O3 sinks @dx.op.waveAnyTrue
                 // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
                 wave_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
+                wave_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
             }
 
             uint ray_count = (turn == 0u) ? 1u : (1u + extra_rays);
@@ -221,7 +224,7 @@ void sun_block_of(SunView v, uint group, uint lane)
             {
                 uint r_slice = (r_idx == 0u)
                     ? slice
-                    : ((slice + 1u + ((3u * v.frame + (r_idx - 1u)) % 7u)) & 7u);
+                    : ((slice + ((ray_count == 2u) ? 4u : r_idx)) & 7u);
                 SunRay r = (SunRay)0;
                 bool trace_me = false;
                 if (mine && !away)
@@ -261,9 +264,19 @@ void sun_block_of(SunView v, uint group, uint lane)
                     bool any_reached = WaveActiveAnyTrue((uint(mine) & uint(reached)) != 0u);
                     bool any_unlit = WaveActiveAnyTrue((uint(mine) & (uint(!reached) | uint(unlit))) != 0u);
                     disagree = (uint(any_reached) & uint(any_unlit)) != 0u;
-                    bool moving_edge = disagree && (tile_moving || wave_hit_moved || wave_movable);
-                    extra_rays = moving_edge ? 3u : 0u;
-                    ray_count = 1u + extra_rays;
+                    if (disagree)
+                    {
+                        if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
+                        {
+                            extra_rays = 7u;
+                            ray_count = 8u;
+                        }
+                        else
+                        {
+                            extra_rays = 1u;
+                            ray_count = 2u;
+                        }
+                    }
                 }
             }
 

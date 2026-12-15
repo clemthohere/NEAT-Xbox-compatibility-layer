@@ -379,13 +379,16 @@ bool sun_on_layer(SunView v, uint flags, uint2 pixel, float depth)
 
 // A pixel's surface. `flags` is the tile's word of the list, `layer` as sun_on_layer() says.
 // Returns true if the pixel is strictly back-facing opaque (`away = true`, no ray needed).
-bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool layer, out SunPixel s, out bool movable)
+bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool layer, out SunPixel s, out bool movable, out bool glossy)
 {
     s = (SunPixel)0;
     movable = false;
+    glossy = false;
 
     Texture2D<float4> normal_tex = ResourceDescriptorHeap[v.normal_slot];
-    float3 normal = sun_octahedral(normal_tex.Load(int3(pixel, 0)).yzw);
+    float4 norm_raw = normal_tex.Load(int3(pixel, 0));
+    glossy = (norm_raw.x > 0.75f);
+    float3 normal = sun_octahedral(norm_raw.yzw);
     Texture2D<float4> kind_tex = ResourceDescriptorHeap[v.kind_slot];
     uint kind = 31u & uint(255.0f * kind_tex.Load(int3(pixel, 0)).w);
     bool has_thin_back = (((0x101c18fcu >> kind) & 1u) != 0u) || (kind == 27u);
@@ -401,7 +404,7 @@ bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool laye
 
     Texture2D<float4> stencil_tex = ResourceDescriptorHeap[v.stencil_slot];
     uint stencil = asuint(stencil_tex.Load(int3(pixel, 0)).y);
-    movable = ((stencil & 3u) == 1u) || ((stencil & 7u) == 2u) || ((stencil & 64u) != 0u);
+    movable = ((stencil & 3u) == 1u) || ((stencil & 7u) == 2u) || ((stencil & 8u) != 0u) || ((stencil & 64u) != 0u);
     float distance = abs(sun_distance(v, depth));
     float2 at = v.texel * (0.5f + float2(pixel)) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
     float3 ahead = sun_ahead(v, at);
