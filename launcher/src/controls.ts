@@ -19,10 +19,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'NEAT Core (whiskey.exe)',
-    shortLabel: 'whiskey.exe',
+    label: 'NEAT Core (neat.exe)',
+    shortLabel: 'neat.exe',
     ext: 'exe',
-    help: 'Path to whiskey.exe',
+    help: 'Path to neat.exe',
   },
   {
     key: 'dataDir',
@@ -278,7 +278,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'disableD3dImplicitCache',
     label: 'Disable Windows D3DSCache Duplication',
-    description: 'Sets LARP_D3D_IMPLICIT_CACHE=0 (ID3D12Device9::ShaderCacheControl) so pipelines saved in Whiskey blobs are not duplicated into %LOCALAPPDATA%\\D3DSCache.',
+    description: 'Sets LARP_D3D_IMPLICIT_CACHE=0 (ID3D12Device9::ShaderCacheControl) so pipelines saved in NEAT blobs are not duplicated into %LOCALAPPDATA%\\D3DSCache.',
     control: 'toggle',
   },
   {

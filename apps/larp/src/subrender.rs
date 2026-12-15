@@ -4455,18 +4455,18 @@ fn asked(most: usize) -> Option<usize> {
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
-        tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}. Whiskey runtime workers={BUILT}");
+        tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}. NEAT runtime workers={BUILT}");
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
-        tracing::info!("Whiskey runtime workers={BUILT}");
+        tracing::info!("NEAT runtime workers={BUILT}");
         install_lpt_scheduler(blake3_hex, s, base, BUILT);
         return;
     };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
-        tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}. Whiskey runtime workers={BUILT}");
+        tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}. NEAT runtime workers={BUILT}");
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
@@ -4482,7 +4482,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let homes = match unsafe { larp_loader::move_data(base, &moved) } {
         Ok(homes) => homes,
         Err(e) => {
-            tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}. Whiskey runtime workers={BUILT}");
+            tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}. NEAT runtime workers={BUILT}");
             return;
         }
     };
@@ -4500,10 +4500,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(replayed) => {
             install_lpt_scheduler(blake3_hex, s, base, threads);
             tracing::info!(
-                "Whiskey runtime workers={threads} recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "NEAT runtime workers={threads} recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
         }
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}. Whiskey runtime workers={BUILT}"),
+        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}. NEAT runtime workers={BUILT}"),
     }
 }
 

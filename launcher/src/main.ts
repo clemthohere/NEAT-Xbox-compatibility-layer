@@ -640,10 +640,10 @@ function scheduleColorSave(): void {
 // available while the title submits no work to it.
 const runtime = { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false }
 function observeRuntime(text: string): void {
-  const workers = text.match(/Whiskey runtime workers=([5-8])\b/)
+  const workers = text.match(/(?:NEAT|Whiskey) runtime workers=([5-8])\b/)
   if (workers) runtime.workers = Number(workers[1])
-  if (text.includes('Whiskey runtime async_work=disabled')) runtime.async = 'off'
-  if (text.includes('Whiskey runtime async_work=observed')) runtime.async = 'active'
+  if (text.includes('NEAT runtime async_work=disabled') || text.includes('Whiskey runtime async_work=disabled')) runtime.async = 'off'
+  if (text.includes('NEAT runtime async_work=observed') || text.includes('Whiskey runtime async_work=observed')) runtime.async = 'active'
   if (text.includes('title queue calls run in order on larp-submit-ahead')) runtime.ahead = true
   if (/LARP_REBAR_FAST_PATH:.*cpu_detile=true/.test(text)) runtime.cpuDetile = true
   if (/LARP_(HEAP|OBJECT)_DIRECT=1.*?\b(?!0+(?:\.0+)? %)[0-9.]+ % in place/.test(text)) runtime.direct = true
@@ -769,7 +769,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? 'Native DLSS Ray Reconstruction · Lighting & shadow improvements · Multithreading improvements'
-        : 'Two steps: point NEAT at the game and at whiskey.exe. Everything else is set up for you.'
+        : 'Two steps: point NEAT at the game and at neat.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
@@ -1256,7 +1256,7 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>Locate whiskey.exe</strong>
+            <strong>Locate neat.exe</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
             )}</small>
@@ -2697,7 +2697,7 @@ function drawSettingsTabContent(): void {
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
               </div>
-              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>whiskey nvprofile</code> (may ask for admin rights).</p>
+              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>neat nvprofile</code> (may ask for admin rights).</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
@@ -2759,14 +2759,14 @@ function renderCacheStorageSection(): string {
               <span class="cache-stat-sub">${esc(fmtCount(stats.dstorageFiles + stats.imagesFiles))}</span>
             </div>
             <div class="cache-stat">
-              <span class="cache-stat-label">Whiskey Total / Drive Free</span>
+              <span class="cache-stat-label">NEAT Total / Drive Free</span>
               <strong class="cache-stat-value">${esc(formatBytes(stats.totalBytes))}</strong>
               <span class="cache-stat-sub">${stats.driveFreeBytes != null ? `${esc(formatBytes(stats.driveFreeBytes))} free` : 'Drive space unavailable'} · ${esc(capLabel)}</span>
             </div>
           </div>
           ${
             stats.d3dsCacheBytes > 0 || stats.nvDxcacheBytes > 0
-              ? `<p class="cache-os-note">Windows / driver caches (read-only): <strong>D3DSCache ${esc(formatBytes(stats.d3dsCacheBytes))}</strong> · <strong>NVIDIA DXCache ${esc(formatBytes(stats.nvDxcacheBytes))}</strong>. Toggle <em>Disable Windows D3DSCache Duplication</em> in Advanced to stop duplicating Whiskey blobs into D3DSCache.</p>`
+              ? `<p class="cache-os-note">Windows / driver caches (read-only): <strong>D3DSCache ${esc(formatBytes(stats.d3dsCacheBytes))}</strong> · <strong>NVIDIA DXCache ${esc(formatBytes(stats.nvDxcacheBytes))}</strong>. Toggle <em>Disable Windows D3DSCache Duplication</em> in Advanced to stop duplicating NEAT blobs into D3DSCache.</p>`
               : ''
           }`
 
@@ -2810,7 +2810,7 @@ async function refreshCacheStats(showNotice = false): Promise<void> {
     const result = await invoke<CacheStorageStats>('cache_storage_stats', { cacheDir: dir })
     cacheStats = result
     cacheStatsDir = dir
-    if (showNotice) setNotice(`Cache storage: ${formatBytes(result.totalBytes)} in Whiskey cache.`)
+    if (showNotice) setNotice(`Cache storage: ${formatBytes(result.totalBytes)} in NEAT cache.`)
   } catch (err) {
     cacheStatsError = String(err)
   } finally {
@@ -2828,7 +2828,7 @@ async function clearCacheScope(scope: 'shaders' | 'blobs' | 'all'): Promise<void
     const result = await invoke<ClearCacheResult>('clear_cache', { cacheDir: dir, scope })
     cacheStats = result.stats
     cacheStatsDir = dir
-    const label = scope === 'shaders' ? 'shader cache' : scope === 'blobs' ? 'pipeline blobs' : 'all Whiskey caches'
+    const label = scope === 'shaders' ? 'shader cache' : scope === 'blobs' ? 'pipeline blobs' : 'all NEAT caches'
     setNotice(
       result.removedFiles > 0
         ? `Cleared ${label}: removed ${result.removedFiles.toLocaleString()} files (${formatBytes(result.reclaimedBytes)} freed).`
@@ -3004,7 +3004,7 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure whiskey.exe first to inspect runtimes.'}</div>`
+    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure neat.exe first to inspect runtimes.'}</div>`
 
   return `
     <div class="runtimes-stack">
@@ -3018,7 +3018,7 @@ function renderRuntimes(): string {
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure whiskey.exe to set runtime directory')}</span>
+            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure neat.exe to set runtime directory')}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="Copy runtime folder path" aria-label="Copy runtime folder path">${icons.copy}</button>` : ''}
           </div>
         </div>
@@ -4093,7 +4093,7 @@ function renderSetup(): string {
               <h2 class="runtime-title">Spotify Radio</h2>
               <span class="runtime-tag">Optional</span>
             </div>
-            <p class="runtime-detail">Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with Whiskey is unverified.</p>
+            <p class="runtime-detail">Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with NEAT is unverified.</p>
           </div>
           <div class="runtime-actions">
             <button type="button" class="btn sm" data-action="spotify-radio" title="Open LARP-SpotifyRadio v2.0.1 in your browser">View on GitHub ↗</button>

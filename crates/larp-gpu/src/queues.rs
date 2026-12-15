@@ -97,7 +97,7 @@ pub(crate) fn async_compute() -> bool {
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
         } else {
-            tracing::info!("Whiskey runtime async_work=disabled");
+            tracing::info!("NEAT runtime async_work=disabled");
         }
         on
     })

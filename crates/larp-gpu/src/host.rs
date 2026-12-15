@@ -11575,7 +11575,7 @@ impl Host {
         // Report a real game submission, not just creation of a D3D12 queue.
         if queue == crate::queues::COMPUTE && !own && !runs.is_empty() && crate::queues::async_compute() {
             static FIRST_ASYNC: std::sync::Once = std::sync::Once::new();
-            FIRST_ASYNC.call_once(|| tracing::info!("Whiskey runtime async_work=observed"));
+            FIRST_ASYNC.call_once(|| tracing::info!("NEAT runtime async_work=observed"));
         }
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
