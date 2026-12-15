@@ -960,6 +960,12 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    let snapshot = if first {
+        let text = format_console_defaults(&s.opts);
+        (!text.is_empty()).then(|| (s.path.with_file_name("console-defaults.ini"), text))
+    } else {
+        None
+    };
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -970,6 +976,33 @@ pub unsafe fn applying(block: *mut u8) {
             }
         );
     }
+    drop(guard);
+    if let Some((snap_path, text)) = snapshot {
+        if let Some(parent) = snap_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&snap_path, text);
+    }
+}
+
+fn format_console_defaults(opts: &[Opt]) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("; Observed title console defaults from first settings apply\n");
+    let mut count = 0usize;
+    for o in opts {
+        if !o.def.target.in_block() || o.def.at_launch() {
+            continue;
+        }
+        let Some(was) = o.title else {
+            continue;
+        };
+        let _ = writeln!(out, "{} = {}", o.def.key, o.number(was));
+        count += 1;
+    }
+    if count == 0 {
+        out.clear();
+    }
+    out
 }
 
 /// The output this run's first settings apply made current.
@@ -1641,5 +1674,21 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(3)));
+    }
+
+    #[test]
+    fn console_defaults_snapshot_formats_observed_block_fields() {
+        let grass = SETTINGS.iter().find(|s| s.key == "grass_lod").unwrap();
+        let particle = SETTINGS.iter().find(|s| s.key == "particle_quality").unwrap();
+        let upscaler = SETTINGS.iter().find(|s| s.key == "upscaler").unwrap();
+        let opts = vec![
+            Opt { def: grass, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+            Opt { def: particle, wanted: None, running: None, queued: None, title: Some(2.0), env: None },
+            Opt { def: upscaler, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+        ];
+        let text = format_console_defaults(&opts);
+        assert!(text.contains("grass_lod = 1\n"), "got: {text}");
+        assert!(text.contains("particle_quality = high\n"), "got: {text}");
+        assert!(!text.contains("upscaler ="), "layer-only option should be excluded");
     }
 }
