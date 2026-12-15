@@ -627,6 +627,139 @@ export const runtimeHighlights: Record<string, string> = {
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',
 }
 
+export type QualityPresetId = 'medium' | 'high' | 'ultra'
+
+export interface QualityPreset {
+  id: QualityPresetId
+  label: string
+  summary: string
+  launch: {
+    console: string
+    giUltraRange: string
+  }
+  settings: Record<string, string>
+}
+
+export const qualityPresets: QualityPreset[] = [
+  {
+    id: 'medium',
+    label: 'Medium',
+    summary:
+      'Series X · DLSS Performance + RR + XeSS FG 2× · Textures 1 level down · High GI · Medium shadows & lighting · Draw distance 80% · Crowds & traffic 75%',
+    launch: {
+      console: 'series-x',
+      giUltraRange: 'medium',
+    },
+    settings: {
+      upscaler: 'dlss',
+      upscaler_mode: 'performance',
+      ray_reconstruction: 'on',
+      frame_generator: 'xess',
+      frame_generation: '2x',
+      reflex: 'on',
+      texture_detail: '1 level down',
+      texture_quality: 'high',
+      texture_streaming_quality: 'high',
+      global_illumination_quality: 'high',
+      rt_directional_shadows: 'medium',
+      rt_local_shadows: 'low',
+      directional_shadow_quality: 'medium',
+      local_shadow_quality: 'medium',
+      shadow_soft_shadows: 'medium',
+      shadow_alpha_shadow_quality: 'medium',
+      lighting_quality: 'medium',
+      volumetrics_lighting_quality: 'medium',
+      pom_quality: 'medium',
+      timecycle_quality: 'medium',
+      reflection_quality: 'low',
+      mirror_quality: 'medium',
+      water_tessellation_quality: 'low',
+      bvh_quality: 'medium',
+      draw_scale: '80%',
+      crowd_density: '75%',
+      traffic_density: '75%',
+    },
+  },
+  {
+    id: 'high',
+    label: 'High',
+    summary:
+      'Series X · DLSS Performance + RR + XeSS FG 2× · Textures Full (Ultra) · Ultra GI · High shadows & lighting · Draw distance 100% · Crowds & traffic 100%',
+    launch: {
+      console: 'series-x',
+      giUltraRange: 'medium',
+    },
+    settings: {
+      upscaler: 'dlss',
+      upscaler_mode: 'performance',
+      ray_reconstruction: 'on',
+      frame_generator: 'xess',
+      frame_generation: '2x',
+      reflex: 'on',
+      texture_detail: 'full',
+      texture_quality: 'ultra',
+      texture_streaming_quality: 'ultra',
+      global_illumination_quality: 'ultra',
+      rt_directional_shadows: 'medium',
+      rt_local_shadows: 'medium',
+      directional_shadow_quality: 'high',
+      local_shadow_quality: 'high',
+      shadow_soft_shadows: 'high',
+      shadow_alpha_shadow_quality: 'high',
+      lighting_quality: 'high',
+      volumetrics_lighting_quality: 'high',
+      pom_quality: 'high',
+      timecycle_quality: 'high',
+      reflection_quality: 'medium',
+      mirror_quality: 'high',
+      water_tessellation_quality: 'medium',
+      bvh_quality: 'high',
+      draw_scale: '100%',
+      crowd_density: '100%',
+      traffic_density: '100%',
+    },
+  },
+  {
+    id: 'ultra',
+    label: 'Ultra',
+    summary:
+      'Series X · DLSS Quality + RR + XeSS FG 2× · Textures Full (Ultra) · Ultra GI (Wide reflections) · High RT & Ultra shadows · Draw distance 125% · Crowds & traffic 100%',
+    launch: {
+      console: 'series-x',
+      giUltraRange: 'wide',
+    },
+    settings: {
+      upscaler: 'dlss',
+      upscaler_mode: 'quality',
+      ray_reconstruction: 'on',
+      frame_generator: 'xess',
+      frame_generation: '2x',
+      reflex: 'on',
+      texture_detail: 'full',
+      texture_quality: 'ultra',
+      texture_streaming_quality: 'ultra',
+      global_illumination_quality: 'ultra',
+      rt_directional_shadows: 'high',
+      rt_local_shadows: 'high',
+      directional_shadow_quality: 'ultra',
+      local_shadow_quality: 'ultra',
+      shadow_soft_shadows: 'ultra',
+      shadow_alpha_shadow_quality: 'ultra',
+      lighting_quality: 'ultra',
+      volumetrics_lighting_quality: 'ultra',
+      pom_quality: 'ultra',
+      timecycle_quality: 'ultra',
+      reflection_quality: 'high',
+      mirror_quality: 'ultra',
+      water_tessellation_quality: 'high',
+      bvh_quality: 'ultra',
+      draw_scale: '125%',
+      crowd_density: '100%',
+      traffic_density: '100%',
+    },
+  },
+]
+
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */
 export const icons = {
   setup: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13.2 4v3.6c0 3.1-2.2 5.6-5.2 6.6-3-1-5.2-3.5-5.2-6.6V4L8 1.8Z"/><path d="m5.6 8 1.7 1.7 3.2-3.4"/></svg>`,

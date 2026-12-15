@@ -1675,6 +1675,21 @@ select:disabled {
   margin: 6px 0 4px;
 }
 
+.preset-only-rows {
+  margin-bottom: 12px;
+}
+
+.preset-custom-tag {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+  background: var(--well);
+  border: 1px solid var(--line-hi);
+  border-radius: 999px;
+  padding: 1px 8px;
+  line-height: 1.5;
+}
+
 .underline-tab:hover {
   color: var(--fg);
 }

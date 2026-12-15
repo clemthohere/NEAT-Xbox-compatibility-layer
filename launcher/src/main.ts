@@ -23,12 +23,15 @@ import {
   worldFields,
   promptStyleOptions,
   qualityGroupShortLabels,
+  qualityPresets,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
   sprintModeOptions,
   upscalingTabFields,
   type LaunchFieldMeta,
+  type QualityPreset,
+  type QualityPresetId,
   type SegmentedOption,
 } from './controls'
 import {
@@ -2526,6 +2529,73 @@ function renderFilteredSettingsView(): string {
   return sections
 }
 
+function activeQualityPreset(): QualityPreset | undefined {
+  return qualityPresets.find(preset => {
+    if (config.launch.console !== preset.launch.console) return false
+    if (config.launch.giUltraRange !== preset.launch.giUltraRange) return false
+    for (const [key, target] of Object.entries(preset.settings)) {
+      if (effectiveTitleValue(key, settingValue(key)) !== effectiveTitleValue(key, target)) {
+        return false
+      }
+    }
+    return true
+  })
+}
+
+function renderPresetRow(): string {
+  const active = activeQualityPreset()
+  const desc = active
+    ? active.summary
+    : 'Custom mix — pick Medium, High, or Ultra to apply a Series X baseline (keeps your post-FX, FOV, and FPS cap).'
+  const buttons = qualityPresets
+    .map(
+      preset =>
+        `<button type="button" class="seg-btn" data-quality-preset="${preset.id}" aria-pressed="${active?.id === preset.id}">${esc(preset.label)}</button>`,
+    )
+    .join('')
+  return `
+    <div class="setting-row preset-row">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <span class="setting-label">Preset</span>
+          ${active ? '' : '<span class="preset-custom-tag">Custom</span>'}
+        </div>
+        <p class="setting-desc">${esc(desc)}</p>
+      </div>
+      <div class="setting-control-cell">
+        <div class="segmented" role="group" aria-label="Graphics preset">${buttons}</div>
+      </div>
+    </div>`
+}
+
+async function applyQualityPreset(id: QualityPresetId): Promise<void> {
+  const preset = qualityPresets.find(entry => entry.id === id)
+  if (!preset) return
+
+  let launchChanged = false
+  if (config.launch.console !== preset.launch.console) {
+    config.launch.console = preset.launch.console
+    launchChanged = true
+  }
+  if (config.launch.giUltraRange !== preset.launch.giUltraRange) {
+    config.launch.giUltraRange = preset.launch.giUltraRange
+    launchChanged = true
+  }
+
+  for (const [key, target] of Object.entries(preset.settings)) {
+    const writeVal =
+      defaultTitleValue(key) === 'default' && target === CONCRETE_TITLE_DEFAULTS[key] ? 'default' : target
+    if (writeVal === 'default') delete values[key]
+    else values[key] = writeVal
+    pendingSettingWrites[key] = writeVal
+  }
+
+  drawSettingsTabContent()
+  if (tab === 'Play') updateQuickGraphics()
+  if (launchChanged) await saveConfig(`${preset.label} preset applied`)
+  await flushSettingWrites(`${preset.label} preset applied`)
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
@@ -2539,7 +2609,7 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     host.innerHTML = `
-      <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
+      <div class="flat-rows">${renderPresetRow()}${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
         <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
@@ -2587,6 +2657,7 @@ function drawSettingsTabContent(): void {
       .join('')
 
     host.innerHTML = `
+      <div class="flat-rows preset-only-rows">${renderPresetRow()}</div>
       <div class="pill-bar quality-pills" role="group" aria-label="Quality categories">${pillsHtml}</div>
       ${sectionsHtml}`
     return
@@ -4562,6 +4633,8 @@ function wireEvents(): void {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
           setLaunchOptionValue(key as keyof LaunchOptions, defVal)
         }
+      } else if (button.dataset.qualityPreset) {
+        await applyQualityPreset(button.dataset.qualityPreset as QualityPresetId)
       } else if (button.dataset.qualityGroup) {
         qualityGroupFilter = button.dataset.qualityGroup
         drawSettingsTabContent()
