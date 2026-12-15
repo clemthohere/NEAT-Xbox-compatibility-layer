@@ -157,6 +157,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'closeOnLaunch',
+    label: 'Close Launcher on Play',
+    description: 'Closes Get27 once the game starts to free WebView RAM. Turn off to keep the Console and live stats open while playing.',
+    control: 'toggle',
+  },
+  {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
     description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.',
@@ -419,7 +425,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix', 'districtLogos']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'districtLogos']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

@@ -22,6 +22,7 @@ export interface LaunchOptions {
   console: string
   resolution: string
   skipIntro: boolean
+  closeOnLaunch: boolean
   streamBudget: number | null
   cardBudget: number | null
   ultimateEdition: boolean

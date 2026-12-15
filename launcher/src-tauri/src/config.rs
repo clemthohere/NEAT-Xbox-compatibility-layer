@@ -43,6 +43,7 @@ pub struct LaunchOptions {
     pub console: String,
     pub resolution: String,
     pub skip_intro: bool,
+    pub close_on_launch: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
     pub ultimate_edition: bool,
@@ -75,6 +76,7 @@ impl Default for LaunchOptions {
             console: "series-x".into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
+            close_on_launch: true,
             stream_budget: None,
             card_budget: None,
             ultimate_edition: true,
@@ -445,6 +447,7 @@ mod tests {
     fn default_launch_options_match_get27_defaults_and_preserve_existing_profiles() {
         let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
         assert_eq!(config.launch.console, "series-x");
+        assert!(config.launch.close_on_launch);
         assert!(config.launch.ultimate_edition);
         assert!(config.launch.vice_city_pack);
         assert_eq!(config.launch.subrender_workers, 8);

@@ -562,6 +562,27 @@ struct RunReport {
     fault: Vec<String>,
 }
 
+enum RunOutcome {
+    Finished(RunReport),
+    /// `Kind::Play` was spawned detached and the launcher is exiting.
+    Detached,
+}
+
+/// Spawns `command` detached from the launcher, routing stdout and stderr
+/// directly to `log` (never pipes, so exiting the launcher cannot trigger
+/// `ERROR_BROKEN_PIPE` panics in `whiskey.exe`).
+fn spawn_detached_to_log(command: &mut Command, log: &File) -> Result<()> {
+    let stdout = log.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+    let stderr = log.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .context("Starting whiskey.exe")?;
+    Ok(())
+}
+
 struct Output {
     app: AppHandle,
     log: File,
@@ -662,6 +683,15 @@ impl Runner {
                 config.paths.larp_exe.display()
             ));
             let result = runner.run(first, &config, &root, &mut output);
+            if matches!(result, Ok(RunOutcome::Detached)) {
+                let mut active = runner.active.lock().unwrap();
+                output.status.active = false;
+                let _ = output.log.flush();
+                *active = Active::default();
+                drop(active);
+                output.app.exit(0);
+                return;
+            }
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             let message = if active.cancelled {
@@ -672,14 +702,15 @@ impl Runner {
                 }
             } else {
                 match result {
-                    Ok(report) if report.exit.success() && report.compatibility_mode => {
+                    Ok(RunOutcome::Detached) => unreachable!(),
+                    Ok(RunOutcome::Finished(report)) if report.exit.success() && report.compatibility_mode => {
                         "Shader translation finished in compatibility mode".into()
                     }
-                    Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
+                    Ok(RunOutcome::Finished(report)) if report.exit.success() => format!("{} finished", kind.label()),
+                    Ok(RunOutcome::Finished(report)) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
                     }
-                    Ok(report) => {
+                    Ok(RunOutcome::Finished(report)) => {
                         output.status.failed = true;
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
@@ -706,12 +737,18 @@ impl Runner {
         config: &Config,
         root: &Path,
         output: &mut Output,
-    ) -> Result<RunReport> {
+    ) -> Result<RunOutcome> {
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
                 warn_foreign_shaders(config, root, output);
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
+                if config.launch.close_on_launch {
+                    ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
+                    spawn_detached_to_log(&mut first, &output.log)?;
+                    output.note("Game started; closing launcher to free memory.");
+                    return Ok(RunOutcome::Detached);
+                }
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
@@ -733,7 +770,7 @@ impl Runner {
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
-                return self.execute(recheck, output);
+                return self.execute(recheck, output).map(RunOutcome::Finished);
             }
         }
         if kind == Kind::Shaders
@@ -752,12 +789,12 @@ impl Runner {
                 .arg("--pipelines");
             let mut report = self.execute(fallback, output)?;
             report.compatibility_mode = true;
-            return Ok(report);
+            return Ok(RunOutcome::Finished(report));
         }
         if kind == Kind::Shaders && report.exit.success() && !self.active.lock().unwrap().cancelled {
-            return self.pipelines(config, root, output, report);
+            return self.pipelines(config, root, output, report).map(RunOutcome::Finished);
         }
-        Ok(report)
+        Ok(RunOutcome::Finished(report))
     }
 
     /// After the shaders, the title's pipelines of earlier runs, compiled
@@ -1289,6 +1326,30 @@ mod tests {
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
+    }
+
+    #[test]
+    fn detached_launch_writes_output_directly_to_log_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("launcher.log");
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let mut cmd = command("cmd.exe");
+        cmd.args(["/C", "echo detached-stdout-check"]);
+        spawn_detached_to_log(&mut cmd, &log).unwrap();
+        drop(log);
+        let mut text = String::new();
+        for _ in 0..40 {
+            text = fs::read_to_string(&log_path).unwrap_or_default();
+            if text.contains("detached-stdout-check") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(text.contains("detached-stdout-check"), "log was: {text:?}");
     }
 
     #[test]
