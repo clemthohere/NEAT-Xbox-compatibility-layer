@@ -683,13 +683,6 @@ select:disabled {
   text-underline-offset: 3px;
 }
 
-.actionbar-tools {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
 .actionbar .btn.text {
   flex: none;
   height: 28px;
@@ -1205,7 +1198,23 @@ select:disabled {
 .overview-actions {
   flex: none;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.hero-prep-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.hero-prep-actions .btn {
+  justify-content: center;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 /* panels on Home: near-solid, one hairline, no shadow */
@@ -1215,93 +1224,6 @@ select:disabled {
   border-radius: var(--r-lg);
   box-shadow: none;
   backdrop-filter: blur(20px);
-}
-
-/* live optical render signal path */
-.signal-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 18px;
-  padding: 11px 16px;
-}
-
-.signal-bar.is-raw {
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-
-.signal-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-  min-width: 0;
-}
-
-.signal-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding-right: 12px;
-  border-right: 1px solid var(--line);
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--fg);
-  white-space: nowrap;
-}
-
-.signal-chain {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
-  color: var(--fg-muted);
-}
-
-.signal-node {
-  color: var(--fg);
-  font-weight: 500;
-}
-
-.signal-node.is-accent {
-  color: var(--accent);
-}
-
-.signal-arrow {
-  color: var(--fg-subtle);
-  user-select: none;
-}
-
-.signal-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.signal-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--r-in);
-  background: var(--raise);
-  box-shadow: inset 0 0 0 1px var(--line);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  color: var(--fg-muted);
-  white-space: nowrap;
-}
-
-.signal-pill.is-accent {
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
-  color: var(--accent);
 }
 
 /* the launch settings */

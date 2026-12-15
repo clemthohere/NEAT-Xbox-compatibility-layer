@@ -746,7 +746,7 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? 'Changes save automatically and apply on your next launch.'
+        ? 'Native DLSS Ray Reconstruction · Lighting & shadow improvements · Multithreading improvements'
         : 'Two steps: point NEAT at the game and at whiskey.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
@@ -1361,91 +1361,9 @@ function renderQuickGraphicsInner(): string {
     ${renderRequiredRuntimesBanner()}`
 }
 
-function renderSignalPathInner(): string {
-  const up = settingValue('upscaler')
-  const rr = settingValue('ray_reconstruction')
-  const fg = settingValue('frame_generation')
-  const gen = settingValue('frame_generator')
-  const gi = settingValue('global_illumination_quality')
-  const giRange = config.launch.giUltraRange || 'medium'
-
-  const usesDlss = up === 'dlss' || (up === 'default' && isNvidiaGpu())
-  const nativeRr = usesDlss && rr === 'on'
-
-  const fgActive = fg !== 'default' && fg !== 'off'
-  const fgStage = fgActive
-    ? gen === 'xess'
-      ? `XeSS FG ${fg === '2x' || fg === '3x' || fg === '4x' ? '2×' : esc(fg)}`
-      : `DLSS FG ${esc(fg.replace('x', '×'))}`
-    : 'Direct Present'
-
-  const upscalerStage = nativeRr
-    ? 'DLSS Ray Reconstruction'
-    : usesDlss
-      ? 'DLSS Super Resolution'
-      : up === 'xess'
-        ? 'Intel XeSS'
-        : 'Native Resolution'
-
-  const giPill =
-    gi === 'ultra'
-      ? giRange === 'wide'
-        ? 'Ultra GI Wide'
-        : giRange === 'max'
-          ? 'Ultra GI Max'
-          : 'Ultra GI'
-      : 'Oct16 RT Normals'
-
-  if (nativeRr) {
-    return `
-      <div class="signal-main">
-        <span class="signal-state"><span class="dot ok"></span>Native RR Path</span>
-        <span class="signal-chain">
-          <span class="signal-node is-accent">Raw Sun + Lamp Rays</span>
-          <span class="signal-arrow" aria-hidden="true">→</span>
-          <span class="signal-node">DLSS Ray Reconstruction</span>
-          <span class="signal-arrow" aria-hidden="true">→</span>
-          <span class="signal-node">${fgStage}</span>
-        </span>
-      </div>
-      <div class="signal-meta">
-        <span class="signal-pill is-accent">−12 passes/frame</span>
-        <span class="signal-pill">Leaf Alpha 0xD5</span>
-        <span class="signal-pill">${esc(giPill)}</span>
-      </div>`
-  }
-
-  return `
-    <div class="signal-main">
-      <span class="signal-state"><span class="dot"></span>Filtered Path</span>
-      <span class="signal-chain">
-        <span class="signal-node">4-spp Anti-Grain Shadows</span>
-        <span class="signal-arrow" aria-hidden="true">→</span>
-        <span class="signal-node">${upscalerStage}</span>
-        <span class="signal-arrow" aria-hidden="true">→</span>
-        <span class="signal-node">${fgStage}</span>
-      </span>
-    </div>
-    <div class="signal-meta">
-      <span class="signal-pill">${esc(giPill)}</span>
-      <span class="signal-pill">Enable DLSS + RR for raw path</span>
-    </div>`
-}
-
-function updateSignalPath(): void {
-  const bar = el('signal-bar')
-  if (!bar) return
-  const up = settingValue('upscaler')
-  const usesDlss = up === 'dlss' || (up === 'default' && isNvidiaGpu())
-  const nativeRr = usesDlss && settingValue('ray_reconstruction') === 'on'
-  bar.classList.toggle('is-raw', nativeRr)
-  bar.innerHTML = renderSignalPathInner()
-}
-
 function updateQuickGraphics(): void {
   const host = el('quick-graphics-body')
   if (host) host.innerHTML = renderQuickGraphicsInner()
-  updateSignalPath()
   updateChrome()
 }
 
@@ -1524,10 +1442,15 @@ function renderPlay(): string {
         </div>
         <div class="overview-actions">
           <button type="button" class="hero-play" data-action="topbar-launch" disabled></button>
+          <div class="hero-prep-actions">
+            <button type="button" class="btn sm" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
+              ${icons.shaders}<span>Prepare Shaders</span>
+            </button>
+            <button type="button" class="btn sm" data-process="pipelines" title="Compile recorded pipelines with the game closed to free RAM for compile workers">
+              ${icons.runtimes}<span>Compile Pipelines</span>
+            </button>
+          </div>
         </div>
-      </section>
-      <section class="signal-bar glass${(settingValue('upscaler') === 'dlss' || (settingValue('upscaler') === 'default' && isNvidiaGpu())) && settingValue('ray_reconstruction') === 'on' ? ' is-raw' : ''}" id="signal-bar" aria-label="Active render signal path">
-        ${renderSignalPathInner()}
       </section>
       <section class="live-panel glass" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
@@ -4908,14 +4831,6 @@ function mountShell(): void {
             <button type="button" class="creator-tag" data-action="fork-github" title="Open NEAT on GitHub">NEAT on GitHub ↗</button>
             <span>based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation</span>
           </p>
-          <div class="actionbar-tools">
-            <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
-              ${icons.shaders}<span>Prepare Shaders</span>
-            </button>
-            <button type="button" class="btn text" data-process="pipelines" title="Compile recorded pipelines with the game closed to free RAM for compile workers">
-              ${icons.runtimes}<span>Compile Pipelines</span>
-            </button>
-          </div>
         </footer>
       </div>
     </div>
