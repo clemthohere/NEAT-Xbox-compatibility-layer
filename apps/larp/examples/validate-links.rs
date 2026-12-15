@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     }
     ensure!(!pairs.is_empty(), "no mesh/pixel pairs");
     use_shader_cache(root.join("shaders"));
-    prepare_host_for_cache();
+    prepare_host_for_cache().map_err(anyhow::Error::msg)?;
     let dll = Validator::default_path().context("set LARP_DXIL to an SDK dxil.dll")?;
     let mut validator = Validator::load(Some(&dll)).map_err(anyhow::Error::msg)?;
     let mut translated = HashMap::<u64, HostShader>::new();

@@ -1231,7 +1231,7 @@ impl Read {
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         // Only a single colour subresource. Never split a D3D12 split
         // barrier, or a barrier not actually issued with DISCARD.
-        if self.copies[at].shore_target
+        if self.copies.get(at).is_some_and(|c| c.shore_target)
             && discards_to_shaders(r.flags, after.0)
             && !r.sync.contains(&SYNC_SPLIT)
             && (r.sub == WHOLE || r.sub[0] == 0 && (r.sub[1] == 0 || (r.sub[2] == 0 && r.sub[4] == 0)))
