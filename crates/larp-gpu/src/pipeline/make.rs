@@ -2271,9 +2271,10 @@ fn progress() {
             } else {
                 None
             };
-            if visible && shown != Some((made, of, pressure)) {
-                shown = Some((made, of, pressure));
-                crate::overlay::show_at_top(progress_panel(made, of, pressure));
+            let welcome_screen = hold || at_phases;
+            if visible && shown != Some((made, of, pressure, welcome_screen)) {
+                shown = Some((made, of, pressure, welcome_screen));
+                crate::overlay::show_at_top(progress_panel(made, of, pressure, welcome_screen));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -2285,20 +2286,27 @@ fn progress() {
     }
 }
 
+const LAUNCHER_HINT: &str = "Compilation is faster if done in the launcher";
+
 /// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::overlay::Panel {
+fn progress_panel(
+    made: u64,
+    of: u64,
+    pressure: Option<Pressure>,
+    welcome_screen: bool,
+) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    let columns: u16 = if welcome_screen { 46 } else { 40 };
     let count = format!("{made} / {of}");
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
     let mut panel = Panel {
-        columns: COLUMNS,
+        columns,
         rows: vec![
             Row {
                 band: Band::Plain,
                 spans: vec![
                     Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
+                    Span { column: columns - count.len() as u16, text: count, tone: Tone::Value },
                 ],
             },
             Row {
@@ -2307,6 +2315,12 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
             },
         ],
     };
+    if welcome_screen {
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: LAUNCHER_HINT.into(), tone: Tone::Dim }],
+        });
+    }
     if let Some(Pressure { resource, slots }) = pressure {
         let resource = match resource {
             super::MemoryLimit::Commit => "Windows commit",
@@ -4466,14 +4480,18 @@ mod tests {
             (6527, 2500, "Low available RAM - up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
-            let panel = progress_panel(17, 42, queue.pressure(8));
+            let panel = progress_panel(17, 42, queue.pressure(8), false);
             assert_eq!(panel.rows[2].spans[0].text, message);
             assert!(message.len() <= usize::from(panel.columns));
             assert_eq!(queue.pressure(1), None);
         }
         assert_eq!(queue.pressure(2), None);
         assert!(!queue.pause_for_memory(2, || Some((3 * GIB, 3 * GIB))));
-        assert_eq!(progress_panel(17, 42, queue.pressure(8)).rows.len(), 2);
+        assert_eq!(progress_panel(17, 42, queue.pressure(8), false).rows.len(), 2);
+        let welcome = progress_panel(17, 42, None, true);
+        assert_eq!(welcome.rows.len(), 3);
+        assert_eq!(welcome.rows[2].spans[0].text, LAUNCHER_HINT);
+        assert!(LAUNCHER_HINT.len() <= usize::from(welcome.columns));
         assert!(queue.pause_for_memory(2, || Some((GIB, GIB))));
         assert!(queue.pop(0).is_some());
         assert_eq!(queue.pressure(8), None);
