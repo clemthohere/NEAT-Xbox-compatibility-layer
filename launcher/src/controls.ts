@@ -19,7 +19,7 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'Get27 Core (whiskey.exe)',
+    label: 'NEAT Core (whiskey.exe)',
     shortLabel: 'whiskey.exe',
     ext: 'exe',
     help: 'Path to whiskey.exe',
@@ -157,21 +157,27 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'closeOnLaunch',
+    label: 'Close Launcher on Play',
+    description: 'Closes NEAT once the game starts to free WebView RAM. Turn off to keep the Console and live stats open while playing.',
+    control: 'toggle',
+  },
+  {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
-    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.',
+    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.',
     control: 'toggle',
   },
   {
     key: 'districtLogos',
     label: 'District Logos Every Entry',
-    description: 'Shows a district\'s logo each time you enter a different district, not only when you first discover it. Discovery and saves are unchanged. Off by default.',
+    description: 'Shows a district\'s logo each time you enter a different district, not only when you first discover it. Discovery and saves are unchanged. On by default.',
     control: 'toggle',
   },
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
+    description: 'Use a dedicated compute queue when the game submits async work. Choose Dynamic or 5 recording workers to allow it.',
     control: 'toggle',
   },
   {
@@ -183,9 +189,20 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Auto keeps 5 recording workers with async compute and requests up to 8 when it is off. Manual choices above 5 disable game async compute.',
+    description: 'Dynamic keeps 5 recording workers with async compute and requests up to 8 when it is off. Fixed choices above 5 disable game async compute.',
     control: 'select',
-    choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
+    choices: [['0', 'Dynamic (5 / 8)'], ...pairChoices('5', '6', '7', '8')],
+  },
+  {
+    key: 'giUltraRange',
+    label: 'Ultra GI Reflection Range',
+    description: 'Roughness range for RT reflections when Global Illumination Quality is set to Ultra (applies on next launch). Medium (0.75–1.0) is the safe default; Wide (0.90–1.0) and Max (0.95–1.0) keep RT reflections active on rougher surfaces.',
+    control: 'select',
+    choices: [
+      ['medium', 'Medium (0.75–1.0 · Default)'],
+      ['wide', 'Wide (0.90–1.0)'],
+      ['max', 'Max (0.95–1.0)'],
+    ],
   },
   {
     key: 'giUltraRange',
@@ -225,7 +242,7 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Texture Mip Bias',
     description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
     control: 'decimal',
-    placeholder: 'Auto',
+    placeholder: 'Default',
   },
   {
     key: 'streamBudget',
@@ -276,6 +293,7 @@ export const launchFields: LaunchFieldMeta[] = [
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
+  { id: 'quality', label: 'Quality' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
   { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
@@ -303,14 +321,14 @@ export const sprintModeOptions: SegmentedOption[] = [
 ]
 
 export const promptStyleOptions: SegmentedOption[] = [
-  { value: 'auto', label: 'Auto (PC)' },
+  { value: 'auto', label: 'Follow Input' },
   { value: 'keys', label: 'PC Keys' },
   { value: 'xbox', label: 'Xbox' },
   { value: 'playstation', label: 'PlayStation' },
 ]
 
 export const autoCenterOptions: SegmentedOption[] = [
-  { value: 'auto', label: 'Auto (1.5s)' },
+  { value: 'auto', label: 'Delay (1.5s)' },
   { value: 'off', label: 'Off' },
   { value: 'on', label: 'Stock' },
 ]
@@ -424,7 +442,6 @@ export const upscalingTabFields: string[] = [
   'ray_reconstruction',
   'dlssInt8',
   'upscaler_sharpening',
-  'upscaler_sharpener',
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
@@ -432,7 +449,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix', 'districtLogos']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'districtLogos']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -458,14 +475,14 @@ export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
   resolution: 'Output display resolution.',
-  frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
-  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
+  frame_rate: 'Target frame-rate cap. Pick 60 for smooth pacing.',
+  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with NVIDIA DLSS or Intel XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
-  upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
-  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
+  upscaler_sharpening: 'Post-upscale sharpening strength, from off to 1.0.',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (DLSS up to 4×; XeSS runs at 2× on NVIDIA GPUs).',
+  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); Intel XeSS runs at 2× on NVIDIA GPUs.',
+  scaling_mode: "The game's own render size as a part of the output size; while DLSS or XeSS upscales, its size is used instead.",
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
@@ -477,7 +494,7 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'How far objects and grass are drawn. Below 100% cuts CPU draw calls in the city; changes apply live.',
   crowd_density: 'How many pedestrians spawn. Lower cuts CPU AI and draw load; changes apply live.',
   traffic_density: 'How many road and parked vehicles spawn. Lower cuts CPU simulation and draw load; changes apply live.',
-  gamma: 'Display brightness curve. Auto matches the console default (2.40).',
+  gamma: 'Display brightness curve. Console default is 15 (2.40γ).',
 }
 
 export interface SegmentedOption {
@@ -498,60 +515,48 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On' },
   ],
   frame_rate: [
-    { value: 'default', label: 'Auto' },
     { value: '20', label: '20' },
-    { value: '30', label: '30' },
+    { value: '30', label: '30', matches: ['default', '30'] },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
   ],
   upscaler: [
-    { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
-    { value: 'dlss', label: 'DLSS' },
-    { value: 'fsr', label: 'FSR' },
+    { value: 'dlss', label: 'DLSS', matches: ['default', 'dlss'] },
     { value: 'xess', label: 'XeSS' },
   ],
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],
-  upscaler_sharpener: [
-    { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
-    { value: 'cas', label: 'CAS' },
-  ],
   frame_generation: [
-    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
   ],
   frame_generator: [
-    { value: 'default', label: 'Auto' },
-    { value: 'dlss', label: 'DLSS' },
-    { value: 'fsr', label: 'FSR' },
+    { value: 'dlss', label: 'DLSS', matches: ['default', 'dlss'] },
     { value: 'xess', label: 'XeSS' },
   ],
   reflex: [
-    { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
+    { value: 'on', label: 'On', matches: ['default', 'on'] },
     { value: 'boost', label: 'Boost' },
   ],
   texture_detail: [
-    { value: 'default', label: 'Full', matches: ['default', 'full'] },
+    { value: 'full', label: 'Full', matches: ['default', 'full'] },
     { value: '1 level down', label: '−1 Level' },
     { value: '2 levels down', label: '−2 Levels' },
   ],
   taa: [
-    { value: 'default', label: 'Auto' },
     { value: '0', label: 'Off (0)' },
-    { value: '1', label: '1' },
+    { value: '1', label: '1', matches: ['default', '1'] },
     { value: '2', label: '2' },
   ],
   motion_blur: [
-    { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
+    { value: 'on', label: 'On', matches: ['default', 'on'] },
   ],
 }
 
@@ -581,13 +586,20 @@ export const advancedGroups = [
   'World, Vehicles & Peds',
 ]
 
+export const qualityGroupShortLabels: Record<string, string> = {
+  'Shadows & Ray Tracing': 'Shadows & RT',
+  'Lighting & Global Illumination': 'Lighting & GI',
+  'Water & Reflections': 'Water & Reflections',
+  'LOD & Streaming': 'LOD & Streaming',
+  'World, Vehicles & Peds': 'World & Misc',
+}
+
 export const runtimeHighlights: Record<string, string> = {
   agility: 'Core D3D12',
   sdl: 'Window & Input',
   dlss: 'RTX Upscaling',
   'dlss-rr': 'RTX Ray Reconstruction',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
-  fsr: 'Universal FSR',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',

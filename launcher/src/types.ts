@@ -1,11 +1,11 @@
 export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
-export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type ProcessKind = 'play' | 'shaders' | 'pipelines' | 'profile'
+export type SettingsTab = 'graphics' | 'quality' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
-export type LogFilter = 'all' | 'game' | 'shaders'
+export type LogFilter = 'all' | 'game' | 'shaders' | 'errors'
 export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 
@@ -22,6 +22,7 @@ export interface LaunchOptions {
   console: string
   resolution: string
   skipIntro: boolean
+  closeOnLaunch: boolean
   streamBudget: number | null
   cardBudget: number | null
   ultimateEdition: boolean
@@ -76,6 +77,7 @@ export interface Bootstrap {
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
+  defaultSettings: Values
   definitions: Definition[]
   notice: string | null
 }
@@ -113,6 +115,9 @@ export interface ProcessStatus {
   message: string
   done: number | null
   total: number | null
+  workers: number | null
+  workersMax: number | null
+  workersNote: string | null
   failed: boolean
 }
 
@@ -149,10 +154,12 @@ export interface PathCheckState {
 }
 
 export interface ShaderStats {
+  phase: 'shaders' | 'pipelines'
   translated: number | null
   total: number | null
   cached: number | null
   pipelines: number | null
+  pipelineTotal: number | null
 }
 
 export interface LiveTelemetry {

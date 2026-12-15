@@ -140,9 +140,9 @@ impl Default for Bindings {
             aim_sensitivity: 0.0015,
             invert_y: false,
             menu_mouse: true,
-            prompts: "auto".to_owned(),
+            prompts: "keys".to_owned(),
             keyboard_driving: true,
-            vehicle_auto_center: "auto".to_owned(),
+            vehicle_auto_center: "off".to_owned(),
             native_actions: true,
             wheel_weapon_switch: true,
             sprint_mode: "tap".to_owned(),
@@ -567,9 +567,9 @@ mod tests {
     fn default_bindings_roundtrip_and_preserve_rockstar_pc_defaults() {
         let def = Bindings::default();
         let text = format_ini(&def);
-        assert!(text.contains("Prompts = auto"));
+        assert!(text.contains("Prompts = keys"));
         assert!(text.contains("KeyboardDriving = 1"));
-        assert!(text.contains("VehicleAutoCenter = auto"));
+        assert!(text.contains("VehicleAutoCenter = off"));
         assert!(text.contains("NativeActions = 1"));
         assert!(text.contains("WheelWeaponSwitch = 1"));
         assert!(text.contains("Sprint = none"));

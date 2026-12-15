@@ -38,24 +38,24 @@ export const PALETTE_PRESETS: PalettePreset[] = [
   {
     id: 'ember',
     backendPreset: 'ember',
-    name: 'Forest',
-    tagline: 'Forest green on black',
+    name: 'Graphite',
+    tagline: 'Graphite & lens-coating emerald',
     scheme: 'dark',
     tokens: {
-      bg: '#070b08',
-      'bg-elevated': '#0d1510',
-      surface: '#14221a',
-      'surface-hover': '#1b2e22',
-      border: '#1f3628',
-      'border-strong': '#2f5c3f',
-      fg: '#e6f2e8',
-      'fg-muted': '#a8c4b0',
-      'fg-subtle': '#7f9c88',
-      accent: '#2e9a4e',
-      'accent-fg': '#03110a',
-      ok: '#7fd49a',
-      warn: '#e3c66b',
-      danger: '#ff8a7a',
+      bg: '#0f1012',
+      'bg-elevated': '#15161a',
+      surface: '#1b1d21',
+      'surface-hover': '#222429',
+      border: '#25272c',
+      'border-strong': '#363940',
+      fg: '#ededef',
+      'fg-muted': '#a1a4ab',
+      'fg-subtle': '#6d7079',
+      accent: '#5ed4a5',
+      'accent-fg': '#0b110e',
+      ok: '#5ed4a5',
+      warn: '#e3b65b',
+      danger: '#ef6f68',
     },
   },
   {
@@ -271,5 +271,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* Get27 Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* NEAT Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }

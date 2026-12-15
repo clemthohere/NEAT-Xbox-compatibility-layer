@@ -43,6 +43,7 @@ struct Bootstrap {
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
+    default_settings: Values,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
 }
@@ -59,6 +60,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
+        default_settings: settings::default_values(),
         definitions: settings::definitions(),
         notice,
     }
@@ -83,7 +85,7 @@ fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
 #[tauri::command]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::load_or_seed(&dir)))
 }
 
 #[tauri::command]
@@ -320,6 +322,33 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
+#[tauri::command]
+fn open_folder(path: PathBuf) -> Reply<()> {
+    reply((|| {
+        let abs = config::absolute(&path)?;
+        let dir = if abs.is_dir() {
+            abs
+        } else if abs.is_file() {
+            abs.parent()
+                .context("This file has no parent folder")?
+                .to_owned()
+        } else if let Some(parent) = abs.parent().filter(|p| p.is_dir()) {
+            parent.to_owned()
+        } else {
+            anyhow::bail!("Folder does not exist: {}", abs.display());
+        };
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(&dir)
+            .spawn()
+            .with_context(|| format!("Opening {}", dir.display()))?;
+        Ok(())
+    })())
+}
+
 /// The build's identity (`build.rs`), kept in the executable as
 /// `WHISKEY-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
@@ -381,6 +410,7 @@ fn main() {
             check_update,
             install_update,
             open_logs,
+            open_folder,
             open_link,
             pc_checks,
             pc_fix,

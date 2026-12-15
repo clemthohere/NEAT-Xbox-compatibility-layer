@@ -15,6 +15,65 @@ pub use title::{Page, SETTINGS};
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
+/// Default `settings.ini` values seeded on first launch when no file exists yet
+/// and restored by per-setting / per-tab Reset actions in the launcher.
+pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
+    // [picture]
+    ("ray_reconstruction", "on"),
+    ("upscaler", "dlss"),
+    ("upscaler_mode", "performance"),
+    ("frame_generator", "xess"),
+    ("reflex", "on"),
+    ("frame_rate", "60"),
+    ("frame_generation", "2x"),
+    ("motion_blur", "off"),
+    ("depth_of_field", "off"),
+    ("vignette", "off"),
+    ("aim_vignette", "off"),
+    ("dark_edges", "off"),
+    ("heat_haze", "off"),
+    ("first_person", "off"),
+    // [untested]
+    ("desired_fps", "60"),
+    ("global_illumination_quality", "ultra"),
+    ("lighting_quality", "high"),
+    ("reflection_quality", "medium"),
+    ("texture_streaming_quality", "ultra"),
+    ("rt_directional_shadows", "medium"),
+    ("rt_local_shadows", "medium"),
+    ("rt_lod_light_shadows", "on"),
+    ("shadow_long_shadows", "on"),
+    ("tree_tessellation_enabled", "on"),
+    ("map_msaa", "on"),
+    ("vrs_enabled", "on"),
+    ("rt_dynamic_shadows", "on"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("water_reflection_ssr", "on"),
+    ("async_compute_enabled", "on"),
+    ("damage_models_enabled", "on"),
+    ("transfer_queues_enabled", "on"),
+    ("water_tessellation_quality", "medium"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("volumetrics_lighting_quality", "high"),
+    ("pom_quality", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("timecycle_quality", "high"),
+    ("texture_quality", "ultra"),
+    ("bvh_quality", "high"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("shadow_soft_shadows", "high"),
+    ("mirror_quality", "high"),
+];
+
+pub fn default_values() -> Values {
+    DEFAULT_SETTINGS
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
@@ -117,6 +176,17 @@ pub fn path(data_dir: &Path) -> std::path::PathBuf {
 
 pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
+}
+
+/// Loads `settings.ini`, or seeds it with [`default_values`] when missing.
+/// Existing `settings.ini` files are never overwritten.
+pub fn load_or_seed(data_dir: &Path) -> Result<Values> {
+    let file = path(data_dir);
+    if file.exists() {
+        load(data_dir)
+    } else {
+        save(data_dir, &default_values())
+    }
 }
 
 fn comment_only(line: &str) -> Option<String> {
@@ -332,5 +402,23 @@ mod tests {
             assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
         }
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+    }
+
+    #[test]
+    fn default_settings_validate_round_trip_and_seed_only_when_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let expected = default_values();
+        assert_eq!(expected.len(), 45);
+
+        let seeded = load_or_seed(temp.path()).unwrap();
+        assert_eq!(seeded, expected);
+        assert!(path(temp.path()).is_file());
+
+        // Existing user settings.ini must not be overwritten.
+        let custom = tempfile::tempdir().unwrap();
+        atomic_write(&path(custom.path()), b"[picture]\r\nframe_rate = 30\r\n").unwrap();
+        let loaded = load_or_seed(custom.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("frame_rate").map(String::as_str), Some("30"));
     }
 }
