@@ -127,6 +127,7 @@ let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
 let values: Values = {}
+let consoleDefaults: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
 let starting = false
@@ -1546,8 +1547,9 @@ function renderTitleSettingRow(def: Definition): string {
     const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
-    const offMatches = def.defaultDetail === 'off' ? ['default', 'off'] : undefined
-    const onMatches = def.defaultDetail === 'on' ? ['default', 'on'] : undefined
+    const effectiveDefault = def.defaultDetail ?? consoleDefaults[def.key]
+    const offMatches = effectiveDefault === 'off' ? ['default', 'off'] : undefined
+    const onMatches = effectiveDefault === 'on' ? ['default', 'on'] : undefined
     controlHtml = renderSegmentedHtml(
       'setting',
       def.key,
@@ -1572,6 +1574,7 @@ function renderTitleSettingRow(def: Definition): string {
     const choices = choicesFor(def.key, def.choices)
     const concrete = !isRes ? knownConcreteDefaults[def.key] : undefined
     const selectedVal = concrete && current === 'default' ? concrete : current
+    const consoleVal = !isRes ? consoleDefaults[def.key] : undefined
     const opts: [string, string][] = concrete
       ? choices.map(choice => [choice, formatChoiceLabel(choice)] as [string, string])
       : [
@@ -1583,7 +1586,9 @@ function renderTitleSettingRow(def: Definition): string {
                 ? 'Game default'
                 : def.defaultDetail
                   ? formatChoiceLabel(def.defaultDetail)
-                  : 'Console default',
+                  : consoleVal
+                    ? `Console default (${formatChoiceLabel(consoleVal)})`
+                    : 'Console default',
           ],
           ...choices.map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
         ]
@@ -3303,10 +3308,16 @@ async function refreshSettings(report = false): Promise<void> {
   if (savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
   const request = ++settingsRequest
   try {
-    const snapshot = await invoke<Values>('load_settings', { dataDir: config.paths.dataDir })
+    const [snapshot, defaultsSnap] = await Promise.all([
+      invoke<Values>('load_settings', { dataDir: config.paths.dataDir }),
+      invoke<Values>('load_console_defaults', { dataDir: config.paths.dataDir }).catch(() => ({} as Values)),
+    ])
     if (request !== settingsRequest) return
-    const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
+    const changed =
+      JSON.stringify(snapshot) !== JSON.stringify(values) ||
+      JSON.stringify(defaultsSnap) !== JSON.stringify(consoleDefaults)
     values = snapshot
+    consoleDefaults = defaultsSnap
     migrateRemovedChoices()
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()

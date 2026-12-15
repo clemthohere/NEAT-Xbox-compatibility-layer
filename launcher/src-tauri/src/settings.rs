@@ -226,6 +226,143 @@ pub fn load_or_seed(data_dir: &Path) -> Result<Values> {
     }
 }
 
+/// Maps `<tag value="..."/>` names from the title's `storage/settings/settings.xml`
+/// to `SETTINGS` keys.
+const XML_TAG_TO_KEY: &[(&str, &str)] = &[
+    ("desiredFPS", "desired_fps"),
+    ("graphicsQualityPreset", "graphics_quality_preset"),
+    ("gamma", "gamma"),
+    ("asyncComputeEnabled", "async_compute_enabled"),
+    ("damageModelsEnabled", "damage_models_enabled"),
+    ("decorationResolutionShift", "decoration_resolution_shift"),
+    ("directionalScreenSpaceShadowQuality", "directional_screen_space_shadow_quality"),
+    ("grassLod", "grass_lod"),
+    ("lodScale", "lod_scale"),
+    ("texLodScale_Global", "tex_lod_scale_global"),
+    ("texLodScale_Mat_High", "tex_lod_scale_mat_high"),
+    ("texLodScale_Mat_Med", "tex_lod_scale_mat_med"),
+    ("texLodScale_Mat_Low", "tex_lod_scale_mat_low"),
+    ("texLodScale_Buildings", "tex_lod_scale_buildings"),
+    ("texLodScale_Objects", "tex_lod_scale_objects"),
+    ("texLodScale_HD", "tex_lod_scale_hd"),
+    ("texLodScale_OrphanHD", "tex_lod_scale_orphan_hd"),
+    ("texLodScale_LOD", "tex_lod_scale_lod"),
+    ("texLodScale_SLOD1", "tex_lod_scale_slod1"),
+    ("texLodScale_SLOD2", "tex_lod_scale_slod2"),
+    ("texLodScale_SLOD3", "tex_lod_scale_slod3"),
+    ("texLodScale_SLOD4", "tex_lod_scale_slod4"),
+    ("smallCullThreshold", "small_cull_threshold"),
+    ("maxTexUpgradesPerFrame", "max_tex_upgrades_per_frame"),
+    ("lensFlaresScreenResDivExponent", "lens_flares_screen_res_div_exponent"),
+    ("motionBlur", "motion_blur"),
+    ("motionBlurLimit", "motion_blur_limit"),
+    ("motionBlurScale", "motion_blur_scale"),
+    ("rtLODLightShadows", "rt_lod_light_shadows"),
+    ("rtDynamicShadows", "rt_dynamic_shadows"),
+    ("shadowAlphaTintedShadows", "shadow_alpha_tinted_shadows"),
+    ("shadowLongShadows", "shadow_long_shadows"),
+    ("shadowParticleShadows", "shadow_particle_shadows"),
+    ("sharpenIntensity", "sharpen_intensity"),
+    ("ssroSampleCount", "ssro_sample_count"),
+    ("transferQueuesEnabled", "transfer_queues_enabled"),
+    ("treeTessellationEnabled", "tree_tessellation_enabled"),
+    ("vehicleLodBias", "vehicle_lod_bias"),
+    ("vehicleHDCount", "vehicle_hd_count"),
+    ("volumetricsRaymarchResolutionUnclamped", "volumetrics_raymarch_resolution_unclamped"),
+    ("waterReflectionResX", "water_reflection_res_x"),
+    ("waterReflectionResY", "water_reflection_res_y"),
+    ("waterReflectionSSR", "water_reflection_ssr"),
+    ("worldHeightShadowQuality", "world_height_shadow_quality"),
+    ("mapMSAA", "map_msaa"),
+    ("vrsEnabled", "vrs_enabled"),
+    ("manualMipBias", "manual_mip_bias"),
+    ("vSync", "sync_interval"),
+    ("frameRateLimit", "frame_rate"),
+];
+
+fn format_raw_default(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<f64>()
+        && n.is_finite()
+    {
+        let n = if n == 0.0 { 0.0 } else { n };
+        let formatted = format!("{n:.3}");
+        return formatted.trim_end_matches('0').trim_end_matches('.').to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn parse_xml_defaults(xml: &str) -> Values {
+    let mut values = Values::new();
+    for raw_line in xml.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix('<') else {
+            continue;
+        };
+        let Some((tag, after)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some(&(_, key)) = XML_TAG_TO_KEY.iter().find(|&&(t, _)| t == tag) else {
+            continue;
+        };
+        let Some(val_start) = after.find("value=\"") else {
+            continue;
+        };
+        let after_quote = &after[val_start + 7..];
+        let Some(val_end) = after_quote.find('"') else {
+            continue;
+        };
+        let raw_val = match after_quote[..val_end].trim() {
+            "true" => "on",
+            "false" => "off",
+            other => other,
+        };
+        if let Some(def) = SETTINGS.iter().find(|d| !d.at_launch() && d.key == key) {
+            if let Some(parsed) = parse_value(def, raw_val) {
+                if parsed != DEFAULT {
+                    values.insert(key.to_owned(), parsed.to_owned());
+                }
+            } else if !raw_val.is_empty() {
+                values.insert(key.to_owned(), format_raw_default(raw_val));
+            }
+        }
+    }
+    values
+}
+
+fn parse_console_defaults_ini(text: &str) -> Values {
+    let mut values = Values::new();
+    for (key, raw_val) in text.trim_start_matches('\u{feff}').lines().filter_map(entry) {
+        if let Some(def) = SETTINGS.iter().find(|d| !d.at_launch() && d.key == key) {
+            if let Some(parsed) = parse_value(def, raw_val) {
+                if parsed != DEFAULT {
+                    values.insert(key.to_owned(), parsed.to_owned());
+                }
+            } else if !raw_val.is_empty() {
+                values.insert(key.to_owned(), format_raw_default(raw_val));
+            }
+        }
+    }
+    values
+}
+
+/// Loads the title's observed console default values for `data_dir` from
+/// `7952987A/storage/settings/settings.xml` and (when written by `whiskey.exe`)
+/// `7952987A/console-defaults.ini`, so un-overridden settings display their
+/// real console value instead of an opaque "Console default" label.
+pub fn load_console_defaults(data_dir: &Path) -> Values {
+    let title_dir = data_dir.join("7952987A");
+    let mut out = fs::read_to_string(title_dir.join("storage").join("settings").join("settings.xml"))
+        .map(|xml| parse_xml_defaults(&xml))
+        .unwrap_or_default();
+    if let Ok(ini) = fs::read_to_string(title_dir.join("console-defaults.ini")) {
+        for (k, v) in parse_console_defaults_ini(&ini) {
+            out.insert(k, v);
+        }
+    }
+    out
+}
+
 fn comment_only(line: &str) -> Option<String> {
     let (_, value) = line.split_once('=')?;
     let i = value.find([';', '#'])?;
@@ -514,5 +651,32 @@ mod tests {
         let loaded = load_or_seed(custom.path()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get("frame_rate").map(String::as_str), Some("30"));
+    }
+
+    #[test]
+    fn console_defaults_read_settings_xml_and_live_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let xml_path = temp.path().join("7952987A").join("storage").join("settings").join("settings.xml");
+        atomic_write(
+            &xml_path,
+            br#"<advancedGraphics>
+  <grassLod value="1.000000" />
+  <texLodScale_Mat_High value="0.250000" />
+  <waterReflectionResX value="512" />
+  <mapMSAA value="true" />
+</advancedGraphics>"#,
+        )
+        .unwrap();
+        let defaults = load_console_defaults(temp.path());
+        assert_eq!(defaults.get("grass_lod").map(String::as_str), Some("1"));
+        assert_eq!(defaults.get("tex_lod_scale_mat_high").map(String::as_str), Some("0.25"));
+        assert_eq!(defaults.get("water_reflection_res_x").map(String::as_str), Some("512"));
+        assert_eq!(defaults.get("map_msaa").map(String::as_str), Some("on"));
+
+        let snap = temp.path().join("7952987A").join("console-defaults.ini");
+        atomic_write(&snap, b"[untested]\r\nparticle_quality = high\r\ngrass_lod = 1.350000\r\n").unwrap();
+        let merged = load_console_defaults(temp.path());
+        assert_eq!(merged.get("particle_quality").map(String::as_str), Some("high"));
+        assert_eq!(merged.get("grass_lod").map(String::as_str), Some("1.35"));
     }
 }

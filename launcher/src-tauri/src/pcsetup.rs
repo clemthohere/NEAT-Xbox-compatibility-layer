@@ -570,8 +570,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
     )
 }
 
-/// Programs that remap controllers (and can swap or double buttons) and
-/// overlays that hook the game's presentation.
+/// Programs that remap controllers (and can swap or double buttons).
 const REMAPPERS: &[(&str, &str)] = &[
     ("ds4windows.exe", "DS4Windows"),
     ("dsx.exe", "DSX"),
@@ -581,7 +580,6 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
 
 fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list.iter().filter(|(exe, _)| procs.iter().any(|p| p == exe)).map(|(_, n)| *n).collect();
@@ -610,18 +608,6 @@ fn check_controllers(procs: &[String]) -> Check {
             ),
         )
     }
-}
-
-fn check_overlays(procs: &[String]) -> Option<Check> {
-    let found = running(OVERLAYS, procs);
-    (!found.is_empty()).then(|| {
-        Check::new(
-            "overlays",
-            "Overlays",
-            Status::Warn,
-            format!("{} running: its overlay can crash Frame Generation or cost frames. Close it if you have problems.", found.join(", ")),
-        )
-    })
 }
 
 #[cfg(windows)]
@@ -674,7 +660,6 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
-    checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks
 }

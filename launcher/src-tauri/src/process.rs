@@ -591,6 +591,50 @@ fn default_shader_workers() -> u32 {
     ((logical * 3) / 4).clamp(2, 24) as u32
 }
 
+/// Offline `prepare-pipelines` worker budget when the game is closed:
+/// reserves 2 GiB of physical RAM for Windows and allocates 1 worker per
+/// 512 MiB of remaining free RAM, up to 3/4 of logical cores (capped at 24).
+/// `whiskey.exe`'s live `BulkLimit` memory guard still throttles if free RAM
+/// or commit ever drops below 2 GiB / 1 GiB.
+fn offline_pipeline_workers_for(logical: usize, avail_phys: Option<u64>) -> u32 {
+    const RESERVE: u64 = 2 << 30;
+    const PER_WORKER: u64 = 512 << 20;
+    let cpu_cap = ((logical * 3) / 4).clamp(4, 24);
+    let ram_cap = match avail_phys {
+        Some(avail) => (avail.saturating_sub(RESERVE) / PER_WORKER) as usize,
+        None => cpu_cap.min(8),
+    };
+    ram_cap.min(cpu_cap).max(2) as u32
+}
+
+#[cfg(windows)]
+fn avail_physical_ram() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: sized Win32 struct filled by GlobalMemoryStatusEx.
+    unsafe { GlobalMemoryStatusEx(&mut mem).ok()? };
+    Some(mem.ullAvailPhys)
+}
+
+#[cfg(not(windows))]
+fn avail_physical_ram() -> Option<u64> {
+    None
+}
+
+fn offline_pipeline_workers() -> u32 {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    offline_pipeline_workers_for(logical, avail_physical_ram())
+}
+
+fn user_set_pipeline_workers() -> bool {
+    ["LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU"]
+        .into_iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
 fn progress(text: &str) -> Option<(u64, u64)> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("PROGRESS ") {
@@ -847,6 +891,10 @@ impl Runner {
             }
             Kind::Pipelines => {
                 warn_foreign_shaders(config, root, output);
+                if !user_set_pipeline_workers() {
+                    let workers = offline_pipeline_workers();
+                    first.env("LARP_PIPELINE_WORKERS", workers.to_string());
+                }
                 first
                     .arg("prepare-pipelines")
                     .arg(&config.paths.game_dir);
@@ -1214,6 +1262,20 @@ mod tests {
             Some(std::ffi::OsStr::new("hardware"))
         );
         assert!(vars.contains_key(std::ffi::OsStr::new("LARP_DATA_DIR")));
+    }
+
+    #[test]
+    fn offline_pipeline_workers_scale_with_free_ram_and_cores() {
+        const GIB: u64 = 1 << 30;
+        // 16 GB / 32-thread laptop with ~8.2 GiB free -> 12 workers (vs 5 with in-game cap)
+        assert_eq!(offline_pipeline_workers_for(32, Some(8 * GIB + (200 << 20))), 12);
+        // 32 GB / 32-thread desktop with 20 GiB free -> full 24-worker CPU cap
+        assert_eq!(offline_pipeline_workers_for(32, Some(20 * GIB)), 24);
+        // Tight RAM -> stays at safe floor of 2
+        assert_eq!(offline_pipeline_workers_for(32, Some(2 * GIB)), 2);
+        assert_eq!(offline_pipeline_workers_for(32, Some(1 * GIB)), 2);
+        // 16 GB / 16-thread with 5 GiB free -> 6 workers
+        assert_eq!(offline_pipeline_workers_for(16, Some(5 * GIB)), 6);
     }
 
     #[test]
