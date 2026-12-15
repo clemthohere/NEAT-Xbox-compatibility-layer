@@ -51,6 +51,8 @@ import type {
   Bindings,
   BindingsPayload,
   Bootstrap,
+  CacheStorageStats,
+  ClearCacheResult,
   Config,
   Definition,
   Hardware,
@@ -182,6 +184,11 @@ let bindingsError: string | undefined
 let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
+let cacheStats: CacheStorageStats | null = null
+let cacheStatsDir = ''
+let cacheStatsLoading = false
+let cacheStatsError: string | null = null
+let cacheClearingScope: string | null = null
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = {
@@ -2602,6 +2609,9 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'game') {
+    if (config.paths.cacheDir && !cacheStatsLoading && (cacheStats === null || cacheStatsDir !== config.paths.cacheDir)) {
+      void refreshCacheStats(false)
+    }
     host.innerHTML = `
       <div class="flat-rows">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
@@ -2623,7 +2633,8 @@ function drawSettingsTabContent(): void {
             </div>
           </div>
         </div>
-      </div>`
+      </div>
+      ${renderCacheStorageSection()}`
     updateChrome()
     return
   }
@@ -2641,6 +2652,123 @@ function drawSettingsTabContent(): void {
       <h3 class="adv-section-title">Overrides &amp; Entitlements</h3>
       <div class="flat-rows">${overridesHtml}</div>
     </div>`
+}
+
+function renderCacheStorageSection(): string {
+  const busy = !!process?.active || cacheClearingScope !== null
+  const dir = config.paths.cacheDir
+  const capLabel =
+    config.launch.cacheMaxGb === 0
+      ? 'Unlimited'
+      : `${config.launch.cacheMaxGb ?? 12} GiB cap`
+  const stats = cacheStats && cacheStatsDir === dir ? cacheStats : null
+  const fmtCount = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`
+
+  const body = !dir
+    ? `<p class="setting-desc">Set a Cache Directory above to inspect and manage shader and pipeline storage.</p>`
+    : cacheStatsError
+      ? `<p class="setting-desc" style="color:var(--danger)">${esc(cacheStatsError)}</p>`
+      : !stats
+        ? `<p class="setting-desc">Scanning cache folder…</p>`
+        : `
+          <div class="cache-stats-grid">
+            <div class="cache-stat">
+              <span class="cache-stat-label">Translated Shaders</span>
+              <strong class="cache-stat-value">${esc(formatBytes(stats.shadersBytes))}</strong>
+              <span class="cache-stat-sub">${esc(fmtCount(stats.shadersFiles))}</span>
+            </div>
+            <div class="cache-stat">
+              <span class="cache-stat-label">Pipeline Blobs</span>
+              <strong class="cache-stat-value">${esc(formatBytes(stats.blobsBytes))}</strong>
+              <span class="cache-stat-sub">${esc(fmtCount(stats.blobsFiles))}</span>
+            </div>
+            <div class="cache-stat">
+              <span class="cache-stat-label">DirectStorage &amp; Images</span>
+              <strong class="cache-stat-value">${esc(formatBytes(stats.dstorageBytes + stats.imagesBytes))}</strong>
+              <span class="cache-stat-sub">${esc(fmtCount(stats.dstorageFiles + stats.imagesFiles))}</span>
+            </div>
+            <div class="cache-stat">
+              <span class="cache-stat-label">Whiskey Total / Drive Free</span>
+              <strong class="cache-stat-value">${esc(formatBytes(stats.totalBytes))}</strong>
+              <span class="cache-stat-sub">${stats.driveFreeBytes != null ? `${esc(formatBytes(stats.driveFreeBytes))} free` : 'Drive space unavailable'} · ${esc(capLabel)}</span>
+            </div>
+          </div>
+          ${
+            stats.d3dsCacheBytes > 0 || stats.nvDxcacheBytes > 0
+              ? `<p class="cache-os-note">Windows / driver caches (read-only): <strong>D3DSCache ${esc(formatBytes(stats.d3dsCacheBytes))}</strong> · <strong>NVIDIA DXCache ${esc(formatBytes(stats.nvDxcacheBytes))}</strong>. Toggle <em>Disable Windows D3DSCache Duplication</em> in Advanced to stop duplicating Whiskey blobs into D3DSCache.</p>`
+              : ''
+          }`
+
+  return `
+    <div class="adv-section" id="cache-storage-section">
+      <div class="cache-head-row">
+        <h3 class="adv-section-title">Cache Storage</h3>
+        <button type="button" class="btn sm ghost" data-action="refresh-cache-stats"${cacheStatsLoading || !dir ? ' disabled' : ''}>
+          ${icons.refresh}<span>${cacheStatsLoading ? 'Scanning…' : 'Refresh'}</span>
+        </button>
+      </div>
+      <div class="cache-storage-card">
+        ${body}
+        <div class="cache-actions-row">
+          <div class="cache-actions-copy">
+            <span class="setting-desc">Offline Prepare Shaders and Compile Pipelines automatically prune obsolete builds. Clearing blobs keeps the pipeline list so Compile Pipelines can rebuild immediately.</span>
+          </div>
+          <div class="cache-actions-btns">
+            <button type="button" class="btn sm" data-action="clear-cache-shaders"${busy || !dir ? ' disabled' : ''}>
+              <span>${cacheClearingScope === 'shaders' ? 'Clearing…' : 'Clear Shaders'}</span>
+            </button>
+            <button type="button" class="btn sm" data-action="clear-cache-blobs"${busy || !dir ? ' disabled' : ''}>
+              <span>${cacheClearingScope === 'blobs' ? 'Clearing…' : 'Clear Pipeline Blobs'}</span>
+            </button>
+            <button type="button" class="btn sm" data-action="clear-cache-all"${busy || !dir ? ' disabled' : ''}>
+              <span>${cacheClearingScope === 'all' ? 'Clearing…' : 'Clear All Caches'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>`
+}
+
+async function refreshCacheStats(showNotice = false): Promise<void> {
+  const dir = config.paths.cacheDir
+  if (!dir) return
+  cacheStatsLoading = true
+  cacheStatsError = null
+  if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  try {
+    const result = await invoke<CacheStorageStats>('cache_storage_stats', { cacheDir: dir })
+    cacheStats = result
+    cacheStatsDir = dir
+    if (showNotice) setNotice(`Cache storage: ${formatBytes(result.totalBytes)} in Whiskey cache.`)
+  } catch (err) {
+    cacheStatsError = String(err)
+  } finally {
+    cacheStatsLoading = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function clearCacheScope(scope: 'shaders' | 'blobs' | 'all'): Promise<void> {
+  const dir = config.paths.cacheDir
+  if (!dir || process?.active || cacheClearingScope !== null) return
+  cacheClearingScope = scope
+  if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  try {
+    const result = await invoke<ClearCacheResult>('clear_cache', { cacheDir: dir, scope })
+    cacheStats = result.stats
+    cacheStatsDir = dir
+    const label = scope === 'shaders' ? 'shader cache' : scope === 'blobs' ? 'pipeline blobs' : 'all Whiskey caches'
+    setNotice(
+      result.removedFiles > 0
+        ? `Cleared ${label}: removed ${result.removedFiles.toLocaleString()} files (${formatBytes(result.reclaimedBytes)} freed).`
+        : `Cleared ${label}: already empty.`,
+    )
+  } catch (err) {
+    setNotice(`Could not clear cache: ${String(err)}`, true)
+  } finally {
+    cacheClearingScope = null
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
 }
 
 function renderSettings(): string {
@@ -4039,6 +4167,18 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'refresh-runtimes':
       await refreshRuntimes()
       break
+    case 'refresh-cache-stats':
+      await refreshCacheStats(true)
+      break
+    case 'clear-cache-shaders':
+      await clearCacheScope('shaders')
+      break
+    case 'clear-cache-blobs':
+      await clearCacheScope('blobs')
+      break
+    case 'clear-cache-all':
+      await clearCacheScope('all')
+      break
     case 'copy-runtime-dir': {
       const dir = larpRootDir()
       if (!dir) break
@@ -4894,6 +5034,10 @@ async function main(): Promise<void> {
           setNotice(process.message, process.failed)
         }
         if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'shaders' || process.kind === 'pipelines') {
+          cacheStats = null
+          if (tab === 'Settings' && settingsTab === 'game') void refreshCacheStats(false)
+        }
       }
       updateChrome()
     }),

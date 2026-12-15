@@ -68,6 +68,8 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
+    pub cache_max_gb: Option<u64>,
+    pub disable_d3d_implicit_cache: bool,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
 }
@@ -103,6 +105,8 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
+            cache_max_gb: None,
+            disable_d3d_implicit_cache: false,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
         }
@@ -301,6 +305,12 @@ impl Config {
                 .dstorage_cache_gb
                 .is_none_or(|amount| amount <= (u64::MAX >> 30)),
             "DirectStorage cache cap is too large"
+        );
+        ensure!(
+            options
+                .cache_max_gb
+                .is_none_or(|amount| amount <= (u64::MAX >> 30)),
+            "Shader & pipeline cache cap is too large"
         );
         ensure!(
             matches!(

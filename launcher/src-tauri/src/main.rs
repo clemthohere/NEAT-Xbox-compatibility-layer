@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
+mod cache;
 mod config;
 mod hardware;
 mod pcsetup;
@@ -328,6 +329,29 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 #[tauri::command]
+async fn cache_storage_stats(cache_dir: PathBuf) -> Reply<cache::CacheStorageStats> {
+    let result = async_runtime::spawn_blocking(move || cache::stats(&cache_dir))
+        .await
+        .map_err(|error| error.to_string())?;
+    reply(result)
+}
+
+#[tauri::command]
+async fn clear_cache(
+    state: State<'_, Launcher>,
+    cache_dir: PathBuf,
+    scope: String,
+) -> Reply<cache::ClearCacheResult> {
+    if state.runner.is_active() {
+        return Err("Stop the active Whiskey process before clearing caches.".into());
+    }
+    let result = async_runtime::spawn_blocking(move || cache::clear(&cache_dir, &scope))
+        .await
+        .map_err(|error| error.to_string())?;
+    reply(result)
+}
+
+#[tauri::command]
 fn open_folder(path: PathBuf) -> Reply<()> {
     reply((|| {
         let abs = config::absolute(&path)?;
@@ -417,6 +441,8 @@ fn main() {
             install_update,
             open_logs,
             open_folder,
+            cache_storage_stats,
+            clear_cache,
             open_link,
             pc_checks,
             pc_fix,

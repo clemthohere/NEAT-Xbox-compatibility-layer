@@ -271,6 +271,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
+    "LARP_CACHE_MAX_GB",
+    "LARP_D3D_IMPLICIT_CACHE",
     "LARP_DSTORAGE_CACHE_GB",
 ];
 
@@ -340,6 +342,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    if let Some(cap) = config.launch.cache_max_gb {
+        child.env("LARP_CACHE_MAX_GB", cap.to_string());
+    }
+    if config.launch.disable_d3d_implicit_cache {
+        child.env("LARP_D3D_IMPLICIT_CACHE", "0");
+    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -740,6 +748,10 @@ impl Output {
 
 impl Runner {
     pub fn busy(&self) -> bool {
+        self.active.lock().unwrap().kind.is_some()
+    }
+
+    pub fn is_active(&self) -> bool {
         self.active.lock().unwrap().kind.is_some()
     }
 
@@ -1522,6 +1534,8 @@ mod tests {
         launch.ds_lightbar = "off".into();
         launch.mip_bias = Some(-0.5);
         launch.dstorage_cache_gb = Some(4);
+        launch.cache_max_gb = Some(10);
+        launch.disable_d3d_implicit_cache = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -1529,11 +1543,29 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_GI_ULTRA_RANGE"] {
+        for key in [
+            "LARP_RESOLUTION",
+            "LARP_NO_TEARING",
+            "LARP_MIP_BIAS",
+            "LARP_CACHE_MAX_GB",
+            "LARP_D3D_IMPLICIT_CACHE",
+            "LARP_DSTORAGE_CACHE_GB",
+            "LARP_GI_ULTRA_RANGE",
+        ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+        // Offline shader and pipeline preparation must also receive the cache storage env vars.
+        for kind in [Kind::Shaders, Kind::Pipelines] {
+            let offline = prepare_command(&config, &root, kind).unwrap();
+            let env_map: std::collections::HashMap<String, String> = offline
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_string_lossy().to_ascii_uppercase(), v?.to_string_lossy().into_owned())))
+                .collect();
+            assert_eq!(env_map.get("LARP_CACHE_MAX_GB").map(String::as_str), Some("10"));
+            assert_eq!(env_map.get("LARP_D3D_IMPLICIT_CACHE").map(String::as_str), Some("0"));
         }
     }
 

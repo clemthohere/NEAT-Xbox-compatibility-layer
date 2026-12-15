@@ -47,6 +47,8 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
+  cacheMaxGb: number | null
+  disableD3dImplicitCache: boolean
   useMfgUnlocker: boolean
   mfgUnlocker: string
 }
@@ -147,6 +149,29 @@ export interface RuntimeProgress {
   message: string
   bytes: number
   total: number | null
+}
+
+export interface CacheStorageStats {
+  shadersBytes: number
+  shadersFiles: number
+  pipelinesBytes: number
+  pipelinesFiles: number
+  blobsBytes: number
+  blobsFiles: number
+  dstorageBytes: number
+  dstorageFiles: number
+  imagesBytes: number
+  imagesFiles: number
+  totalBytes: number
+  driveFreeBytes: number | null
+  d3dsCacheBytes: number
+  nvDxcacheBytes: number
+}
+
+export interface ClearCacheResult {
+  removedFiles: number
+  reclaimedBytes: number
+  stats: CacheStorageStats
 }
 
 export interface PathCheckState {
