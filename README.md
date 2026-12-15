@@ -90,8 +90,8 @@ Whenever Ray Reconstruction is not actively upscaling (`ray_reconstruction = off
 1. Build a portable package via `scripts\build-release.ps1` (see [Build from source](#build-from-source) below; pre-built releases are not yet published from this branch).
 2. Extract `dist\whiskey-win64.zip` into a writable folder **outside** your game installation. Always keep `whiskey.exe`, `whiskey-launcher.exe`, `shader-replace\`, and `shader-replace\raw\` together.
 3. Open `whiskey-launcher.exe` (**NEAT**), point it at your game folder, and verify data/cache paths in **Settings → Game & Paths**. Back up existing profiles before switching builds.
-4. Open **Runtimes** and install **Direct3D 12 Agility**, **SDL3**, and the DLSS / DLSS Ray Reconstruction components for your active preset.
-5. Run **Prepare Shaders** (and standalone **Compile Pipelines** to pre-compile recorded pipelines with the game closed and live worker telemetry), verify your armed signal path on **Home**, and click **Play**.
+4. Click **Install Missing** on **Home** (or open **Runtimes**) to install **Direct3D 12 Agility**, **SDL3**, **DLSS**, **DLSS Ray Reconstruction**, and **Intel XeSS 3.0.2** (used by the default XeSS 2× Frame Generation).
+5. Run **Prepare Shaders** before your first launch, verify your armed signal path on **Home**, and click **Play**. After your first session—or after any update or settings change that re-keys pipeline blobs—use **Compile Pipelines** with the game closed to pre-compile recorded pipelines with live worker telemetry.
 6. In-game hotkeys: **F9** toggles the performance overlay, **F10** opens the in-game menu.
 
 ---
@@ -134,7 +134,7 @@ All A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 8 cor
 | `LARP_SUBMIT_AHEAD` | `0` prepares submissions inline on the game's thread | On |
 | `LARP_SUBMIT_AHEAD_WAIT` | `title` waits for deferred-list translation on the game's thread | On `larp-submit-ahead` |
 | `LARP_HEAP_DIRECT` | `0` forces copy-queue graphics heap uploads | On where GPU upload heaps are supported |
-| `LARP_DISTRICT_LOGOS` | `1` shows district entry banners on every district change (also in launcher **Settings → Game & Paths**) | Off |
+| `LARP_DISTRICT_LOGOS` | `1` shows district entry banners on every district change (also in launcher **Settings → Game & Paths**) | Off (CLI) / On (launcher default) |
 | `LARP_CARD_TIMES` | `1` logs GPU idle breakdown (waiting on title vs layer) and per-class copy-queue timings | Off |
 
 To compare against upstream behavior on the same binary, set `LARP_CORES=fast`, `LARP_SUBMIT_AHEAD=0`, `LARP_HEAP_DIRECT=0`, and `LARP_RAW_SHADOWS=0`.
@@ -178,6 +178,7 @@ The `multithread` branch started from unmodified Whiskey 0.1.1, merged Whiskey 0
 - **Non-RR lamp bright-square & moving-shadow fixes** (`362c3c9`, `315b3c2`, `c73b889`, `781f1a7`, `e5d26c4`): Averages instead of summing 9 filtered values in 6-bit linear visibility (`b1eb5db361c10621`, `c07823591d4c66c0`), traces 4 rays on motion history drops, and upgrades sun blur (`c256ba4a5ae07ebe`, `58eaf4a171102e0a`) to full-pixel plane-aware filtering.
 - **CPU placement, submit-ahead & direct heap** (`79bd991`, `58690b9`, `62c1a15`, `ace01bc`, `d97f18a`, `d04f696`, `50a7f84`, `1dac2d0`, `adf6069`, `db80068`, `436199f`): Topology-driven core split, RAM-throttled compile workers (`<2 GiB → 2`, `<1 GiB → 1`), D3D12 background-thread affinity, ordered async submit-ahead with deferred-list translation wait, ReBAR direct upload heap, and 5 s / `LARP_CARD_TIMES=1` diagnostics.
 - **Offline pipeline prep & district logos** (`41228bb`, `e3681c3`, `a7aa346`, `e6afd81`, `8631cac`, `5cb7634`): `whiskey.exe prepare-pipelines "<game-folder>"` pre-compiles cached pipelines offline with the game closed; `LARP_DISTRICT_LOGOS=1` replays district banners on border crossings without touching discovery or saves.
+- **NEAT launcher & unified overlay** (`a78c9e1`, `e7be1f0`, `ac5c222`, `f314779`, `7e762fa`, `c847b03`, `bb57581`, `6599f21`): Graphite + Lens-Coating Emerald launcher & F9/F10 overlay, Live Signal Path, top-level 81-setting **Quality** tab, real values without `Auto`, fresh-install defaults (including Ultra GI), **Close Launcher on Play**, standalone **Compile Pipelines** with live worker & memory-throttle telemetry, `Ctrl+K` global search + `Modified` filter, Console filtering, and direct Explorer `Open` actions.
 
 </details>
 
