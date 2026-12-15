@@ -465,6 +465,14 @@ fn overshoot(stage: HwStage, dwords: u32) -> Option<u32> {
     dwords.checked_sub(super::stage_root_cap(stage)).filter(|&over| over > 0)
 }
 
+/// Whether this thread lowers with promoted bindings: off inside
+/// [`with_promote_cbvs_disabled`] (and its root-budget retry). VODKA's name;
+/// this translator has no all-kinds switch, each kind keeps its own
+/// (`LARP_PROMOTE_CBVS`, `LARP_PROMOTE_SRVS`, ...).
+pub fn promote_bindings_enabled() -> bool {
+    !PROMOTE_CBVS_DISABLED.with(|c| c.get())
+}
+
 /// Runs `f` with `LARP_PROMOTE_CBVS` temporarily disabled on this thread (for
 /// shaders whose DXIL will be swapped with a hand-written replacement).
 pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {

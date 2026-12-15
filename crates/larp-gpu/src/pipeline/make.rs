@@ -1215,6 +1215,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             frame,
             being_made = waiting(),
             shaders = ?p.shaders,
+            key = %p.key(),
+            prior_draw = prior_draws().contains(p.key()),
+            tier = p.preload_tier(),
+            warmed = p.warmed.load(Ordering::Relaxed),
             "pipeline: stall on draw/dispatch"
         );
     }

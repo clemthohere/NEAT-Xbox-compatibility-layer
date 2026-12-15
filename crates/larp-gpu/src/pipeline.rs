@@ -327,8 +327,7 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let unpromoted = crate::shader_replace::has(&self.hash, self.stage)
-                    && !crate::shader_cache::postfx_strips(&self.container).any();
+                let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
                 // `LARP_SHADER_SPECIALIZE`: the user data that decides branches of a program
                 // translated here (one read from the shader cache says nothing), logged.
                 let gates_wanted = larp_shader::emit::shader_specialize();

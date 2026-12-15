@@ -1638,33 +1638,6 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
-/// Fast path for reading a constant buffer view `(address, size)` at `handle`:
-/// decodes inline `CONSTANT` records with zero locking, falling back to `VIEWS`
-/// only for oversized/unaligned constant views stored as kind 0.
-#[inline]
-pub(crate) fn constant_view(handle: u64) -> Option<(u64, u32)> {
-    if handle == 0 {
-        return None;
-    }
-    let [tag, i, generation] = read_record::<3>(handle);
-    if tag != VIEW_TAG {
-        return None;
-    }
-    match generation >> KIND_SHIFT {
-        CONSTANT => {
-            let payload = payload(i, generation);
-            let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
-            let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-            Some((payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size))
-        }
-        0 => match view_at(i, generation) {
-            Some(View::Constant(address, size)) => Some((address, size)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
