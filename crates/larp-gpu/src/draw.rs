@@ -680,6 +680,8 @@ pub(crate) struct State {
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
+    /// Whether the sun's and the lamps' shadows the list makes now go raw (`crate::raw_shadows`).
+    raw_chains: crate::raw_shadows::Chains,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -3715,6 +3717,7 @@ impl State {
             place_slab,
             last_staged_heap,
             last_sig,
+            raw_chains,
             tables_gone,
             upload_blocks,
             part,
@@ -3814,6 +3817,7 @@ impl State {
         place_slab.clear();
         *last_staged_heap = (0, false);
         *last_sig = (0, 0, None);
+        *raw_chains = Default::default();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -4926,9 +4930,19 @@ impl State {
         } else {
             None
         };
-        let (pso, pso_unk) = match variant {
-            Some(v) => (&v.pso, v.unk.as_ref()),
-            None => (&p.pso, p.pso_unk.as_ref()),
+        // A program of the sun's or the lamps' shadows in its raw version where its group's chain
+        // goes raw (`crate::raw_shadows`). Like a variant, that differs from the pipeline in its code
+        // alone. Only query when no `spec` variant matched so a specialized variant does not advance
+        // raw shadow chains.
+        let raw = if variant.is_none() {
+            p.raw_shadows.as_deref().and_then(|program| self.raw_chains.pipeline(program))
+        } else {
+            None
+        };
+        let (pso, pso_unk) = match (variant, raw) {
+            (Some(v), _) => (&v.pso, v.unk.as_ref()),
+            (None, Some((pso, unk))) => (pso, unk.as_ref()),
+            (None, None) => (&p.pso, p.pso_unk.as_ref()),
         };
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -6100,6 +6114,10 @@ impl State {
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
+            return;
+        }
+        // Raw shadows skip redundant blur/dilate dispatches before binding.
+        if p.raw_shadows.as_deref().is_some_and(|program| self.raw_chains.skip(program)) {
             return;
         }
         if !self.bind(list, p, true) {
@@ -10226,6 +10244,12 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        // Raw shadows skip redundant compute indirect dispatches before argument clamping and binding.
+        if kind == DISPATCH
+            && p.raw_shadows.as_deref().is_some_and(|program| self.raw_chains.skip(program))
+        {
+            return true;
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {

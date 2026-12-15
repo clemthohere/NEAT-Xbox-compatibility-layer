@@ -42,6 +42,8 @@ static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
+/// The frame Ray Reconstruction last upscaled, counted as in [`note_view`]; 0 since DLSS SR did.
+static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
@@ -401,7 +403,28 @@ pub(crate) fn switching(by_rr: bool) -> bool {
     last != 0 && last != want
 }
 
+/// Whether Ray Reconstruction is going to upscale the frame now recorded, as far as that can be
+/// known before the upscaling is: for what is drawn ahead of it and leaves its noise to it
+/// (`crate::raw_shadows`). In doubt it is not: raw shadows through DLSS SR are grain, and filtered ones
+/// through Ray Reconstruction only a little softer.
+pub(crate) fn cleans() -> bool {
+    ready() && {
+        let bound = gbuffer::latest().map(|bound| bound.frame);
+        goes_on(crate::queue::presented() + 1, LAST_FRAME.load(Relaxed), bound, fresh_frames())
+    }
+}
+
+/// [`cleans`] in frame `now`: Ray Reconstruction upscaled the frame before (`last`), and a G-buffer
+/// was `bound` that [`gather`] will still take. The lists of a frame can be recorded before the one
+/// ahead of it is presented, so one frame more is let pass. FSR and XeSS do not say that they took
+/// over: after that `last` no longer moves.
+fn goes_on(now: u64, last: u64, bound: Option<u64>, limit: u64) -> bool {
+    let within = |frame: u64, limit: u64| now.saturating_sub(frame) <= limit;
+    last != 0 && within(last, 2) && bound.is_some_and(|frame| within(frame, limit))
+}
+
 pub(crate) fn took(by_rr: bool) {
+    LAST_FRAME.store(if by_rr { crate::queue::presented() + 1 } else { 0 }, Relaxed);
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -430,6 +453,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
 }
 
 pub(crate) fn release_guides() {
+    LAST_FRAME.store(0, Relaxed);
     reset_guides(None);
     convert::release_targets();
 }
@@ -456,6 +480,7 @@ pub(crate) struct Guides {
 }
 
 fn fallback(why: &str) -> Option<Guides> {
+    LAST_FRAME.store(0, Relaxed);
     FELL_BACK.fetch_add(1, Relaxed);
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -679,8 +704,11 @@ mod tests {
         }
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn switching_triggers_reset_only_when_changing_mode() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         LAST_TAKEN.store(0, Relaxed);
         assert!(!has_evaluated());
         assert!(!switching(true) && !switching(false));
@@ -693,6 +721,41 @@ mod tests {
         assert!(!switching(true));
         assert!(switching(false));
         LAST_TAKEN.store(0, Relaxed);
+        LAST_FRAME.store(0, Relaxed);
+    }
+
+    #[test]
+    fn last_frame_clears_on_disable_and_fallback() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LAST_FRAME.store(42, Relaxed);
+        ask(Some(false));
+        assert_eq!(LAST_FRAME.load(Relaxed), 0);
+
+        LAST_FRAME.store(42, Relaxed);
+        assert!(fallback("test fallback").is_none());
+        assert_eq!(LAST_FRAME.load(Relaxed), 0);
+
+        LAST_FRAME.store(42, Relaxed);
+        release_guides();
+        assert_eq!(LAST_FRAME.load(Relaxed), 0);
+
+        ASKED_OVERRIDE.store(0, Relaxed);
+        LAST_FRAME.store(0, Relaxed);
+    }
+
+    #[test]
+    fn raw_input_waits_for_a_frame_by_ray_reconstruction_and_a_fresh_gbuffer() {
+        // It took the frame before, and the G-buffer is this frame's.
+        assert!(goes_on(100, 99, Some(100), 4));
+        // Nothing yet, or DLSS SR took the last frame.
+        assert!(!goes_on(100, 0, Some(100), 4));
+        // Another upscaler took over without a word.
+        assert!(goes_on(100, 98, Some(100), 4) && !goes_on(100, 97, Some(100), 4));
+        // The limit `gather` falls back by, and no G-buffer at all.
+        assert!(goes_on(100, 99, Some(96), 4) && !goes_on(100, 99, Some(95), 4));
+        assert!(!goes_on(100, 99, None, 4));
+        // Noted by another thread after `now` was read.
+        assert!(goes_on(100, 101, Some(101), 4));
     }
 
     #[test]

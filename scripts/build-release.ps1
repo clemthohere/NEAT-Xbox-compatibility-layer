@@ -248,6 +248,26 @@ $shaderFiles = foreach ($source in $sources) {
     $output
 }
 
+# The raw versions of the sun's and the lamps' shadow programs (README "Shadows through Ray
+# Reconstruction"), in the folder raw beside the others. They may include a program of the folder above.
+$rawName = '^[0-9a-f]{16}\.compute\.dxil$'
+$rawOutput = Join-Path $shaderOutput 'raw'
+$latestProgram = $sources | Where-Object Extension -EQ '.hlsl' | Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 1
+$rawFiles = @(foreach ($source in @(Get-ChildItem -LiteralPath (Join-Path $shaderSource 'raw') -File |
+        Where-Object Extension -EQ '.hlsl')) {
+    $path = Join-Path $rawOutput ([IO.Path]::ChangeExtension($source.Name, '.dxil'))
+    if ((Split-Path -Leaf $path) -notmatch $rawName) { throw "'$($source.FullName)' is not named <hash>.compute.hlsl." }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
+    $output = Get-Item -LiteralPath $path
+    if ($output.Length -lt 32 -or $output.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+        ($latestInclude -and $output.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc) -or
+        $output.LastWriteTimeUtc -lt $latestProgram.LastWriteTimeUtc) {
+        throw "Shader output '$path' is incomplete or stale. Rebuild before packaging."
+    }
+    $output
+})
+if (-not $rawFiles) { throw 'No raw shadow programs found.' }
 
 # Ship the compiler workaround for affected Blackwell drivers alongside
 # the normal shader. Never flatten the override onto the standard image.
@@ -308,6 +328,16 @@ if (Test-Path -LiteralPath $release) {
                     }
                     continue
                 }
+                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'raw' -and
+                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($raw in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($raw.PSIsContainer -or ($raw.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $raw.Name -notmatch $rawName) {
+                            throw "Move '$($raw.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
                 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
@@ -334,12 +364,17 @@ try {
     foreach ($shader in $shaderFiles) {
         Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
     }
+    $rawDir = New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace/raw')
+    foreach ($shader in $rawFiles) {
+        Copy-Item -LiteralPath $shader.FullName -Destination $rawDir.FullName
+    }
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
     $entryNames = @('whiskey.exe', 'whiskey-launcher.exe') + @($copies.Keys) +
-        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName")
+        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName") +
+        @($rawFiles | ForEach-Object { "shader-replace/raw/$($_.Name)" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entryName in $entryNames) {
@@ -392,4 +427,4 @@ try {
     }
 }
 
-Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count + 1) shader files)."
+Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count + @($rawFiles).Count + 1) shader files)."

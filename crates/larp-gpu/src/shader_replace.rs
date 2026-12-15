@@ -38,11 +38,18 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! The folder's folder `raw` holds the raw versions of the sun's and the
+//! lamps' shadow programs (`crate::raw_shadows`), which run in place of
+//! their replacements while DLSS Ray Reconstruction upscales
+//! ([`raw_versions`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::raw_shadows::Group;
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -239,6 +246,11 @@ struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    /// The raw versions of the shadow programs (`crate::raw_shadows`), by the program they stand in
+    /// for, where they are others than those in `files` ([`raw_versions`]).
+    raw: HashMap<ReplacementKey, File>,
+    /// The groups whose raw versions are all there.
+    raw_groups: Vec<Group>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -392,6 +404,15 @@ impl Replacements {
                     hash.update(&[0]);
                 }
             }
+        }
+        // The raw versions are made into pipelines beside those of the programs they stand in for.
+        let mut raw: Vec<_> = self.raw.iter().collect();
+        raw.sort_unstable_by_key(|(key, _)| (key.0.0, key.1));
+        for (key, file) in raw {
+            hash.update(b"raw");
+            hash.update(&key.0.0.to_le_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
         }
         *hash.finalize().as_bytes()
     }
@@ -630,7 +651,78 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    let mode = crate::raw_shadows::mode();
+    let (raw_groups, raw) = raw_versions(dir, &files, |group| mode.covers(group));
+    Ok(Replacements { files, shadow_od: OnceLock::new(), raw, raw_groups })
+}
+
+/// The raw versions of the shadow programs (`crate::raw_shadows`) of the groups `wanted` asks for:
+/// for each program of a group, `raw/<hash>.compute.dxil` in `dir`, to run in place of the
+/// replacement of that program in `files` with what is bound for that one (its `.views` and
+/// `.interface` declare for both). All of a group's or none: a group with one of them missing or
+/// unusable, or with no replacement in `files` for one, stays as before, with a warning. A raw version
+/// the same as the replacement is left out, as that serves both ways. The groups whose raw versions
+/// are all there, and those versions.
+fn raw_versions(
+    dir: &Path,
+    files: &HashMap<ReplacementKey, File>,
+    wanted: impl Fn(Group) -> bool,
+) -> (Vec<Group>, HashMap<ReplacementKey, File>) {
+    let folder = dir.join("raw");
+    let mut groups = Vec::new();
+    let mut raw = HashMap::new();
+    for group in Group::ALL.into_iter().filter(|&group| wanted(group)) {
+        let versions = group
+            .hashes()
+            .map(|hash| {
+                let path = folder.join(format!("{hash}.compute.dxil"));
+                let (key, file) = load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if !files.contains_key(&key) {
+                    return Err(format!(
+                        "no usable {hash}.compute.dxil in {} for {} to take the place of",
+                        dir.display(),
+                        path.display()
+                    ));
+                }
+                Ok((key, file))
+            })
+            .collect::<Result<Vec<(ReplacementKey, File)>, String>>();
+        match versions {
+            Ok(versions) => {
+                let programs = versions.len();
+                raw.extend(versions.into_iter().filter(|(key, file)| files[key].bytes != file.bytes));
+                groups.push(group);
+                tracing::info!(
+                    programs,
+                    "{}: raw while Ray Reconstruction upscales, with the programs in {}",
+                    group.name(),
+                    folder.display()
+                );
+            }
+            Err(why) => {
+                tracing::warn!("{}: as before in this run, its raw versions are not all usable: {why}", group.name());
+            }
+        }
+    }
+    (groups, raw)
+}
+
+/// Whether the raw versions of `group`'s programs are all there ([`raw_versions`]).
+pub(crate) fn raw_ready(group: Group) -> bool {
+    matches!(FOLDER.get(), Some(Ok(files)) if files.raw_groups.contains(&group))
+}
+
+/// The raw version of compute program `hash` (`crate::raw_shadows`), where that is another than the
+/// replacement in use. It runs with what is bound for that one, made with the interface `host`: an
+/// error if it binds more.
+pub(crate) fn raw_code(hash: &str, host: &HostShader) -> Result<Option<&'static [u8]>, String> {
+    let Some(Ok(files)) = FOLDER.get() else { return Ok(None) };
+    let key = ReplacementHash::parse(hash).map(|hash| (hash, "compute"));
+    let Some(file) = key.and_then(|key| files.raw.get(&key)) else { return Ok(None) };
+    match undeclared(host, &file.bindings) {
+        Some(b) => Err(format!("{} binds {b}, which is not bound for it", file.path.display())),
+        None => Ok(Some(file.bytes.as_slice())),
+    }
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1080,6 +1172,14 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
 }
 
+/// The first of `bindings` the host's root signature does not declare whole ([`declared`]).
+fn undeclared<'b>(host: &HostShader, bindings: &'b [Binding]) -> Option<&'b Binding> {
+    bindings.iter().find(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))
+    })
+}
+
 /// What the host declares for a stage translated as `host`, for the log.
 fn interface(host: &HostShader) -> String {
     let slots = |s: &[u8]| s.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
@@ -1291,11 +1391,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
-    let undeclared = file.bindings.iter().find_map(|b| {
-        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
-    });
-    if let Some(b) = undeclared {
+    if let Some(b) = undeclared(&with, &file.bindings) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
@@ -1681,6 +1777,8 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            raw: Default::default(),
+            raw_groups: Vec::new(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -1719,6 +1817,103 @@ mod tests {
         assert_ne!(missing.identity(true), missing.identity(false));
         assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
         assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+
+        // The raw versions of the shadow programs are told apart too, and no program is looked up
+        // among them.
+        let raw = |byte| {
+            let mut raw = folder(1, None);
+            raw.raw.insert(other, file(byte));
+            raw
+        };
+        assert_ne!(raw(7).identity(false), folder(1, None).identity(false));
+        assert_ne!(raw(7).identity(false), raw(8).identity(false));
+        assert_eq!(raw(7).active(other, false).unwrap().bytes, [4]);
+    }
+
+    /// A container [`super::load`] takes: a compute program with `code` after its bitcode's magic,
+    /// which binds nothing.
+    fn compute_container(code: u8) -> Vec<u8> {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        // Version (kind 5, compute; model 6.6), size in dwords, magic, DXIL version, bitcode's place and length.
+        let mut program = words(&[(5 << 16) | 0x66, 8, u32::from_le_bytes(*b"DXIL"), 0x106, 16, 8]);
+        program.extend([0x42, 0x43, 0xC0, 0xDE, code, 0, 0, 0]);
+        // The info's size, no info, no resources.
+        let validation = words(&[0, 0]);
+        let first = 32 + 2 * 4;
+        let second = first + 8 + program.len();
+        let total = second + 8 + validation.len();
+        let mut out = b"DXBC".to_vec();
+        out.extend([0u8; 16]);
+        out.extend(words(&[1, total as u32, 2, first as u32, second as u32]));
+        for (name, part) in [(b"DXIL", &program), (b"PSV0", &validation)] {
+            out.extend(name);
+            out.extend(words(&[part.len() as u32]));
+            out.extend(part);
+        }
+        out
+    }
+
+    /// The `code` a [`compute_container`] was made with.
+    fn compute_code(bytes: &[u8]) -> u8 {
+        bytes[32 + 2 * 4 + 8 + 6 * 4 + 4]
+    }
+
+    /// The raw versions of the shadow programs come from the folder `raw` as a whole set for each
+    /// group, beside the replacements they stand in for; one the same as its replacement is left out.
+    #[test]
+    fn raw_versions_load_all_of_a_group_or_none() {
+        use super::{load, raw_versions};
+        use crate::raw_shadows::Group;
+        use std::collections::HashMap;
+        let dir = std::env::temp_dir().join(format!("larp-raw-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("raw")).unwrap();
+        let path = |folder: &str, hash: &str| dir.join(folder).join(format!("{hash}.compute.dxil"));
+        let put = |folder: &str, hash: &str, code: u8| std::fs::write(path(folder, hash), compute_container(code)).unwrap();
+        let hashes = |group: Group| group.hashes().collect::<Vec<_>>();
+        for group in Group::ALL {
+            for hash in hashes(group) {
+                put("", hash, 1);
+                put("raw", hash, 2);
+            }
+        }
+        // The groups `wanted` lets read, and of each program of both groups, the code of its raw
+        // version where there is one.
+        let read = |wanted: &dyn Fn(Group) -> bool| {
+            let files: HashMap<_, _> = Group::ALL
+                .iter()
+                .flat_map(|&group| hashes(group))
+                .filter_map(|hash| load(&path("", hash)).ok())
+                .collect();
+            let (groups, raw) = raw_versions(&dir, &files, wanted);
+            let codes = Group::ALL.map(|group| {
+                hashes(group)
+                    .into_iter()
+                    .map(|hash| raw.get(&(ReplacementHash::parse(hash).unwrap(), "compute")).map(|f| compute_code(&f.bytes)))
+                    .collect::<Vec<_>>()
+            });
+            (groups, codes)
+        };
+        let both = |sun: Option<u8>, lamps: Option<u8>| [vec![sun; 5], vec![lamps; 6]];
+        assert_eq!(read(&|_| true), (Group::ALL.to_vec(), both(Some(2), Some(2))));
+        // Only the groups asked for.
+        assert_eq!(read(&|group| group == Group::Sun), (vec![Group::Sun], both(Some(2), None)));
+        assert_eq!(read(&|_| false), (vec![], both(None, None)));
+        // A raw version the same as its replacement serves both ways: left out, the group whole.
+        put("raw", hashes(Group::Lamps)[4], 1);
+        let (groups, [sun, lamps]) = read(&|_| true);
+        assert_eq!(groups, Group::ALL);
+        assert_eq!((sun, lamps), (vec![Some(2); 5], vec![Some(2), Some(2), Some(2), Some(2), None, Some(2)]));
+        // One raw version missing: none of its group's, the other group as it was.
+        std::fs::remove_file(path("raw", hashes(Group::Lamps)[5])).unwrap();
+        assert_eq!(read(&|_| true), (vec![Group::Sun], both(Some(2), None)));
+        // One that is no program: the same.
+        std::fs::write(path("raw", hashes(Group::Lamps)[5]), b"not a program").unwrap();
+        assert_eq!(read(&|_| true), (vec![Group::Sun], both(Some(2), None)));
+        // One whose replacement is missing: nothing to stand in for, none of its group's.
+        std::fs::remove_file(path("", hashes(Group::Sun)[3])).unwrap();
+        assert_eq!(read(&|_| true), (vec![], both(None, None)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A `.tuavs` sidecar: a register, a table's root parameter, the entry

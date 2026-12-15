@@ -911,6 +911,9 @@ pub(crate) struct HostPipeline {
     /// variant of its program for the root constants it is dispatched with
     /// (`super::spec`); untouched with the switch unset and for graphics.
     pub(crate) spec: Arc<super::spec::Spec>,
+    /// One of the programs of the sun's or the lamps' shadows, with its raw version for DLSS Ray
+    /// Reconstruction (`crate::raw_shadows`); None for any other pipeline.
+    pub(crate) raw_shadows: Option<Box<crate::raw_shadows::Program>>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1620,6 +1623,33 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            // A second pipeline for a raw-compiled program of the sun's or the lamps' shadows
+            // (`crate::raw_shadows`), or a tag for a non-replaced post-pass skipped in raw mode.
+            let raw_shadows = bound.first().and_then(|stage| {
+                let t = stage.translated();
+                crate::raw_shadows::Program::of(&stage.shader.hash, t.replaced, &t.host, |bytes| {
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        // SAFETY: a borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    };
+                    let name = super::blobs::name("compute", &root_blob, &[bytes], "");
+                    // SAFETY: the description points at live data; the cached blob outlives the call.
+                    let pso = match super::blobs::pipeline(&name, "compute", |attempt| unsafe {
+                        let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
+                        attempt.create(PipelineDesc::Compute(&host.device, &desc))
+                    }) {
+                        Ok(pso) => pso,
+                        Err(e) => {
+                            host.log_messages();
+                            return Err(e);
+                        }
+                    };
+                    crate::host::name(&pso, || format!("{shaders:?}, raw"));
+                    Ok(pso)
+                })
+            });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
@@ -1646,6 +1676,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 spec: Arc::default(),
+                raw_shadows,
             });
         }
         let Some(g) = g else {
@@ -1730,6 +1761,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 spec: Arc::default(),
+                raw_shadows: None,
             });
         }
 
@@ -1898,6 +1930,7 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             spec: Arc::default(),
+            raw_shadows: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

@@ -7,8 +7,10 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! source is copied beside the output. The `.hlsl` files of `shaders/replace/raw`
+//! (the raw versions of shadow programs) are compiled into `raw/` there, also
+//! when a source of the folder above, which they may include, is newer.
+//! A file that fails, or is misnamed, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -121,8 +123,9 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
-/// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+/// shader folder that way. Stage the same files beside other Cargo builds,
+/// and each of `sets` (a folder's name and its files) in a folder of that name.
+fn stage_replacements(out: &Path, built: &[PathBuf], sets: &[(&str, Vec<PathBuf>)]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -146,6 +149,11 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
+        }
+        for (name, files) in sets {
+            let sub = dir.join(name);
+            println!("cargo:rerun-if-changed={}", sub.display());
+            stage(&sub, files);
         }
     }
 }
@@ -248,7 +256,43 @@ fn replacements() {
             }
         }
     }
+    // The raw versions of the sun's and the lamps' shadow programs, which run in place of those above
+    // while DLSS Ray Reconstruction upscales (`larp-gpu`, `raw_shadows`): the folder `raw`, compiled
+    // into a folder `raw` beside the others. Some include a program above, so the newest of those
+    // counts as well.
+    let hlsl = |p: &&PathBuf| p.extension().is_some_and(|e| e == "hlsl");
+    let above = files.iter().filter(hlsl).map(|p| modified(p)).max().flatten();
+    let sets = ["raw"].map(|set| {
+        let src_dir = sources.join(set);
+        println!("cargo:rerun-if-changed={}", src_dir.display());
+        let mut set_files: Vec<PathBuf> =
+            std::fs::read_dir(&src_dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        set_files.retain(|p| hlsl(&p));
+        set_files.sort();
+        (set, set_files)
+    });
+    let mut staged = Vec::new();
+    for (set, set_files) in &sets {
+        let dir = out.join(set);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        println!("cargo:rerun-if-changed={}", dir.display());
+        let mut made_of = Vec::new();
+        for path in set_files {
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if profile(name) != Some("cs_6_6") {
+                failed.push(format!("{}: not named <16 hex digits>.compute.hlsl", path.display()));
+                continue;
+            }
+            let to = dir.join(format!("{name}.dxil"));
+            let made = modified(&to);
+            if made.is_none() || made < modified(path) || made < include || made < above {
+                jobs.push((path.as_path(), to.clone(), "cs_6_6", "-O3"));
+            }
+            made_of.push(to);
+        }
+        staged.push((*set, made_of));
+    }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    stage_replacements(&out, &built, &staged);
 }
