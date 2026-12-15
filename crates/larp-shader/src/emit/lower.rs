@@ -6969,8 +6969,10 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
-        let a_non_fin = self.s.m.may_be_non_finite(a, 3);
-        let b_non_fin = self.s.m.may_be_non_finite(b, 3);
+        // Use sound `bounded(...)` rather than `may_be_non_finite` (which treats memory/texture
+        // loads as finite for `strict_fp_insts`), so `0.0 * Inf/NaN = 0.0` guards stay intact.
+        let a_non_fin = self.s.m.bounded(a, 4).is_none();
+        let b_non_fin = self.s.m.bounded(b, 4).is_none();
         let host = fast_mul && !a_non_fin && !b_non_fin;
         let fast = host && !self.has_class_check;
         if fast {

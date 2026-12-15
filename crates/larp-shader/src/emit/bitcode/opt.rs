@@ -4298,15 +4298,33 @@ impl Module {
         }
     }
 
-    fn is_first_active_lane_wave32(&self, lane: V) -> bool {
+    fn is_first_active_lane_wave32(
+        &self,
+        lane: V,
+        cur_block: usize,
+        cur_inst: u32,
+        block_of: &[usize],
+        discard_epoch: &[u32],
+    ) -> bool {
         let mw = crate::emit::lower::host_max_wave();
         if mw == 0 || mw > 32 {
             return false;
         }
+        let cur_epoch = discard_epoch.get(cur_inst as usize).copied();
         let is_ballot_true_lo = |v: V| -> bool {
             let Some(&Op::Extract(ballot, 0)) = self.op_of(v) else {
                 return false;
             };
+            let V::Inst(ballot_id) = ballot else {
+                return false;
+            };
+            // Soundness: waveReadLaneFirst evaluates on the CURRENT block's active lanes.
+            // Only rewrite when the ballot ran in the exact same block with no intervening discard.
+            if block_of.get(ballot_id as usize) != Some(&cur_block)
+                || discard_epoch.get(ballot_id as usize).copied() != cur_epoch
+            {
+                return false;
+            }
             let Some(&[op, cond]) = self.call_args(ballot, "dx.op.waveActiveBallot") else {
                 return false;
             };
@@ -4338,7 +4356,15 @@ impl Module {
         false
     }
 
-    fn fold_idiom(&mut self, i: u32, uniform: &[bool], changed: &mut bool) -> Option<V> {
+    fn fold_idiom(
+        &mut self,
+        cur_block: usize,
+        i: u32,
+        uniform: &[bool],
+        block_of: &[usize],
+        discard_epoch: &[u32],
+        changed: &mut bool,
+    ) -> Option<V> {
         if let Some((opcode, width, offset, value)) = self.bitfield_extract(i) {
             let ty = self.int(32);
             let sig = self.func_ty(ty, vec![ty; 4]);
@@ -4379,7 +4405,7 @@ impl Module {
         if let Some(&[opcode, x, lane]) = self.call_args(v, "dx.op.waveReadLaneAt.i32")
             && self.int_value(opcode) == Some(117)
         {
-            if self.is_first_active_lane_wave32(lane) {
+            if self.is_first_active_lane_wave32(lane, cur_block, i, block_of, discard_epoch) {
                 if self.uniform_value(x, uniform) {
                     return Some(x);
                 }
@@ -4456,6 +4482,9 @@ impl Module {
                     };
                     if let Some(word) = ballot_word
                         && let Some(&Op::Extract(ballot, 0)) = self.op_of(word)
+                        && let V::Inst(ballot_id) = ballot
+                        && block_of.get(ballot_id as usize) == Some(&cur_block)
+                        && discard_epoch.get(ballot_id as usize) == discard_epoch.get(i as usize)
                         && let Some(&[op, cond]) = self.call_args(ballot, "dx.op.waveActiveBallot")
                         && self.int_value(op) == Some(116)
                     {
@@ -4514,7 +4543,7 @@ impl Module {
                 if self.uniform_value(x, uniform) {
                     return Some(x);
                 }
-                if self.is_first_active_lane_wave32(lane) {
+                if self.is_first_active_lane_wave32(lane, cur_block, i, block_of, discard_epoch) {
                     let i32t = self.int(32);
                     let f32t = self.float();
                     let sig = self.func_ty(f32t, vec![i32t, f32t]);
@@ -7588,6 +7617,26 @@ impl Module {
             .then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
+        let (block_of, discard_epoch) = if passes & IDIOMS != 0 {
+            let mut bo = vec![usize::MAX; self.insts.len()];
+            let mut de = vec![0u32; self.insts.len()];
+            for (bi, blk) in self.blocks.iter().enumerate() {
+                for &p in &blk.phis {
+                    bo[p as usize] = bi;
+                }
+                let mut epoch = 0u32;
+                for &id in &blk.body {
+                    bo[id as usize] = bi;
+                    de[id as usize] = epoch;
+                    if self.call_args(V::Inst(id), "dx.op.discard").is_some() {
+                        epoch = epoch.wrapping_add(1);
+                    }
+                }
+            }
+            (bo, de)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -7766,7 +7815,9 @@ impl Module {
                     continue;
                 }
                 if let Some(uniform) = &mut uniform {
-                    if let Some(v) = self.fold_idiom(i, uniform, &mut changed) {
+                    if let Some(v) =
+                        self.fold_idiom(b, i, uniform, &block_of, &discard_epoch, &mut changed)
+                    {
                         repl[i as usize] = Some(v);
                         changed = true;
                         continue;
@@ -11145,8 +11196,11 @@ impl Module {
                     continue;
                 };
                 let bdepth = if nextgen_codegen() { 8 } else { 6 };
-                let a_fin = self.bounded(a, bdepth).is_some() || !self.may_be_non_finite(a, 4);
-                let b_fin = self.bounded(b_op, bdepth).is_some() || !self.may_be_non_finite(b_op, 4);
+                // Sound finiteness proof: only `bounded(...)` proves a value cannot be ±Inf/NaN.
+                // `may_be_non_finite` is a heuristic for `strict_fp_insts` that returns false for
+                // texture/buffer/LDS loads and must NOT strip `v_mul_legacy_f32` (`0 * Inf = 0`) guards.
+                let a_fin = self.bounded(a, bdepth).is_some();
+                let b_fin = self.bounded(b_op, bdepth).is_some();
 
                 // Case 1: 2-compare `select(or(oeq a, 0.0, oeq b, 0.0), 0.0, fmul(a, b))`
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
@@ -12188,9 +12242,11 @@ impl Module {
                         || short == "waveAnyTrue"
                         || short == "waveAllTrue"
                         || short == "waveActiveBallot"
-                        || short == "createHandleFromBinding"
                     {
                         true
+                    } else if short == "createHandleFromBinding" {
+                        args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                            || args.get(2).is_some_and(|&idx| is_u(idx))
                     } else if short.starts_with("cbufferLoadLegacy.") {
                         args.get(1).is_some_and(|&h| is_u(h))
                             && args.get(2).is_some_and(|&row| is_u(row))
@@ -21169,20 +21225,21 @@ mod pr3145_tests {
         let zero = s.m.f32(0);
         let k2 = s.m.f32(2.0f32.to_bits());
 
-        // 1. Finite * finite legacy_mul followed by fadd -> relaxes to plain fmul -> contracts to FMad!
+        // 1. Provably finite * provably finite legacy_mul followed by fadd -> relaxes to plain fmul -> contracts to FMad!
         let sat_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
-        let prod1 = s.m.bin(b, Bin::Mul, sat_x, y);
+        let sat_y = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[y]);
+        let prod1 = s.m.bin(b, Bin::Mul, sat_x, sat_y);
         let z1a = s.m.cmp(b, pred::OEQ, sat_x, zero);
-        let z1b = s.m.cmp(b, pred::OEQ, y, zero);
+        let z1b = s.m.cmp(b, pred::OEQ, sat_y, zero);
         let or1 = s.m.bin(b, Bin::Or, z1a, z1b);
         let leg1 = s.m.select(b, or1, zero, prod1);
         let sum1 = s.m.bin(b, Bin::Add, leg1, z);
         s.m.store(b, ptr_f, sum1);
 
-        // 2. Finite dynamic * rsqrt(y) -> shrinks from 2-compare `or` to 1-compare on finite operand!
+        // 2. Provably finite dynamic * rsqrt(y) -> shrinks from 2-compare `or` to 1-compare on finite operand!
         let rsq = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[y]);
-        let prod2 = s.m.bin(b, Bin::Mul, x, rsq);
-        let z2a = s.m.cmp(b, pred::OEQ, x, zero);
+        let prod2 = s.m.bin(b, Bin::Mul, sat_x, rsq);
+        let z2a = s.m.cmp(b, pred::OEQ, sat_x, zero);
         let z2b = s.m.cmp(b, pred::OEQ, rsq, zero);
         let or2 = s.m.bin(b, Bin::Or, z2a, z2b);
         let leg2 = s.m.select(b, or2, zero, prod2);
@@ -21224,8 +21281,10 @@ mod pr3145_tests {
         let b = s.entry;
         let ptr_f = s.m.global("f", s.t.f32, 3);
         let ptr_i = s.m.global("i", s.t.i32, 3);
-        let x = s.m.load(b, ptr_f);
-        let y = s.m.load(b, ptr_f);
+        let raw_x = s.m.load(b, ptr_f);
+        let raw_y = s.m.load(b, ptr_f);
+        let x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[raw_x]);
+        let y = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[raw_y]);
         let z = s.m.load(b, ptr_f);
         let iv = s.m.load(b, ptr_i);
         let zero = s.m.f32(0);
@@ -21295,6 +21354,47 @@ mod pr3145_tests {
             .count();
         assert_eq!(oeqs, 0, "all four clamped/nonzero legacy_muls should lose Oeq0, got {oeqs}");
         assert!(fmads >= 1, "clamped rsqrt legacy_mul + fadd should contract to FMad, got {fmads}");
+    }
+
+    #[test]
+    fn simplify_legacy_muls_preserves_guards_on_unbounded_loads() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.m.set_fast_fp(true);
+        let b = s.entry;
+        let ptr_x = s.m.global("f_unb_x", s.t.f32, 3);
+        let ptr_y = s.m.global("f_unb_y", s.t.f32, 3);
+        let ptr_o1 = s.m.global("f_unb_o1", s.t.f32, 3);
+        let ptr_o2 = s.m.global("f_unb_o2", s.t.f32, 3);
+        let x = s.m.load(b, ptr_x);
+        let y = s.m.load(b, ptr_y);
+        let zero = s.m.f32(0);
+
+        // Unbounded load * unbounded load may be 0.0 * Inf/NaN -> must keep BOTH Oeq0 guards.
+        let prod = s.m.bin(b, Bin::Mul, x, y);
+        let ca = s.m.cmp(b, pred::OEQ, x, zero);
+        let cb = s.m.cmp(b, pred::OEQ, y, zero);
+        let or = s.m.bin(b, Bin::Or, ca, cb);
+        let leg = s.m.select(b, or, zero, prod);
+        s.m.store(b, ptr_o1, leg);
+
+        // Finite sat(x) * unbounded load y may be 0.0 * Inf/NaN -> must keep sat_x == 0.0 guard.
+        let sat_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
+        let prod2 = s.m.bin(b, Bin::Mul, sat_x, y);
+        let c2a = s.m.cmp(b, pred::OEQ, sat_x, zero);
+        let c2b = s.m.cmp(b, pred::OEQ, y, zero);
+        let or2 = s.m.bin(b, Bin::Or, c2a, c2b);
+        let leg2 = s.m.select(b, or2, zero, prod2);
+        s.m.store(b, ptr_o2, leg2);
+
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+
+        let oeqs: usize = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Cmp(pred::OEQ, _, _)))
+            .count();
+        assert_eq!(oeqs, 3, "unbounded load legacy_muls must keep 2 + 1 Oeq0 guards, got {oeqs}");
     }
 
     #[test]
@@ -21660,6 +21760,78 @@ mod pr3145_tests {
             assert_eq!(ballots, 0, "all three waveActiveBallot calls should fold away on Wave32");
             assert_eq!(any_trues, 1, "ballot(cond).x != 0 should fold to waveAnyTrue(cond)");
             assert_eq!(all_trues, 1, "ballot(!cond).x == 0 should fold to waveAllTrue(cond)");
+        });
+        crate::emit::lower::TEST_HOST_WAVE32.set(before);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    fn wave32_ballot_and_first_lane_do_not_rewrite_across_blocks() {
+        let before = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
+        let result = std::panic::catch_unwind(|| {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b0 = s.entry;
+            let b1 = s.m.new_block();
+            let b2 = s.m.new_block();
+            let ptr_x = s.m.global("xb_x", s.t.i32, 3);
+            let ptr_o1 = s.m.global("xb_o1", s.t.i32, 3);
+            let ptr_o2 = s.m.global("xb_o2", s.t.i32, 3);
+            let ptr_o3 = s.m.global("xb_o3", s.t.i32, 3);
+            let x = s.m.load(b0, ptr_x);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let two = s.m.i32(2);
+            let cond = s.m.cmp(b0, pred::NE, x, zero);
+            let gate = s.m.cmp(b0, pred::SGT, x, one);
+            let k_true = s.m.bool(true);
+            let not_cond = s.m.bin(b0, Bin::Xor, cond, k_true);
+            let four = s.m.named_struct("dx.types.fouri32", vec![s.t.i32; 4]);
+            let bal_any = s.op(b0, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond]);
+            let bal_all = s.op(b0, "waveActiveBallot", Attr::NoUnwind, four, 116, &[not_cond]);
+            let bal_true = s.op(b0, "waveActiveBallot", Attr::NoUnwind, four, 116, &[k_true]);
+            let lo_any = s.m.extract(b0, bal_any, 0);
+            let lo_all = s.m.extract(b0, bal_all, 0);
+            let lo_true = s.m.extract(b0, bal_true, 0);
+            s.m.terminate(b0, Term::CondBr(gate, b1, b2));
+
+            // Inside narrowed block b1: comparing/reading outer ballots must NOT turn into
+            // waveAnyTrue / waveAllTrue / waveReadLaneFirst (which would evaluate over b1's lanes).
+            let any_cmp = s.m.cmp(b1, pred::NE, lo_any, zero);
+            let sel1 = s.m.select(b1, any_cmp, one, two);
+            s.m.store(b1, ptr_o1, sel1);
+
+            let all_cmp = s.m.cmp(b1, pred::EQ, lo_all, zero);
+            let sel2 = s.m.select(b1, all_cmp, one, two);
+            s.m.store(b1, ptr_o2, sel2);
+
+            let first = s.op(b1, "unaryBits.i32", Attr::ReadNone, s.t.i32, 32, &[lo_true]);
+            let lane_val = s.op(b1, "waveReadLaneAt.i32", Attr::NoUnwind, s.t.i32, 117, &[x, first]);
+            s.m.store(b1, ptr_o3, lane_val);
+            s.m.terminate(b1, Term::Br(b2));
+            s.m.terminate(b2, Term::Ret);
+
+            s.m.optimise(ALL);
+
+            let any_trues = s.m.blocks[b1]
+                .body
+                .iter()
+                .filter(|&&id| s.m.call_args(V::Inst(id), "dx.op.waveAnyTrue").is_some())
+                .count();
+            let all_trues = s.m.blocks[b1]
+                .body
+                .iter()
+                .filter(|&&id| s.m.call_args(V::Inst(id), "dx.op.waveAllTrue").is_some())
+                .count();
+            let read_first = s.m.blocks[b1]
+                .body
+                .iter()
+                .filter(|&&id| s.m.call_args(V::Inst(id), "dx.op.waveReadLaneFirst.i32").is_some())
+                .count();
+            assert_eq!(any_trues, 0, "cross-block ballot must not rewrite to waveAnyTrue");
+            assert_eq!(all_trues, 0, "cross-block ballot must not rewrite to waveAllTrue");
+            assert_eq!(read_first, 0, "cross-block firstbit(ballot) must not rewrite to waveReadLaneFirst");
         });
         crate::emit::lower::TEST_HOST_WAVE32.set(before);
         if let Err(e) = result {

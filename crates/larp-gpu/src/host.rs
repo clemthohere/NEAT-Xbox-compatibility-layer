@@ -20239,7 +20239,7 @@ impl HostList {
         unsafe {
             host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
         }
-        if bytes == 0 || bytes > 16 << 20 { return; }
+        if bytes == 0 || bytes > 64 << 20 { return; }
         let Some(zeros) = host.texture_zeros(bytes) else { return };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

@@ -1884,7 +1884,7 @@ fn shore_candidate(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.Format == DXGI_FORMAT_R11G11B10_FLOAT && (d.Flags & need) == need
         && d.SampleDesc.Count == 1 && d.MipLevels == 1 && d.DepthOrArraySize == 1
-        && d.Width <= 2048 && d.Height <= 1080
+        && d.Width <= 4096 && d.Height <= 2176
 }
 
 #[test]
@@ -1898,6 +1898,8 @@ fn shore_candidate_excludes_arrays_mips_and_other_formats() {
         ..Default::default()
     };
     assert!(shore_candidate(&d));
+    assert!(shore_candidate(&D3D12_RESOURCE_DESC { Width: 1920, Height: 1088, ..d }));
+    assert!(shore_candidate(&D3D12_RESOURCE_DESC { Width: 3840, Height: 2176, ..d }));
     assert!(!shore_candidate(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d }));
     assert!(!shore_candidate(&D3D12_RESOURCE_DESC { MipLevels: 2, ..d }));
     assert!(!shore_candidate(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..d }));
