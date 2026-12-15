@@ -183,10 +183,10 @@ void sun_block_of(SunView v, uint group, uint lane)
     float vis1 = 0.0f;
     bool second = false;
     bool disagree = false;
-    // Half- and quarter-rate tiles (SUN_PARTS < 4) probe 2 opposite STBN slices on Turn 0
-    // before voting `disagree`, cutting false-agreement 8x8 flat cubes in dappled foliage
-    // from ~20-50% down to <0.05%. Eighth-rate constant tiles (SUN_PARTS == 4) stay 1 probe ray.
-    const uint probe_rays = (SUN_PARTS < 4) ? 2u : 1u;
+    // Half- and quarter-rate tiles (SUN_PARTS < 4), plus any moving/character tile even if
+    // demoted to eighth-rate by cost balancing, probe 2 opposite STBN slices on Turn 0 and
+    // run Turn 1 (128 samples minimum). Static constant eighth-rate tiles stay 1 probe ray.
+    uint probe_rays = (SUN_PARTS < 4) ? 2u : 1u;
     uint extra_rays = probe_rays - 1u;
     bool wave_hit_moved = false;
     bool wave_movable = false;
@@ -218,9 +218,18 @@ void sun_block_of(SunView v, uint group, uint lane)
                 // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
                 wave_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
                 wave_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
+                if (tile_moving || wave_movable)
+                {
+                    probe_rays = 2u;
+                    extra_rays = 1u;
+                }
             }
 
             uint ray_count = (turn == 0u) ? probe_rays : (1u + extra_rays);
+            // 8-spp tiles consume all 8 STBN slices every frame; advance shift per frame
+            // instead of every 8 frames so the blue-noise pattern does not freeze for 8 frames.
+            uint2 shift_8spp = uint2(97u, 73u) * v.frame;
+            bool use_per_frame_shift = tile_moving || wave_movable || wave_glossy;
             bool hit_m = false;
             bool first_faces = false;
 
@@ -229,11 +238,12 @@ void sun_block_of(SunView v, uint group, uint lane)
             [loop] for (uint r_idx = 0u; r_idx < ray_count; r_idx++)
             {
                 uint r_slice = (slice + SLICE_ORDER[r_idx]) & 7u;
+                uint2 r_shift = (use_per_frame_shift || (ray_count == 8u)) ? shift_8spp : shift;
                 SunRay r = (SunRay)0;
                 bool trace_me = false;
                 if (mine && !away)
                 {
-                    r = sun_aim(v, s, r_slice, shift);
+                    r = sun_aim(v, s, r_slice, r_shift);
                     trace_me = layer || sun_faces(s, r);
                 }
                 if (r_idx == 0u)
@@ -278,8 +288,8 @@ void sun_block_of(SunView v, uint group, uint lane)
                         }
                         else
                         {
-                            extra_rays = 1u;
-                            ray_count = 2u;
+                            extra_rays = 3u;
+                            ray_count = 4u;
                         }
                     }
                 }
@@ -315,7 +325,7 @@ void sun_block_of(SunView v, uint group, uint lane)
         // Half-rate edge tiles (SUN_PARTS == 1) always trace Turn 1 (128 samples) before they
         // can report constant and drop back to eighth rate.
         bool similar = surf0 && !swapped && (0.1f > abs((-near) * inverse + 1.0f));
-        second = surf1 && (disagree || !similar || (SUN_PARTS == 1));
+        second = surf1 && (disagree || !similar || (SUN_PARTS <= 2) || tile_moving || wave_movable);
         vis1 = vis0;
 #if SUN_SPARSE
         // The word of the nearest first pixel on the same surface, where there is one.
