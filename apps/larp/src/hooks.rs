@@ -54,6 +54,105 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Un-aliases half-res reflection tile-list pointers before the title's reflection
+/// frame-reset (`0x141EEA9E0`) runs. On `global_illumination_quality = ultra`, the
+/// title sets `half_buf[i] = full_buf[i]` and `half_uav[i] = full_uav[i]` for
+/// Opaque/Alpha/Water (`i = 0..3`). On a live rollback `Ultra -> High`, the
+/// buffer/UAV allocators reuse non-NULL pointers in place, leaving both lists
+/// aliased to one GPU buffer so `CS_Tiling_Generate_*` overwrites half-res water
+/// tiles with full-res coordinates (producing blocky water-reflection mosaics).
+pub fn reflection_reset(blake3_hex: &str, base: usize) {
+    reflection_reset_fix::install(blake3_hex, base);
+}
+
+mod reflection_reset_fix {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const RVA: usize = 0x01EE_A9E0;
+    const ENTRY: [u8; 5] = [0x55, 0x41, 0x57, 0x41, 0x56]; // push rbp; push r15; push r14
+    const HALF_BUF_RVA: usize = 0x0876_E640;
+    const HALF_UAV_RVA: usize = 0x0876_E660;
+    const FULL_BUF_RVA: usize = 0x0876_E680;
+    const FULL_UAV_RVA: usize = 0x0876_E6A0;
+
+    static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+    static ORIG: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if !BUILD.eq_ignore_ascii_case(hash) {
+            return;
+        }
+        IMAGE_BASE.store(base, Ordering::Relaxed);
+        // SAFETY: exact retail build verified by `BUILD` and 5-byte prologue check
+        // before title threads start.
+        match unsafe {
+            larp_loader::detour(
+                base + RVA,
+                &ENTRY,
+                &[],
+                detour as *const () as usize,
+                &ORIG,
+            )
+        } {
+            Ok(()) => tracing::info!("hook: installed reflection reset tile-list unalias fix"),
+            Err(error) => tracing::warn!(%error, "hook: could not install reflection reset fix"),
+        }
+    }
+
+    fn unalias_slots(half: &mut [u64; 3], full: &[u64; 3]) {
+        for i in 0..3 {
+            if half[i] != 0 && half[i] == full[i] {
+                half[i] = 0;
+            }
+        }
+    }
+
+    unsafe extern "system" fn detour(ctx: usize) -> u64 {
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        if base != 0 {
+            // SAFETY: detour runs synchronously on the title's render-reset thread
+            // before reflection tile-list reallocation while passes are quiescent.
+            unsafe {
+                let half_buf = &mut *((base + HALF_BUF_RVA) as *mut [u64; 3]);
+                let full_buf = &*((base + FULL_BUF_RVA) as *const [u64; 3]);
+                unalias_slots(half_buf, full_buf);
+                let half_uav = &mut *((base + HALF_UAV_RVA) as *mut [u64; 3]);
+                let full_uav = &*((base + FULL_UAV_RVA) as *const [u64; 3]);
+                unalias_slots(half_uav, full_uav);
+            }
+        }
+        let orig: unsafe extern "system" fn(usize) -> u64 =
+            // SAFETY: `ORIG` was initialized by `larp_loader::detour` before execution.
+            unsafe { std::mem::transmute(ORIG.load(Ordering::Relaxed)) };
+        unsafe { orig(ctx) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unalias_clears_only_aliased_non_null_slots() {
+            let full = [0x1000, 0x2000, 0x3000];
+            // Ultra -> High: all 3 chains aliased to full -> cleared so allocator makes separate half-res buffers.
+            let mut ultra_half = full;
+            unalias_slots(&mut ultra_half, &full);
+            assert_eq!(ultra_half, [0, 0, 0]);
+
+            // High -> High: already separate -> untouched and reused in place.
+            let mut high_half = [0x4000, 0x5000, 0x6000];
+            unalias_slots(&mut high_half, &full);
+            assert_eq!(high_half, [0x4000, 0x5000, 0x6000]);
+
+            // Partial/zero slots: only aliased non-zero slot cleared.
+            let mut mixed = [0, 0x2000, 0x6000];
+            unalias_slots(&mut mixed, &full);
+            assert_eq!(mixed, [0, 0, 0x6000]);
+        }
+    }
+}
+
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
 /// a semaphore slot. A failed compare normally updates the caller's snapshot

@@ -13,6 +13,16 @@ pub(super) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5de
 pub(super) const TABLE: u32 = 0x06b4_d760;
 const ROW: usize = 0x100;
 pub(super) const SIZE: usize = ROW * 4;
+
+/// Screen Probes GI reset min-latch at `0x141EE805E..0x141EE8065`:
+/// `cmp r15d, esi; cmovae r15d, esi` latches `min(prev, row[+0x00])`, leaving
+/// `[0x146B4DC88]` stuck at `8` after a live `Ultra -> High` rollback (over-allocating
+/// 130,560 probes / 4 extra buffers and enabling an unused upsample path).
+/// Patch `cmovae r15d, esi` (`44 0F 43 FE`) -> `mov r15d, esi; nop` (`41 89 F7 90`).
+pub(super) const PROBE_LATCH_RVA: u32 = 0x01EE_805E;
+pub(super) const PROBE_LATCH_LEN: usize = 7;
+const PROBE_LATCH_OLD: [u8; PROBE_LATCH_LEN] = [0x41, 0x39, 0xF7, 0x44, 0x0F, 0x43, 0xFE];
+const PROBE_LATCH_NEW: [u8; PROBE_LATCH_LEN] = [0x41, 0x39, 0xF7, 0x41, 0x89, 0xF7, 0x90];
 const RANGES: [usize; 3] = [0x80, 0x90, 0xa0];
 const MIN_SPAN: f32 = 0.05;
 const DEFAULT_RANGE: (f32, f32) = (0.75, 1.0);
@@ -98,6 +108,17 @@ pub(super) fn repair(table: &mut [u8]) -> Option<(f32, f32)> {
     repair_with(table, min, max).then_some((min, max))
 }
 
+/// Validate the exact 7-byte `cmp r15d, esi; cmovae r15d, esi` min-latch in Screen Probes
+/// GI reset (`0x141EE805E`) and replace `cmovae` with `mov r15d, esi; nop` so live
+/// `Ultra -> High` rollbacks reset `[0x146B4DC88]` cleanly back to `32`.
+pub(super) fn repair_probe_latch(code: &mut [u8]) -> bool {
+    if code != PROBE_LATCH_OLD {
+        return false;
+    }
+    code.copy_from_slice(&PROBE_LATCH_NEW);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +197,21 @@ mod tests {
                 assert_eq!(table, before);
             }
         }
+    }
+
+    #[test]
+    fn probe_latch_patch_validates_and_rewrites_cmovae() {
+        let mut bytes = PROBE_LATCH_OLD;
+        assert!(repair_probe_latch(&mut bytes));
+        assert_eq!(bytes, PROBE_LATCH_NEW);
+        // Second call must reject already-patched bytes.
+        assert!(!repair_probe_latch(&mut bytes));
+        assert_eq!(bytes, PROBE_LATCH_NEW);
+
+        let mut wrong = PROBE_LATCH_OLD;
+        wrong[6] ^= 1;
+        let saved = wrong;
+        assert!(!repair_probe_latch(&mut wrong));
+        assert_eq!(wrong, saved);
     }
 }

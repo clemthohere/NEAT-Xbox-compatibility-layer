@@ -43,6 +43,14 @@ pub fn run(
         } else {
             tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
         }
+        let latch_start = prepared.info.rva_to_file_offset(gi_ultra::PROBE_LATCH_RVA);
+        let latch_end = prepared.info.rva_to_file_offset(gi_ultra::PROBE_LATCH_RVA + gi_ultra::PROBE_LATCH_LEN as u32 - 1);
+        let latch = latch_start.zip(latch_end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
+        if latch.is_some_and(gi_ultra::repair_probe_latch) {
+            tracing::info!("gi: cleared ScreenProbes live Ultra->High min-latch in the prepared image");
+        } else {
+            tracing::warn!("gi: unrecognized ScreenProbes latch bytes, leaving unchanged");
+        }
     }
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -310,6 +318,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::reflection_reset(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
