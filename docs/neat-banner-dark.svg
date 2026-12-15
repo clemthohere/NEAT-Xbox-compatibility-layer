@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="NEAT — Native DLSS Ray Reconstruction and RTX Pipeline">
+  <defs>
+    <radialGradient id="focal-glow" cx="0.78" cy="0.5" r="0.42">
+      <stop offset="0%" stop-color="#5ed4a5" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#5ed4a5" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0f1012" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="beam-grad" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5ed4a5" stop-opacity="0.55"/>
+      <stop offset="65%" stop-color="#5ed4a5" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ededef" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="1199" height="319" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <rect width="1200" height="320" fill="#0f1012"/>
+    <rect width="1200" height="320" fill="url(#focal-glow)"/>
+
+    <!-- Optical calibration rings around focal core -->
+    <g fill="none" stroke="#ededef" stroke-opacity="0.06" stroke-width="1">
+      <circle cx="940" cy="160" r="52"/>
+      <circle cx="940" cy="160" r="108" stroke="#5ed4a5" stroke-opacity="0.18" stroke-dasharray="4 6"/>
+      <circle cx="940" cy="160" r="176"/>
+      <circle cx="940" cy="160" r="256"/>
+    </g>
+
+    <!-- Incident raw rays (dashed) from upper right into lens arc -->
+    <g stroke="#ededef" stroke-opacity="0.18" stroke-width="1" stroke-dasharray="3 5">
+      <line x1="1210" y1="-20" x2="1044" y2="68"/>
+      <line x1="1210" y1="16" x2="1058" y2="92"/>
+      <line x1="1210" y1="54" x2="1068" y2="120" stroke="#5ed4a5" stroke-opacity="0.45"/>
+      <line x1="1210" y1="96" x2="1074" y2="152"/>
+      <line x1="1210" y1="142" x2="1072" y2="186"/>
+    </g>
+
+    <!-- Refracted reconstructed rays converging through focal point -->
+    <g stroke="url(#beam-grad)" stroke-width="1.1">
+      <line x1="1044" y1="68" x2="620" y2="444"/>
+      <line x1="1058" y1="92" x2="640" y2="332"/>
+      <line x1="1068" y1="120" x2="620" y2="260" stroke-width="1.6"/>
+      <line x1="1074" y1="152" x2="600" y2="180"/>
+      <line x1="1072" y1="186" x2="620" y2="98"/>
+    </g>
+
+    <!-- Refractive lens arc + calibration ticks -->
+    <path d="M 1030,44 A 145,145 0 0,1 1068,214" fill="none" stroke="#5ed4a5" stroke-opacity="0.5" stroke-width="1.5"/>
+    <circle cx="940" cy="160" r="5.5" fill="#5ed4a5"/>
+    <circle cx="940" cy="160" r="15" fill="none" stroke="#5ed4a5" stroke-opacity="0.45" stroke-width="1"/>
+
+    <!-- NEAT optical aperture mark -->
+    <g transform="translate(68, 76)">
+      <path d="M28 6.5A21.5 21.5 0 1 0 49.5 28" fill="none" stroke="#ededef" stroke-width="3.2" stroke-linecap="round" opacity="0.9"/>
+      <path d="M48.4 7.6L28 28" stroke="#5ed4a5" stroke-width="3.4" stroke-linecap="round"/>
+      <path d="M38.8 6.8L28 28" stroke="#5ed4a5" stroke-width="2" stroke-linecap="round" opacity="0.5"/>
+      <path d="M49.2 17.2L28 28" stroke="#5ed4a5" stroke-width="2" stroke-linecap="round" opacity="0.5"/>
+      <circle cx="28" cy="28" r="5.2" fill="#5ed4a5"/>
+    </g>
+
+    <!-- Wordmark & tagline -->
+    <text x="142" y="122" fill="#ededef" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="54" font-weight="600" letter-spacing="8">NEAT</text>
+    <text x="70" y="178" fill="#a1a4ab" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="19" font-weight="400">Raw, unfiltered rays straight into DLSS Ray Reconstruction.</text>
+
+    <!-- Compact optical telemetry pills -->
+    <g transform="translate(70, 214)" font-family="'Cascadia Mono', 'JetBrains Mono', Consolas, monospace" font-size="12.5">
+      <rect x="0" y="0" width="166" height="30" rx="5" fill="#5ed4a5" fill-opacity="0.12" stroke="#5ed4a5" stroke-opacity="0.35"/>
+      <text x="14" y="19.5" fill="#5ed4a5">NATIVE DLSS RR</text>
+
+      <rect x="178" y="0" width="156" height="30" rx="5" fill="#1b1d21" stroke="#25272c"/>
+      <text x="192" y="19.5" fill="#ededef">−12 PASSES / FR</text>
+
+      <rect x="346" y="0" width="158" height="30" rx="5" fill="#1b1d21" stroke="#25272c"/>
+      <text x="360" y="19.5" fill="#ededef">VODKA v0.7.3</text>
+
+      <rect x="516" y="0" width="154" height="30" rx="5" fill="#1b1d21" stroke="#25272c"/>
+      <text x="530" y="19.5" fill="#a1a4ab">RTX · D3D12</text>
+    </g>
+  </g>
+
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="14" fill="none" stroke="#25272c"/>
+</svg>
