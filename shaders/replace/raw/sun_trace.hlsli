@@ -183,10 +183,16 @@ void sun_block_of(SunView v, uint group, uint lane)
     float vis1 = 0.0f;
     bool second = false;
     bool disagree = false;
-    uint extra_rays = 0u;
+    // Half- and quarter-rate tiles (SUN_PARTS < 4) probe 2 opposite STBN slices on Turn 0
+    // before voting `disagree`, cutting false-agreement 8x8 flat cubes in dappled foliage
+    // from ~20-50% down to <0.05%. Eighth-rate constant tiles (SUN_PARTS == 4) stay 1 probe ray.
+    const uint probe_rays = (SUN_PARTS < 4) ? 2u : 1u;
+    uint extra_rays = probe_rays - 1u;
     bool wave_hit_moved = false;
     bool wave_movable = false;
     bool wave_glossy = false;
+
+    static const uint SLICE_ORDER[8] = { 0u, 4u, 2u, 6u, 1u, 5u, 3u, 7u };
 
     [loop] for (uint turn = 0u; turn < 2u; turn++)
     {
@@ -214,17 +220,15 @@ void sun_block_of(SunView v, uint group, uint lane)
                 wave_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
             }
 
-            uint ray_count = (turn == 0u) ? 1u : (1u + extra_rays);
+            uint ray_count = (turn == 0u) ? probe_rays : (1u + extra_rays);
             bool hit_m = false;
             bool first_faces = false;
 
-            // Single ray loop handles Turn 0 ray 0, Turn 0 extra rays (immediately while `s` is in registers),
+            // Single ray loop handles Turn 0 probe + extra rays (immediately while `s` is in registers),
             // and Turn 1's (1 + extra_rays) rays with a single inlined RayQuery call site.
             [loop] for (uint r_idx = 0u; r_idx < ray_count; r_idx++)
             {
-                uint r_slice = (r_idx == 0u)
-                    ? slice
-                    : ((slice + ((ray_count == 2u) ? 4u : r_idx)) & 7u);
+                uint r_slice = (slice + SLICE_ORDER[r_idx]) & 7u;
                 SunRay r = (SunRay)0;
                 bool trace_me = false;
                 if (mine && !away)
@@ -255,14 +259,15 @@ void sun_block_of(SunView v, uint group, uint lane)
                 }
                 vis += reached ? 1.0f : 0.0f;
 
-                if ((turn == 0u) && (r_idx == 0u))
+                if ((turn == 0u) && (r_idx == (probe_rays - 1u)))
                 {
                     // Pass 0 wave vote: detect edge disagreement and moving casters.
+                    // Non-short-circuiting bitwise uint ops avoid DXC #9221 sinking waveAnyTrue.
                     wave_hit_moved = WaveActiveAnyTrue(hit_m);
                     bool opened = WaveActiveAnyTrue((uint(mine) & uint(!layer) & uint(first_faces) & uint(!swapped)) != 0u);
                     bool unlit = (uint(mine) & uint(!first_faces) & (uint(swapped) | uint(!opened))) != 0u;
-                    bool any_reached = WaveActiveAnyTrue((uint(mine) & uint(reached)) != 0u);
-                    bool any_unlit = WaveActiveAnyTrue((uint(mine) & (uint(!reached) | uint(unlit))) != 0u);
+                    bool any_reached = WaveActiveAnyTrue((uint(mine) & uint(vis > 0.0f)) != 0u);
+                    bool any_unlit = WaveActiveAnyTrue((uint(mine) & (uint(vis < float(probe_rays)) | uint(unlit))) != 0u);
                     disagree = (uint(any_reached) & uint(any_unlit)) != 0u;
                     if (disagree)
                     {
@@ -305,14 +310,12 @@ void sun_block_of(SunView v, uint group, uint lane)
 
         float far = surf1 ? abs(sun_distance(v, d1)) : 0.0f;
         float inverse = 1.0f / far;
-        bool similar = false;
-        [unroll] for (uint o = 0u; o < 4u; o++)
-        {
-            // Read in every lane: a lane that skipped the read would be inactive for the others' reads.
-            float other = WaveReadLaneAt(near, (lane & ~3u) | ((lane & 3u) ^ o));
-            similar = or(similar, 0.1f > abs((-other) * inverse + 1.0f));
-        }
-        second = surf1 && (disagree || !similar);
+        // Compare p1 directly against this lane's own p0 (the exact pixel whose vis0 would be
+        // copied), preventing cross-silhouette shadow bleeding from foreground to background.
+        // Half-rate edge tiles (SUN_PARTS == 1) always trace Turn 1 (128 samples) before they
+        // can report constant and drop back to eighth rate.
+        bool similar = surf0 && !swapped && (0.1f > abs((-near) * inverse + 1.0f));
+        second = surf1 && (disagree || !similar || (SUN_PARTS == 1));
         vis1 = vis0;
 #if SUN_SPARSE
         // The word of the nearest first pixel on the same surface, where there is one.

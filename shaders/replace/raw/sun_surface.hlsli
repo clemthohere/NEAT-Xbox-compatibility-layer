@@ -393,18 +393,20 @@ bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool laye
     uint kind = 31u & uint(255.0f * kind_tex.Load(int3(pixel, 0)).w);
     bool has_thin_back = (((0x101c18fcu >> kind) & 1u) != 0u) || (kind == 27u);
 
+    Texture2D<float4> stencil_tex = ResourceDescriptorHeap[v.stencil_slot];
+    uint stencil = asuint(stencil_tex.Load(int3(pixel, 0)).y);
+    movable = ((stencil & 3u) == 1u) || ((stencil & 7u) == 2u) || ((stencil & 8u) != 0u) || ((stencil & 64u) != 0u);
+
 #if SUN_AWAY_ALONE
     // Strictly back-facing opaque pixels have N.L < -max_disc across the entire sun disc and back == 0:
     // lighting multiplies by max(N.L, 0) = 0, so skip all remaining G-buffer loads and ray setup.
+    // `movable` is read above so back-facing moving character contours still trigger 8 spp on edge tiles.
     if (!layer && !has_thin_back && (kind != 29u) && (dot(normal, v.sun.to_sun) < -v.max_disc))
     {
         return true;
     }
 #endif
 
-    Texture2D<float4> stencil_tex = ResourceDescriptorHeap[v.stencil_slot];
-    uint stencil = asuint(stencil_tex.Load(int3(pixel, 0)).y);
-    movable = ((stencil & 3u) == 1u) || ((stencil & 7u) == 2u) || ((stencil & 8u) != 0u) || ((stencil & 64u) != 0u);
     float distance = abs(sun_distance(v, depth));
     float2 at = v.texel * (0.5f + float2(pixel)) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
     float3 ahead = sun_ahead(v, at);
