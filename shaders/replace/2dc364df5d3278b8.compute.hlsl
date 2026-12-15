@@ -348,6 +348,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     int4   topIdx    = int4(-1, -1, -1, -1);
     float4 topWeight = 0.0f;
+    float4 topKey    = -3.40282347e+38f;
     int    bestFallbackIdx   = -1;
     float  bestFallbackScore = 0.0f;
     int    risIdx            = -1;
@@ -423,16 +424,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     }
 
                     uint  minSlot = 0u;
-                    float minW    = topWeight.x;
-                    if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
-                    if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
-                    if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
+                    float minKey  = topKey.x;
+                    if (topKey.y < minKey) { minSlot = 1u; minKey = topKey.y; }
+                    if (topKey.z < minKey) { minSlot = 2u; minKey = topKey.z; }
+                    if (topKey.w < minKey) { minSlot = 3u; minKey = topKey.w; }
 
-                    float key = exp2(log2(u) / w);
-                    if (key > minW)
+                    // Log-space A-Res key: log2(u^(1/w)) = log2(u) / w. Strictly monotonic
+                    // with u^(1/w) and immune to FP32 underflow to 0 for small weights w.
+                    float logKey = log2(max(u, 5.96046448e-08f)) / w;
+                    if (logKey > minKey)
                     {
-                        topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
-                        topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        bool4 slotMask = (uint4(0u, 1u, 2u, 3u) == minSlot);
+                        topIdx    = select(slotMask, (int)probeIdx, topIdx);
+                        topWeight = select(slotMask, w,             topWeight);
+                        topKey    = select(slotMask, logKey,        topKey);
                     }
                 }
 
@@ -459,30 +464,34 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float wD = select(dot(bnD, N) > 0.0f, 0.800000012f, 0.0f);
     float wU = select(dot(bnU, N) > 0.0f, 0.800000012f, 0.0f);
 
-    float invBnW   = 1.0f / (1.0f + wR + wL + wD + wU);
-    float3 bnAvg   = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
-    float bnLenAvg = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
-    float3 bentVec = normalize(bnAvg) * bnLenAvg;
-    float  bentLen = length(bentVec);
+    float invBnW    = 1.0f / (1.0f + wR + wL + wD + wU);
+    float3 bnAvg    = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
+    float bnLenAvg  = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
+    float bnAvgLen2 = dot(bnAvg, bnAvg);
+    float3 bnUnit   = (bnAvgLen2 > 1e-12f) ? (bnAvg * rsqrt(bnAvgLen2)) : N;
+    float  bentLen  = saturate(bnLenAvg);
 
     float4 cbMain224 = asfloat(cbMain_d[14]);
     float3 shDir   = N;
     float  aoFinal = bentLen;
-    float  coneCos = -1.0f;
+    // Unoccluded hemisphere limit is cos(90 deg) = 0.0f (NOT -1.0f, which integrates
+    // the negative back-hemisphere, zeroing L0/L2 and doubling L1 to 2x).
+    float  coneCos = 0.0f;
     if (bentLen < 1.0f)
     {
         float camScale = asfloat(cbCam_d[5].y); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, select(isFoliage, cbMain224.y, bentPowDefault), distT);
-        aoFinal        = exp2(pExp * log2(bentLen));
+        aoFinal        = (bentLen > 0.0f) ? exp2(pExp * log2(bentLen)) : 0.0f;
 
         float aoWeight = asfloat(cbMain_d[13].w); // +208 .w
         float aoBlend  = mad(aoWeight, aoFinal - 1.0f, 1.0f);
         coneCos        = saturate(1.0f - aoBlend);
         if (aoBlend > 0.0f)
         {
-            float3 bentUnit = bentVec / aoFinal;
-            shDir = normalize(lerp(bentUnit, N, aoBlend));
+            float3 blendDir = lerp(bnUnit, N, aoBlend);
+            float  blendL2  = dot(blendDir, blendDir);
+            shDir = (blendL2 > 1e-12f) ? (blendDir * rsqrt(blendL2)) : N;
         }
     }
 
@@ -521,7 +530,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                    select(k == 1u, topWeight.y,
                    select(k == 2u, topWeight.z,
                    select(k == 3u, topWeight.w, 0.0f))));
-        bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
+        bool active = select(isFallback, (shWSum == 0.0f) & (pid != -1), (pw > 0.0f) & (pid != -1));
         if (active)
         {
             float3 rgb = eval_probe_sh(shBase, pid, shB);
@@ -626,18 +635,24 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const bool isEvenPix = ((pixX | pixY) & 1u) == 0u;
 
     RWTexture2D<float4> outSpec1Tex = uavTab1_384;
-    if (!doSpec1)
+    const bool hasSelectedProbe = (selectedProbe != -1);
+    if (!doSpec1 | !hasSelectedProbe)
     {
         outSpec1Tex[pix] = 0.0f;
     }
+    if (doSpec2 & !hasSelectedProbe)
+    {
+        RWTexture2D<float4> outSpec2Zero = uavTab1_416;
+        outSpec2Zero[pix] = 0.0f;
+    }
 
     uint3 selProbeRaw = 0u;
-    if (doSpec1 | doSpec2 | isEvenPix)
+    if (hasSelectedProbe & (doSpec1 | doSpec2 | isEvenPix))
     {
         selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
     }
 
-    if (doSpec1 | doSpec2)
+    if (hasSelectedProbe & (doSpec1 | doSpec2))
     {
         float2 invAtlasSize = asfloat(giBuf.Load2(giBias + 1812u));
         float  mipScale     = asfloat(cbMain_d[16].y); // +256 .y
@@ -713,7 +728,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 float exN   = exp2(-1.44269502f * x);
                 float th    = saturate((exP - exN) / (exP + exN));
                 float aoExp = max(cbMain224.z, cbMain224.w * (th * th));
-                float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
+                float aoScale = (bentDotN > 0.0f) ? exp2(log2(saturate(bentDotN)) * aoExp) : 0.0f;
                 outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);
             }
             else

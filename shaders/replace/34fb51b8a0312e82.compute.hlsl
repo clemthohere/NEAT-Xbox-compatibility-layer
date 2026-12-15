@@ -329,7 +329,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 tapHist = (float4)(gPrevMeta & 15u);
 
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
-        float accNormalConf = 0.0f;
+        float accNormalConf = select(normalRejParam > 0.0f, 0.0f, 1.0f);
 
         if (normalRejParam > 0.0f)
         {
@@ -484,20 +484,20 @@ void main(uint3 dtid : SV_DispatchThreadID)
     // 7. Specular GI temporal accumulation.
     if (hasSpec)
     {
-        float3 curSpec = curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
-        float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
+        float3 curSpec   = curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
+        float3 specFinal = curSpec * expCur.y;
 
         if (blendFactor > 0.0f)
         {
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
+            float3 prevSpec   = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
+            float3 tmSpec     = tonemap_fwd(curSpec, tonemapScale);
             float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+            specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;
         }
-
-        float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;
 
         if (packSpecFlag != 0u)
         {
