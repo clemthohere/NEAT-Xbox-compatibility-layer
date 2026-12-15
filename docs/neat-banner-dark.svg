@@ -72,7 +72,7 @@
       <text x="192" y="19.5" fill="#ededef">−12 PASSES / FR</text>
 
       <rect x="346" y="0" width="158" height="30" rx="5" fill="#1b1d21" stroke="#25272c"/>
-      <text x="360" y="19.5" fill="#ededef">VODKA v0.7.3</text>
+      <text x="360" y="19.5" fill="#ededef">VODKA v0.7.4</text>
 
       <rect x="516" y="0" width="154" height="30" rx="5" fill="#1b1d21" stroke="#25272c"/>
       <text x="530" y="19.5" fill="#a1a4ab">RTX · D3D12</text>
