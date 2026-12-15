@@ -668,13 +668,14 @@ bool sun_commits_fast(SunView v, uint leg, uint record, uint instance, uint prim
 {
     uint rec = record * 116u;
     uint rec4 = sun_load_fast(v.records_slot, v.records_shift, rec + 4u);
+    if (v.leaf_mode && (leg < 2u))
+    {
+        uint rec0 = sun_load_fast(v.records_slot, v.records_shift, rec);
+        return sun_commits_vertex_uv(v, rec, rec0, rec4, primitive, bary);
+    }
     if ((32u & rec4) == 0u)
     {
         uint rec0 = sun_load_fast(v.records_slot, v.records_shift, rec);
-        if (v.leaf_mode && (leg < 2u))
-        {
-            return sun_commits_vertex_uv(v, rec, rec0, rec4, primitive, bary);
-        }
         return 3u == (7u & rec0);
     }
     uint inst = ((instance >> 10u) & 8191u) * 68u;
@@ -776,9 +777,13 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
         {
             // Delay scene1's coarse bit-5 foliage proxies past the 40 m camera-centered sphere so
             // they do not fill in transparent leaf gaps already tested against Main Near TLAS.
-            float od = dot(r.origin, r.direction);
-            float disc = od * od + (1600.0f - dot(r.origin, r.origin));
-            float t_exit = (disc > 0.0f) ? max(0.0f, sqrt(disc) - od) : 0.0f;
+            float oo = dot(r.origin, r.origin);
+            float t_exit = 0.0f;
+            if (oo < 1600.0f)
+            {
+                float od = dot(r.origin, r.direction);
+                t_exit = sqrt(max(0.0f, od * od + (1600.0f - oo))) - od;
+            }
             float proxy_tmin = max(ray.TMin, t_exit);
             if (proxy_tmin >= 4096.0f)
             {

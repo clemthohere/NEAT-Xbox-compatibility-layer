@@ -121,15 +121,21 @@ pub(crate) fn note_sun_leaf_active() {
 /// Whether `(hash, view)` is a known Main Near TLAS binding (camera-centered near BVH with bit-4
 /// detailed alpha-tested foliage):
 /// - `3592426e3e9142d8` (`Primary_GatherVBuffer_WithFar`): view 0 (table +0x80, dword 32)
+/// - `aeb93e0888250bd3` (`Primary_GatherVBuffer`): view 0 (table +0x80, dword 32)
 /// - `6d7fe7745ab9c6d8` (`RaytraceVBuffer_*_WithFar`): view 1 (table +0x80, dword 32)
+/// - `41d9434155880e8a` (`RaytraceVBuffer_RayBinning_ShaderBinning_Mixed`): view 0
 /// - `f22a76fcb967ee59` (`ScreenProbes_TraceRays_*_WithFar`): view 1 (table +0x60, dword 24)
+/// - `9ac4b1d124bf5473` (`ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning`): view 0 (table +0x60, dword 24)
 /// - `32ed072b9f845048` (`LaserLightShadowRaytracing`): view 0 (table +0x20, dword 8)
 pub(crate) fn is_main_near_tlas_provider(hash: &str, view: u32) -> bool {
     matches!(
         (hash, view),
         ("3592426e3e9142d8", 0)
+            | ("aeb93e0888250bd3", 0)
             | ("6d7fe7745ab9c6d8", 1)
+            | ("41d9434155880e8a", 0)
             | ("f22a76fcb967ee59", 1)
+            | ("9ac4b1d124bf5473", 0)
             | ("32ed072b9f845048", 0)
     )
 }
@@ -905,10 +911,16 @@ mod tests {
     fn main_near_tlas_provider_matches_exact_views() {
         assert!(is_main_near_tlas_provider("3592426e3e9142d8", 0));
         assert!(!is_main_near_tlas_provider("3592426e3e9142d8", 1));
+        assert!(is_main_near_tlas_provider("aeb93e0888250bd3", 0));
+        assert!(!is_main_near_tlas_provider("aeb93e0888250bd3", 1));
         assert!(is_main_near_tlas_provider("6d7fe7745ab9c6d8", 1));
         assert!(!is_main_near_tlas_provider("6d7fe7745ab9c6d8", 0));
+        assert!(is_main_near_tlas_provider("41d9434155880e8a", 0));
+        assert!(!is_main_near_tlas_provider("41d9434155880e8a", 1));
         assert!(is_main_near_tlas_provider("f22a76fcb967ee59", 1));
         assert!(!is_main_near_tlas_provider("f22a76fcb967ee59", 0));
+        assert!(is_main_near_tlas_provider("9ac4b1d124bf5473", 0));
+        assert!(!is_main_near_tlas_provider("9ac4b1d124bf5473", 1));
         assert!(is_main_near_tlas_provider("32ed072b9f845048", 0));
         assert!(!is_main_near_tlas_provider("32ed072b9f845048", 1));
         assert!(!is_main_near_tlas_provider("ffd9788ba9fec033", 0));
