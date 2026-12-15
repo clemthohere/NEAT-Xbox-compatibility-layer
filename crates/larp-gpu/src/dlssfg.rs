@@ -417,6 +417,12 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// Reads the title's live camera on the thread that records its upscaler
+/// dispatch, if [`set_camera_source`] was installed.
+pub(crate) fn current_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: Streamline, set up when the host device was made, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:

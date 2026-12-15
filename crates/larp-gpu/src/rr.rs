@@ -19,6 +19,9 @@ use crate::host::HostList;
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 const FFX_HDR: u32 = 1 << 0;
+const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+const FFX_MV_JITTERED: u32 = 1 << 2;
+const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const GIVE_UP_AFTER: u64 = 30;
 
 // Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
@@ -47,6 +50,15 @@ static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
+static PREV_CAMERA: Mutex<Option<PrevCamera>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug)]
+struct PrevCamera {
+    dispatch: u64,
+    view: View,
+    view_to_clip: [[f64; 4]; 4],
+    jitter: [f32; 2],
+}
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -340,6 +352,120 @@ impl View {
         world_to_view[3][3] = 1.0;
         Some(View { world_to_view, view_to_world: inverse, position, scale })
     }
+
+    pub(crate) fn of_camera(camera: &crate::dlssfg::Camera, planes: [f32; 2], dispatch_fov: f32) -> Option<View> {
+        let m = camera.matrix;
+        let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
+        let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+        if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+        let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+        if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
+            return None;
+        }
+        let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
+        let fov = f64::from(camera.fov_degrees).to_radians();
+        let aspect = f64::from(camera.aspect);
+        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+            return None;
+        }
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
+            return None;
+        }
+        let view_to_world = [
+            [right[0] as f32, right[1] as f32, right[2] as f32, 0.0],
+            [up[0] as f32, up[1] as f32, up[2] as f32, 0.0],
+            [back[0] as f32, back[1] as f32, back[2] as f32, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let world_to_view = [
+            [right[0] as f32, up[0] as f32, back[0] as f32, 0.0],
+            [right[1] as f32, up[1] as f32, back[1] as f32, 0.0],
+            [right[2] as f32, up[2] as f32, back[2] as f32, 0.0],
+            [-dot(at, right) as f32, -dot(at, up) as f32, -dot(at, back) as f32, 1.0],
+        ];
+        let sx = (1.0 / ((fov / 2.0).tan() * aspect)) as f32;
+        let sy = (1.0 / (fov / 2.0).tan()) as f32;
+        if !(sx.is_finite() && sx > 0.0 && sy.is_finite() && sy > 0.0) {
+            return None;
+        }
+        Some(View {
+            world_to_view,
+            view_to_world,
+            position: [at[0] as f32, at[1] as f32, at[2] as f32],
+            scale: [sx, sy],
+        })
+    }
+}
+
+/// Depth projection coefficients `(a, b)` matching `dlss::view_to_clip` so linear
+/// eye-space depth `D = -z_view` satisfies `D = b / (depth + a)` for both
+/// standard and inverted depth buffers.
+pub(crate) fn projection_ab(planes: [f32; 2], depth_inverted: bool) -> Option<[f64; 2]> {
+    let near = f64::from(planes[0].min(planes[1]));
+    let far = f64::from(planes[0].max(planes[1]));
+    if !(near > 0.0 && far > near && far.is_finite()) {
+        return None;
+    }
+    let (a, b) = if depth_inverted {
+        (near / (far - near), near * far / (far - near))
+    } else {
+        (far / (near - far), near * far / (near - far))
+    };
+    Some([a, b])
+}
+
+fn view_to_clip_f64(scale: [f32; 2], ab: [f64; 2]) -> Option<[[f64; 4]; 4]> {
+    let (sx, sy) = (f64::from(scale[0]), f64::from(scale[1]));
+    if !(sx > 0.0 && sy > 0.0 && sx.is_finite() && sy.is_finite()) {
+        return None;
+    }
+    Some([
+        [sx, 0.0, 0.0, 0.0],
+        [0.0, sy, 0.0, 0.0],
+        [0.0, 0.0, ab[0], -1.0],
+        [0.0, 0.0, ab[1], 0.0],
+    ])
+}
+
+/// Row-major transform mapping a point relative to `curr.position` (`p_world - curr.position`)
+/// into `prev`'s unjittered clip space, computed in `f64` so large world coordinates do not
+/// suffer float32 cancellation.
+pub(crate) fn curr_rel_to_prev_clip(curr: &View, prev: &View, prev_to_clip: &[[f64; 4]; 4]) -> Option<[f32; 16]> {
+    let dp = [
+        f64::from(curr.position[0]) - f64::from(prev.position[0]),
+        f64::from(curr.position[1]) - f64::from(prev.position[1]),
+        f64::from(curr.position[2]) - f64::from(prev.position[2]),
+    ];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let axis = |row: usize| [
+        f64::from(prev.view_to_world[row][0]),
+        f64::from(prev.view_to_world[row][1]),
+        f64::from(prev.view_to_world[row][2]),
+    ];
+    let (prev_right, prev_up, prev_back) = (axis(0), axis(1), axis(2));
+    let rel_to_prev_view = [
+        [prev_right[0], prev_up[0], prev_back[0], 0.0],
+        [prev_right[1], prev_up[1], prev_back[1], 0.0],
+        [prev_right[2], prev_up[2], prev_back[2], 0.0],
+        [dot(dp, prev_right), dot(dp, prev_up), dot(dp, prev_back), 1.0],
+    ];
+    let mut out = [0.0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            let v: f64 = (0..4).map(|k| rel_to_prev_view[r][k] * prev_to_clip[k][c]).sum();
+            if !v.is_finite() {
+                return None;
+            }
+            out[r * 4 + c] = v as f32;
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn note_view(words: &[u32]) {
@@ -377,14 +503,56 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+fn parse_specular_mv_enabled(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+fn specular_mv_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| !parse_specular_mv_enabled(std::env::var("LARP_RR_SPECULAR_MV").ok().as_deref()))
+}
+
+/// Jitter term added to raw specular/camera motion vectors when `FFX_MV_JITTERED` / `DLSS_MV_JITTERED`
+/// is set, so DLSS's unjitter step `raw_mv * mv_scale - (prev.jitter - curr.jitter)` recovers the
+/// exact unjittered pixel motion `(prev_uv - curr_uv) * render`.
+fn specular_mv_jitter_delta(
+    prev_jitter: [f32; 2],
+    curr_jitter: [f32; 2],
+    mv_scale: [f32; 2],
+    mv_jittered: bool,
+) -> [f32; 2] {
+    if mv_jittered {
+        [
+            (prev_jitter[0] - curr_jitter[0]) / mv_scale[0],
+            (prev_jitter[1] - curr_jitter[1]) / mv_scale[1],
+        ]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+fn view(fresh: &std::ops::RangeInclusive<u64>, planes: [f32; 2], fov: f32) -> Option<View> {
     if camera_off() {
         return None;
     }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh.contains(&frame) {
-        return None;
-    }
+    let from_shader = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))
+        .and_then(|(v, frame)| fresh.contains(&frame).then_some(v));
+    let mut v = from_shader.or_else(|| {
+        let cam = crate::dlssfg::current_camera()?;
+        let v = View::of_camera(&cam, planes, fov)?;
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                forward = ?v.view_to_world[2],
+                position = ?v.position,
+                "Ray Reconstruction: captured camera view via viewport fallback"
+            );
+        }
+        Some(v)
+    })?;
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -425,6 +593,9 @@ fn goes_on(now: u64, last: u64, bound: Option<u64>, limit: u64) -> bool {
 
 pub(crate) fn took(by_rr: bool) {
     LAST_FRAME.store(if by_rr { crate::queue::presented() + 1 } else { 0 }, Relaxed);
+    if !by_rr {
+        *PREV_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -450,6 +621,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    *PREV_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub(crate) fn release_guides() {
@@ -481,6 +653,7 @@ pub(crate) struct Guides {
 
 fn fallback(why: &str) -> Option<Guides> {
     LAST_FRAME.store(0, Relaxed);
+    *PREV_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = None;
     FELL_BACK.fetch_add(1, Relaxed);
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,15 +692,26 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
-pub(crate) fn gather(
-    list: &HostList,
-    render: [u32; 2],
-    flags: u32,
-    color: Option<&ID3D12Resource>,
-) -> Option<Guides> {
+pub(crate) struct FrameInputs<'a> {
+    pub render: [u32; 2],
+    pub flags: u32,
+    pub dispatch: u64,
+    pub reset: bool,
+    pub planes: [f32; 2],
+    pub fov: f32,
+    pub jitter: [f32; 2],
+    pub mv_scale: [f32; 2],
+    pub color: Option<&'a ID3D12Resource>,
+    pub depth: Option<&'a ID3D12Resource>,
+    pub mvec: Option<&'a ID3D12Resource>,
+}
+
+pub(crate) fn gather(list: &HostList, inputs: &FrameInputs<'_>) -> Option<Guides> {
     if !ready() {
         return None;
     }
+    let render = inputs.render;
+    let flags = inputs.flags;
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
         Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
@@ -568,7 +752,27 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(&fresh);
+    let view = view(&fresh, inputs.planes, inputs.fov);
+    let depth_inverted = flags & FFX_DEPTH_INVERTED != 0;
+    let mv_jittered = flags & FFX_MV_JITTERED != 0;
+    let mv_display_res = flags & FFX_DISPLAY_RESOLUTION_MV != 0;
+    let ab = projection_ab(inputs.planes, depth_inverted);
+    let curr_to_clip = view.and_then(|v| ab.and_then(|ab| view_to_clip_f64(v.scale, ab)));
+    let prev_camera = if inputs.reset || switching(true) {
+        None
+    } else {
+        (*PREV_CAMERA.lock().unwrap_or_else(|e| e.into_inner()))
+            .filter(|p| p.dispatch.checked_add(1) == Some(inputs.dispatch))
+    };
+    let next_camera = match (view, curr_to_clip) {
+        (Some(v), Some(vtc)) => Some(PrevCamera {
+            dispatch: inputs.dispatch,
+            view: v,
+            view_to_clip: vtc,
+            jitter: inputs.jitter,
+        }),
+        _ => None,
+    };
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -595,25 +799,81 @@ pub(crate) fn gather(
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
-        let inputs = [
+        let conv_inputs = [
             convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
             convert::Input { texture: &normals_in, view_format: map.pass[map.normals] },
             convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()] },
             convert::Input { texture: &specular_in, view_format: map.pass[map.specular] },
         ];
-        if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
+        if let Some(why) = map.plain_normals_refused(convert::view_format(&conv_inputs[1]).0 as u32) {
             return fallback(&format!("normals: {why}"));
         }
-        let specular_mv = map
+        let manual_spec_mv = map
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let spec_mv = if manual_spec_mv.is_none() && !specular_mv_off() && !mv_display_res {
+            if let (Some(depth), Some(mvec)) = (inputs.depth, inputs.mvec) {
+                // SAFETY: live D3D12 resources from `dlss::dispatch`.
+                let (depth_desc, mvec_desc) = unsafe { (depth.GetDesc(), mvec.GetDesc()) };
+                let fits = |d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC| {
+                    d.Width >= u64::from(render[0]) && d.Height >= render[1]
+                };
+                if fits(&depth_desc)
+                    && fits(&mvec_desc)
+                    && let (Some(depth_format), Some(mvec_format)) =
+                        (convert::depth_srv_format(&depth_desc), convert::mvec_srv_format(&mvec_desc))
+                {
+                    let mv_scale = [
+                        if inputs.mv_scale[0] == 0.0 { 1.0 } else { inputs.mv_scale[0] },
+                        if inputs.mv_scale[1] == 0.0 { 1.0 } else { inputs.mv_scale[1] },
+                    ];
+                    let valid_scale = mv_scale.iter().all(|s| s.is_finite() && s.abs() > 1e-12);
+                    let reproj = if valid_scale
+                        && let (Some(curr), Some(prev), Some(ab)) = (view, prev_camera, ab)
+                        && let Some(mat) = curr_rel_to_prev_clip(&curr, &prev.view, &prev.view_to_clip)
+                    {
+                        let mv_factor = [render[0] as f32 / mv_scale[0], render[1] as f32 / mv_scale[1]];
+                        let jitter_delta = specular_mv_jitter_delta(prev.jitter, inputs.jitter, mv_scale, mv_jittered);
+                        (mv_factor.iter().all(|v| v.is_finite()) && jitter_delta.iter().all(|v| v.is_finite())).then_some(
+                            convert::SpecMvReproj {
+                                curr_rel_to_prev_clip: mat,
+                                proj_a: ab[0] as f32,
+                                proj_b: ab[1] as f32,
+                                mv_factor,
+                                mv_scale,
+                                jitter_delta,
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    Some(convert::SpecMv { depth, depth_format, mvec, mvec_format, reproj })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &conv_inputs,
+            hit_tex.as_ref(),
+            inputs.color,
+            spec_mv.as_ref(),
+            view,
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        *PREV_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = next_camera;
+        // Optional guides are made only where their inputs are present.
+        let convert::Outputs { albedo, specular, normals, hit, reactive, specmv } = made;
         return Some(Guides {
             albedo,
             specular,
@@ -621,7 +881,7 @@ pub(crate) fn gather(
             roughness: None,
             hit,
             reactive,
-            specular_mv,
+            specular_mv: manual_spec_mv.or(specmv),
             packed: true,
             converted: true,
             view,
@@ -653,6 +913,7 @@ pub(crate) fn gather(
         let desc = unsafe { t.GetDesc() };
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
+    *PREV_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = next_camera;
     Some(Guides {
         albedo,
         specular,
@@ -800,6 +1061,164 @@ mod tests {
         }
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        }
+    }
+
+    #[test]
+    fn specular_mv_toggle_defaults_on_and_disables_on_zero_or_off() {
+        assert!(parse_specular_mv_enabled(None));
+        assert!(parse_specular_mv_enabled(Some("")));
+        assert!(parse_specular_mv_enabled(Some("1")));
+        assert!(parse_specular_mv_enabled(Some("on")));
+        assert!(parse_specular_mv_enabled(Some("true")));
+        assert!(!parse_specular_mv_enabled(Some("0")));
+        assert!(!parse_specular_mv_enabled(Some("off")));
+        assert!(!parse_specular_mv_enabled(Some("OFF")));
+        assert!(!parse_specular_mv_enabled(Some(" false ")));
+    }
+
+    #[test]
+    fn projection_ab_inverts_linear_depth_for_standard_and_inverted_z() {
+        let near = 0.1_f64;
+        let far = 2000.0_f64;
+        for depth_inverted in [false, true] {
+            let [a, b] = projection_ab([near as f32, far as f32], depth_inverted).expect("valid planes");
+            // Also verify reversed argument order (title swaps near/far when inverted).
+            let swapped = projection_ab([far as f32, near as f32], depth_inverted).expect("valid swapped planes");
+            assert_eq!([a, b], swapped);
+            for d in [near, 0.5, 5.0, 50.0, 500.0, far] {
+                let raw_depth = -a + b / d;
+                if depth_inverted {
+                    assert!((-1e-6..=1.0 + 1e-6).contains(&raw_depth));
+                } else {
+                    assert!((-1e-6..=1.0 + 1e-6).contains(&raw_depth));
+                }
+                let recovered = b / (raw_depth + a);
+                assert!(
+                    (recovered - d).abs() <= 1e-4 * d.max(1.0),
+                    "depth_inverted={depth_inverted} d={d} raw={raw_depth} recovered={recovered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn curr_rel_to_prev_clip_stationary_translation_parallax_and_large_coords() {
+        let make_view = |pos: [f32; 3]| View {
+            world_to_view: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [-pos[0], -pos[1], -pos[2], 1.0],
+            ],
+            view_to_world: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            position: pos,
+            scale: [1.0, 1.0],
+        };
+        let ab = projection_ab([0.1, 1000.0], true).unwrap();
+        let vtc = view_to_clip_f64([1.0, 1.0], ab).unwrap();
+
+        let project = |p_rel: [f32; 3], m: &[f32; 16]| -> [f32; 2] {
+            let v = [p_rel[0], p_rel[1], p_rel[2], 1.0];
+            let clip: [f32; 4] = std::array::from_fn(|c| (0..4).map(|r| v[r] * m[r * 4 + c]).sum());
+            [clip[0] / clip[3] * 0.5 + 0.5, clip[1] / clip[3] * -0.5 + 0.5]
+        };
+
+        // 1. Stationary camera at large world coordinates (1e6): zero MV for surface and virtual point.
+        let big = [1_000_000.0_f32, -2_000_000.0, 500_000.0];
+        let v_big = make_view(big);
+        let m_stat = curr_rel_to_prev_clip(&v_big, &v_big, &vtc).unwrap();
+        let curr_uv = [0.75_f32, 0.25];
+        let ndc = [curr_uv[0] * 2.0 - 1.0, 1.0 - curr_uv[1] * 2.0];
+        let v_dir = [ndc[0], ndc[1], -1.0];
+        let v_len = (v_dir[0] * v_dir[0] + v_dir[1] * v_dir[1] + v_dir[2] * v_dir[2]).sqrt();
+        let ray = v_dir.map(|c| c / v_len);
+        let d_surf = 10.0_f32;
+        let p_rel = v_dir.map(|c| c * d_surf);
+        let p_virt = std::array::from_fn(|i| p_rel[i] + ray[i] * 20.0);
+        let uv_surf = project(p_rel, &m_stat);
+        let uv_virt = project(p_virt, &m_stat);
+        assert!((uv_surf[0] - curr_uv[0]).abs() < 1e-6 && (uv_surf[1] - curr_uv[1]).abs() < 1e-6);
+        assert!((uv_virt[0] - curr_uv[0]).abs() < 1e-6 && (uv_virt[1] - curr_uv[1]).abs() < 1e-6);
+
+        // 2. Pure sideways translation (+1m X) at both origin and 1e6: exact parallax difference, zero drift!
+        let m_origin = curr_rel_to_prev_clip(&make_view([1.0, 0.0, 0.0]), &make_view([0.0, 0.0, 0.0]), &vtc).unwrap();
+        let m_far = curr_rel_to_prev_clip(
+            &make_view([big[0] + 1.0, big[1], big[2]]),
+            &make_view(big),
+            &vtc,
+        )
+        .unwrap();
+        for (a, b) in m_origin.iter().zip(m_far.iter()) {
+            assert!((a - b).abs() < 1e-6, "large-coord matrix drift: {a} vs {b}");
+        }
+        // Center pixel looking straight down -Z: surface at D=10, virtual reflection at D=30 (hit_dist=20).
+        let surf_uv = project([0.0, 0.0, -10.0], &m_far);
+        let virt_uv = project([0.0, 0.0, -30.0], &m_far);
+        // Expected prev_ndc.x = +1 / D -> prev_uv.x - 0.5 = 0.5 / D.
+        let surf_du = surf_uv[0] - 0.5;
+        let virt_du = virt_uv[0] - 0.5;
+        assert!((surf_du - 0.05).abs() < 1e-6, "surf_du={surf_du}");
+        assert!((virt_du - (0.5 / 30.0)).abs() < 1e-6, "virt_du={virt_du}");
+        assert!((surf_du / virt_du - 3.0).abs() < 1e-5, "parallax ratio should be 30/10 = 3");
+    }
+
+    #[test]
+    fn view_of_camera_fallback_matches_world_to_view_convention() {
+        let fov_deg = 60.0_f32;
+        let aspect = 16.0 / 9.0;
+        let cam = crate::dlssfg::Camera {
+            matrix: [
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [10.0, -20.0, 5.0, 1.0],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: fov_deg,
+            aspect,
+        };
+        let view = View::of_camera(&cam, [1000.0, 0.1], fov_deg.to_radians()).expect("valid camera");
+        let p = [10.0_f32, -20.0, 5.0, 1.0];
+        let mut transformed = [0.0f32; 4];
+        for j in 0..4 {
+            transformed[j] = (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum();
+        }
+        for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        }
+        let expected_sy = 1.0 / (fov_deg.to_radians() / 2.0).tan();
+        assert!((view.scale[1] - expected_sy).abs() < 1e-5);
+        assert!((view.scale[0] - expected_sy / aspect).abs() < 1e-5);
+    }
+
+    #[test]
+    fn specular_mv_jitter_delta_round_trips_ffx_mv_jittered_cancellation() {
+        let render = [1920.0_f32, 1080.0];
+        let prev_uv = [0.62_f32, 0.31];
+        let curr_uv = [0.60_f32, 0.33];
+        let prev_jitter = [0.375_f32, -0.25];
+        let curr_jitter = [-0.125_f32, 0.4375];
+
+        for mv_scale in [[1.0_f32, 1.0], [-1920.0, -1080.0], [1920.0, -1080.0]] {
+            let mv_factor = [render[0] / mv_scale[0], render[1] / mv_scale[1]];
+            let jitter_delta = specular_mv_jitter_delta(prev_jitter, curr_jitter, mv_scale, true);
+            for i in 0..2 {
+                let raw_mv = (prev_uv[i] - curr_uv[i]) * mv_factor[i] + jitter_delta[i];
+                let unjittered_px = raw_mv * mv_scale[i] - (prev_jitter[i] - curr_jitter[i]);
+                let expected_px = (prev_uv[i] - curr_uv[i]) * render[i];
+                assert!(
+                    (unjittered_px - expected_px).abs() < 1e-4,
+                    "axis={i} mv_scale={mv_scale:?} unjittered_px={unjittered_px} expected_px={expected_px}"
+                );
+            }
+            assert_eq!(specular_mv_jitter_delta(prev_jitter, curr_jitter, mv_scale, false), [0.0, 0.0]);
         }
     }
 }

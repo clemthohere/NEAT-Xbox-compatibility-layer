@@ -1865,9 +1865,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        // The colour's host copy once, for the upscaler and Ray Reconstruction both.
+        // The colour, depth, and motion vector host copies once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let depth_res = input_resource(list, title_depth).cloned();
+        let vectors_res = input_resource(list, title_vectors).cloned();
+        let found = (
+            color_res.as_ref().map(Interface::as_raw),
+            depth_res.as_ref().map(Interface::as_raw),
+            vectors_res.as_ref().map(Interface::as_raw),
+            output(list, out),
+        );
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1912,7 +1919,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        let rr_inputs = crate::rr::FrameInputs {
+            render,
+            flags: ctx.flags,
+            dispatch,
+            reset,
+            planes,
+            fov,
+            jitter,
+            mv_scale: scale,
+            color: color_res.as_ref(),
+            depth: depth_res.as_ref(),
+            mvec: vectors_res.as_ref(),
+        };
+        if let Some(guides) = crate::rr::gather(list, &rr_inputs) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {

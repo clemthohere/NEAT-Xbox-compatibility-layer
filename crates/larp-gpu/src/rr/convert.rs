@@ -3,7 +3,9 @@
 //! - Diffuse albedo (`RGBA16F`, linearized via sRGB SRV when the backing is typeless)
 //! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
-//! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
+//! - Optional hit distance (`R16F`, resampled & sanitized from reflection hit distance)
+//! - Optional reactive mask (`R8_UNORM`)
+//! - Optional curved-mirror specular motion vectors (`RG16F`, virtual reflection reprojection)
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,6 +23,8 @@ pub(super) const UNWRITTEN: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
+const SPECMV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
+const CONSTANTS_WORDS: usize = 40;
 const GROUP: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +62,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=8), UAV(u0, numDescriptors=6))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -70,6 +74,15 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     uint flags;
+    row_major float4x4 curr_rel_to_prev_clip;
+    float proj_a;
+    float proj_b;
+    float mv_factor_x;
+    float mv_factor_y;
+    float mv_scale_x;
+    float mv_scale_y;
+    float jitter_dx;
+    float jitter_dy;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -77,11 +90,14 @@ Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float> depth_in : register(t6);
+Texture2D<float2> mvec_in : register(t7);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
+RWTexture2D<float2> specmv_out : register(u5);
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -92,6 +108,16 @@ float3 oct24(float3 gba) {
     n.x -= n.x >= 0.0 ? t : -t;
     n.y -= n.y >= 0.0 ? t : -t;
     return n;
+}
+
+float3 decode_normal(float4 normal_texel) {
+#if OCT24
+    float3 n = oct24(normal_texel.gba);
+#else
+    float3 n = normal_texel.rgb;
+#endif
+    float length_squared = dot(n, n);
+    return length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
 }
 
 float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
@@ -122,10 +148,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
+    float hit_dist = 0.0;
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float raw_hit = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        hit_dist = (isfinite(raw_hit) && raw_hit > 0.0) ? raw_hit : 0.0;
+        hit_out[id.xy] = hit_dist;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -136,39 +165,112 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+    bool unwritten = !any(normal_texel.rgb) && !any(albedo) && !any(specular);
+    float3 n = float3(0.0, 0.0, 1.0);
+    float roughness = 1.0;
+    float n_dot_v = nov;
+    float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
+    float3 v_dir = float3(0.0, 0.0, 0.0);
+    float3 ray = float3(0.0, 0.0, -1.0);
+    if (unwritten) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
-#if OCT24
-    float3 n = oct24(normal_texel.gba);
-#else
-    float3 n = normal_texel.rgb;
-#endif
-    float length_squared = dot(n, n);
-    n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+    } else {
+        n = decode_normal(normal_texel);
+        roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
 #if GLOSS
-    roughness = 1.0 - roughness;
+        roughness = 1.0 - roughness;
 #endif
 #if SPECULAR == 2
-    float3 x2 = specular * specular;
-    specular = x2 * (2.0 - x2);
+        float3 x2 = specular * specular;
+        specular = x2 * (2.0 - x2);
 #endif
-    float n_dot_v = nov;
-    if (camera != 0) {
-        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
-        n_dot_v = dot(n, -ray);
-    }
+        if (camera != 0) {
+            v_dir = ndc.x / scale_x * right + ndc.y / scale_y * up - back;
+            ray = normalize(v_dir);
+            n_dot_v = dot(n, -ray);
+        }
 #if SPECULAR != 0
-    specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
+        specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
 #endif
-    albedo_out[id.xy] = float4(albedo, 1.0);
-    specular_out[id.xy] = float4(specular, 1.0);
-    normals_out[id.xy] = float4(n, roughness);
+        albedo_out[id.xy] = float4(albedo, 1.0);
+        specular_out[id.xy] = float4(specular, 1.0);
+        normals_out[id.xy] = float4(n, roughness);
+    }
+    if ((flags & 4u) != 0u) {
+        float2 prim_mv = mvec_in[id.xy];
+        float2 out_mv = prim_mv;
+        if (!unwritten && (flags & 8u) != 0u && hit_dist > 0.001 && hit_dist < 5000.0 && roughness < 0.70) {
+            float raw_depth = depth_in[id.xy];
+            float denom = raw_depth + proj_a;
+            float D = (abs(denom) > 1e-7) ? (proj_b / denom) : 0.0;
+            if (D > 0.0 && D < 1e5 && isfinite(D)) {
+                float2 curr_uv = (float2(id.xy) + 0.5) / float2(width, height);
+                float3 p_rel = D * v_dir;
+                float4 surf_prev_clip = mul(float4(p_rel, 1.0), curr_rel_to_prev_clip);
+                if (surf_prev_clip.w > 1e-5 && isfinite(surf_prev_clip.w)) {
+                    float2 surf_prev_uv = (surf_prev_clip.xy / surf_prev_clip.w) * float2(0.5, -0.5) + 0.5;
+                    float2 cam_surf_mv = (surf_prev_uv - curr_uv) * float2(mv_factor_x, mv_factor_y) + float2(jitter_dx, jitter_dy);
+                    float2 diff_px = (prim_mv - cam_surf_mv) * float2(mv_scale_x, mv_scale_y);
+                    if (all(isfinite(diff_px)) && dot(diff_px, diff_px) <= 1.0) {
+                        float k_sum = 0.0;
+                        float k_cnt = 0.0;
+                        uint2 px_x = (id.x + 1u < width) ? (id.xy + uint2(1u, 0u)) : (id.x > 0u ? id.xy - uint2(1u, 0u) : id.xy);
+                        if (px_x.x != id.x) {
+                            float dx_denom = depth_in[px_x] + proj_a;
+                            float Dx = (abs(dx_denom) > 1e-7) ? (proj_b / dx_denom) : 0.0;
+                            if (Dx > 0.0 && Dx < 1e5 && isfinite(Dx)) {
+                                float2 ndc_x = float2(((float)px_x.x + 0.5) / width * 2.0 - 1.0, ndc.y);
+                                float3 p_x = Dx * (ndc_x.x / scale_x * right + ndc_x.y / scale_y * up - back);
+                                float3 dp = p_x - p_rel;
+                                float dp_len = length(dp);
+                                float4 n_tex_x = normals_in[px_x];
+                                if (dp_len > 0.0002 && dp_len < 0.08 * D && any(n_tex_x.rgb)) {
+                                    float3 n_x = decode_normal(n_tex_x);
+                                    float k = max(0.0, dot(n_x - n, dp / dp_len)) / dp_len;
+                                    k_sum += min(k, 5.0);
+                                    k_cnt += 1.0;
+                                }
+                            }
+                        }
+                        uint2 px_y = (id.y + 1u < height) ? (id.xy + uint2(0u, 1u)) : (id.y > 0u ? id.xy - uint2(0u, 1u) : id.xy);
+                        if (px_y.y != id.y) {
+                            float dy_denom = depth_in[px_y] + proj_a;
+                            float Dy = (abs(dy_denom) > 1e-7) ? (proj_b / dy_denom) : 0.0;
+                            if (Dy > 0.0 && Dy < 1e5 && isfinite(Dy)) {
+                                float2 ndc_y = float2(ndc.x, 1.0 - ((float)px_y.y + 0.5) / height * 2.0);
+                                float3 p_y = Dy * (ndc_y.x / scale_x * right + ndc_y.y / scale_y * up - back);
+                                float3 dp = p_y - p_rel;
+                                float dp_len = length(dp);
+                                float4 n_tex_y = normals_in[px_y];
+                                if (dp_len > 0.0002 && dp_len < 0.08 * D && any(n_tex_y.rgb)) {
+                                    float3 n_y = decode_normal(n_tex_y);
+                                    float k = max(0.0, dot(n_y - n, dp / dp_len)) / dp_len;
+                                    k_sum += min(k, 5.0);
+                                    k_cnt += 1.0;
+                                }
+                            }
+                        }
+                        float K = (k_cnt > 0.0) ? clamp(k_sum / k_cnt, 0.0, 5.0) : 0.0;
+                        float d_eff = hit_dist / (1.0 + 2.0 * K * hit_dist * max(n_dot_v, 0.1));
+                        float3 p_virt_rel = p_rel + ray * d_eff;
+                        float4 prev_clip = mul(float4(p_virt_rel, 1.0), curr_rel_to_prev_clip);
+                        if (prev_clip.w > 1e-5 && isfinite(prev_clip.w)) {
+                            float2 prev_uv = (prev_clip.xy / prev_clip.w) * float2(0.5, -0.5) + 0.5;
+                            float2 spec_mv = (prev_uv - curr_uv) * float2(mv_factor_x, mv_factor_y) + float2(jitter_dx, jitter_dy);
+                            float rough_blend = smoothstep(0.45, 0.70, roughness);
+                            float2 blended = lerp(spec_mv, prim_mv, rough_blend);
+                            if (all(isfinite(blended))) {
+                                out_mv = blended;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        specmv_out[id.xy] = out_mv;
+    }
 }
 "#;
 
@@ -224,14 +326,66 @@ pub(super) struct Input<'a> {
     pub view_format: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SpecMvReproj {
+    pub curr_rel_to_prev_clip: [f32; 16],
+    pub proj_a: f32,
+    pub proj_b: f32,
+    pub mv_factor: [f32; 2],
+    pub mv_scale: [f32; 2],
+    pub jitter_delta: [f32; 2],
+}
+
+pub(super) struct SpecMv<'a> {
+    pub depth: &'a ID3D12Resource,
+    pub depth_format: DXGI_FORMAT,
+    pub mvec: &'a ID3D12Resource,
+    pub mvec_format: DXGI_FORMAT,
+    pub reproj: Option<SpecMvReproj>,
+}
+
+pub(super) fn depth_srv_format(desc: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+        || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => {
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn mvec_srv_format(desc: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+        || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => Some(DXGI_FORMAT_R16G16_FLOAT),
+        DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => Some(DXGI_FORMAT_R32G32_FLOAT),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
+        _ => None,
+    }
+}
+
 pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     // SAFETY: live D3D12 resource.
     let own = unsafe { input.texture.GetDesc() }.Format;
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// The views of one conversion: the eight inputs' and the six outputs'.
+const VIEWS: u32 = 14;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -349,6 +503,7 @@ enum Guide {
     Normals,
     Hit,
     Reactive,
+    SpecularMv,
 }
 
 impl Guide {
@@ -357,37 +512,39 @@ impl Guide {
             Guide::Albedo | Guide::Specular | Guide::Normals => FORMAT,
             Guide::Hit => HIT_FORMAT,
             Guide::Reactive => REACTIVE_FORMAT,
+            Guide::SpecularMv => SPECMV_FORMAT,
         }
     }
 }
 
-/// The targets made for one render size: the three guides always, the hit
-/// distance and the reactive mask from the first frame that has their
-/// input, then kept while the size holds (an input that comes and goes
-/// makes nothing again).
+/// The targets made for one render size: the three guides always, the optional
+/// guides (hit distance, reactive mask, specular motion vectors) from the first
+/// frame that has their input, then kept while the size holds (an input that
+/// comes and goes makes nothing again).
 struct Targets<T> {
     size: [u32; 2],
     guides: [T; 3],
     hit: Option<T>,
     reactive: Option<T>,
+    specmv: Option<T>,
 }
 
-/// A conversion's outputs: the hit distance and the reactive mask only
-/// where their input is.
+/// A conversion's outputs: optional guides only where their input is.
 pub(super) struct Outputs<T = ID3D12Resource> {
     pub albedo: T,
     pub specular: T,
     pub normals: T,
     pub hit: Option<T>,
     pub reactive: Option<T>,
+    pub specmv: Option<T>,
 }
 
 /// This frame's targets from `held`, made with `make` where the size
-/// changed or an output `want`ed (hit distance, reactive mask) has none.
+/// changed or an output `want`ed (hit distance, reactive mask, specular MV) has none.
 fn fill<T: Clone, E>(
     held: &mut Option<Targets<T>>,
     size: [u32; 2],
-    want: [bool; 2],
+    want: [bool; 3],
     mut make: impl FnMut(Guide) -> Result<T, E>,
 ) -> Result<Outputs<T>, E> {
     // The old size's go first: the card need not hold both sizes at once.
@@ -395,7 +552,7 @@ fn fill<T: Clone, E>(
         Some(t) => held.insert(t),
         None => {
             let guides = [make(Guide::Albedo)?, make(Guide::Specular)?, make(Guide::Normals)?];
-            held.insert(Targets { size, guides, hit: None, reactive: None })
+            held.insert(Targets { size, guides, hit: None, reactive: None, specmv: None })
         }
     };
     if want[0] && t.hit.is_none() {
@@ -404,6 +561,9 @@ fn fill<T: Clone, E>(
     if want[1] && t.reactive.is_none() {
         t.reactive = Some(make(Guide::Reactive)?);
     }
+    if want[2] && t.specmv.is_none() {
+        t.specmv = Some(make(Guide::SpecularMv)?);
+    }
     let [albedo, specular, normals] = t.guides.clone();
     Ok(Outputs {
         albedo,
@@ -411,6 +571,7 @@ fn fill<T: Clone, E>(
         normals,
         hit: t.hit.clone().filter(|_| want[0]),
         reactive: t.reactive.clone().filter(|_| want[1]),
+        specmv: t.specmv.clone().filter(|_| want[2]),
     })
 }
 
@@ -464,7 +625,7 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
     Ok(texture)
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
+fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 3]) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     fill(&mut held.0, size, want, |guide| {
         let made = create_texture(device, size, guide.format());
@@ -479,6 +640,7 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
 /// Writes the conversion's views into slot `slot` of `heap`, a null view
 /// for an output not made this frame (the shader's writes to it go
 /// nowhere); the slot's start for the root table.
+#[allow(clippy::too_many_arguments)]
 fn make_views(
     device: &ID3D12Device,
     heap: &ID3D12DescriptorHeap,
@@ -486,7 +648,8 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
-    outputs: &[Option<&ID3D12Resource>; 5],
+    spec_mv: Option<&SpecMv<'_>>,
+    outputs: &[Option<&ID3D12Resource>; 6],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -507,39 +670,72 @@ fn make_views(
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        let (depth, depth_format) = spec_mv.map_or((None, DXGI_FORMAT_R32_FLOAT), |s| (Some(s.depth), s.depth_format));
+        device.CreateShaderResourceView(depth, Some(&srv(depth_format)), at(6));
+        let (mvec, mvec_format) = spec_mv.map_or((None, SPECMV_FORMAT), |s| (Some(s.mvec), s.mvec_format));
+        device.CreateShaderResourceView(mvec, Some(&srv(mvec_format)), at(7));
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
+            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(8 + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
 }
 
-/// The outputs in the order of the shader's `u0..u4`.
-const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
+/// The outputs in the order of the shader's `u0..u5`.
+const GUIDES: [Guide; 6] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive, Guide::SpecularMv];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(
+    render: [u32; 2],
+    view: Option<super::View>,
+    hit: bool,
+    reactive: bool,
+    spec_mv: Option<&SpecMv<'_>>,
+) -> [u32; CONSTANTS_WORDS] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
+    let reproj = camera.and_then(|_| spec_mv.and_then(|s| s.reproj));
+    let flags = u32::from(hit)
+        | (u32::from(reactive) << 1)
+        | (u32::from(spec_mv.is_some()) << 2)
+        | (u32::from(reproj.is_some()) << 3);
+    let mut words = [0u32; CONSTANTS_WORDS];
+    words[0] = render[0];
+    words[1] = render[1];
+    words[2] = NOV.to_bits();
+    words[3] = u32::from(camera.is_some());
+    words[15] = flags;
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
         }
         (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
     }
+    if let Some(r) = reproj {
+        for (i, val) in r.curr_rel_to_prev_clip.iter().enumerate() {
+            words[16 + i] = val.to_bits();
+        }
+        words[32] = r.proj_a.to_bits();
+        words[33] = r.proj_b.to_bits();
+        words[34] = r.mv_factor[0].to_bits();
+        words[35] = r.mv_factor[1].to_bits();
+        words[36] = r.mv_scale[0].to_bits();
+        words[37] = r.mv_scale[1].to_bits();
+        words[38] = r.jitter_delta[0].to_bits();
+        words[39] = r.jitter_delta[1].to_bits();
+    }
     words
 }
 
 /// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) {
+fn barriers_for(outputs: &[Option<&ID3D12Resource>; 6]) -> (SmallVec<[Texture; 6]>, SmallVec<[Texture; 6]>) {
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
@@ -547,18 +743,30 @@ pub(super) fn record(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    spec_mv: Option<&SpecMv<'_>>,
     view: Option<super::View>,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
-    let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
+    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some(), spec_mv.is_some()])?;
+    let present = [
+        Some(&outputs.albedo),
+        Some(&outputs.specular),
+        Some(&outputs.normals),
+        outputs.hit.as_ref(),
+        outputs.reactive.as_ref(),
+        outputs.specmv.as_ref(),
+    ];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, spec_mv, &present);
+    let words = constants(render, view, hit.is_some(), color.is_some(), spec_mv);
+    if let Some(s) = spec_mv {
+        list.keep(s.depth);
+        list.keep(s.mvec);
+    }
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -572,7 +780,7 @@ pub(super) fn record(
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, CONSTANTS_WORDS as u32, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
@@ -612,7 +820,11 @@ mod tests {
     fn optional_guides_are_written_only_when_their_input_is_there() {
         // A frame without the input binds a null view for the optional target:
         // the shader writes it only under its flag.
-        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] =")] {
+        for (flag, write) in [
+            ("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="),
+            ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] ="),
+            ("if ((flags & 4u) != 0u) {", "specmv_out[id.xy] ="),
+        ] {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
@@ -651,18 +863,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_fourteen_views_a_slot() {
+        assert_eq!(VIEWS, 14);
+        assert_eq!(ring_descriptors(RING_SLOTS), 14 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 28 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 14 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 14 * 32);
     }
 
     #[test]
@@ -730,9 +942,9 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
-        assert!(first.hit.is_none() && first.reactive.is_none());
+        let first = record(&list, size, kinds, &inputs, None, None, None, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None).unwrap();
+        assert!(first.hit.is_none() && first.reactive.is_none() && first.specmv.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");
         let held = |ring: &Ring<ID3D12DescriptorHeap>| ring.tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
@@ -755,7 +967,7 @@ mod tests {
     fn fill_counted(
         held: &mut Option<Targets<(Guide, u32)>>,
         size: [u32; 2],
-        want: [bool; 2],
+        want: [bool; 3],
         made: &mut Vec<Guide>,
     ) -> Outputs<(Guide, u32)> {
         fill(held, size, want, |g| {
@@ -768,34 +980,73 @@ mod tests {
     #[test]
     fn no_hit_distance_or_colour_makes_only_the_three_guides() {
         let (mut held, mut made) = (None, Vec::new());
-        let out = fill_counted(&mut held, [1920, 1080], [false, false], &mut made);
+        let out = fill_counted(&mut held, [1920, 1080], [false, false, false], &mut made);
         assert_eq!(made, [Guide::Albedo, Guide::Specular, Guide::Normals]);
-        assert!(out.hit.is_none() && out.reactive.is_none());
+        assert!(out.hit.is_none() && out.reactive.is_none() && out.specmv.is_none());
     }
 
     #[test]
     fn an_optional_target_is_made_when_first_asked_and_kept_while_unasked() {
         let (mut held, mut made) = (None, Vec::new());
-        fill_counted(&mut held, [1920, 1080], [false, false], &mut made);
-        let asked = fill_counted(&mut held, [1920, 1080], [true, true], &mut made);
-        assert_eq!(made[3..], [Guide::Hit, Guide::Reactive]);
-        let unasked = fill_counted(&mut held, [1920, 1080], [false, false], &mut made);
-        assert!(unasked.hit.is_none() && unasked.reactive.is_none(), "not bound when its input is absent");
-        let again = fill_counted(&mut held, [1920, 1080], [true, false], &mut made);
-        assert_eq!(made.len(), 5, "nothing made again for a hit distance that comes back");
+        fill_counted(&mut held, [1920, 1080], [false, false, false], &mut made);
+        let asked = fill_counted(&mut held, [1920, 1080], [true, true, true], &mut made);
+        assert_eq!(made[3..], [Guide::Hit, Guide::Reactive, Guide::SpecularMv]);
+        let unasked = fill_counted(&mut held, [1920, 1080], [false, false, false], &mut made);
+        assert!(
+            unasked.hit.is_none() && unasked.reactive.is_none() && unasked.specmv.is_none(),
+            "not bound when its input is absent"
+        );
+        let again = fill_counted(&mut held, [1920, 1080], [true, false, true], &mut made);
+        assert_eq!(made.len(), 6, "nothing made again for optional targets that come back");
         assert_eq!(again.hit, asked.hit);
         assert!(again.reactive.is_none());
+        assert_eq!(again.specmv, asked.specmv);
     }
 
     #[test]
     fn a_new_render_size_makes_the_targets_again() {
         let (mut held, mut made) = (None, Vec::new());
-        let first = fill_counted(&mut held, [1920, 1080], [true, false], &mut made);
-        let second = fill_counted(&mut held, [2560, 1440], [false, false], &mut made);
-        assert_eq!(made[4..], [Guide::Albedo, Guide::Specular, Guide::Normals]);
+        let first = fill_counted(&mut held, [1920, 1080], [true, false, true], &mut made);
+        let second = fill_counted(&mut held, [2560, 1440], [false, false, false], &mut made);
+        assert_eq!(made[5..], [Guide::Albedo, Guide::Specular, Guide::Normals]);
         assert_ne!(first.albedo, second.albedo);
-        let third = fill_counted(&mut held, [2560, 1440], [true, false], &mut made);
-        assert_eq!(made.last(), Some(&Guide::Hit), "the hit target of the old size went with it");
+        let third = fill_counted(&mut held, [2560, 1440], [true, false, true], &mut made);
+        assert_eq!(made[8..], [Guide::Hit, Guide::SpecularMv], "the optional targets of the old size went with it");
         assert_ne!(third.hit, first.hit);
+        assert_ne!(third.specmv, first.specmv);
+    }
+
+    #[test]
+    fn depth_and_mvec_srv_format_mapping_handles_typeless_and_rejects_deny_srv() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ..Default::default()
+        };
+        assert_eq!(depth_srv_format(&d), Some(DXGI_FORMAT_R32_FLOAT));
+        d.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        assert_eq!(depth_srv_format(&d), Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS));
+        d.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        assert_eq!(depth_srv_format(&d), Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS));
+        d.Format = DXGI_FORMAT_D32_FLOAT;
+        assert_eq!(depth_srv_format(&d), None);
+        d.Format = DXGI_FORMAT_R32_TYPELESS;
+        d.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert_eq!(depth_srv_format(&d), None);
+
+        let mut m = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R16G16_TYPELESS,
+            ..Default::default()
+        };
+        assert_eq!(mvec_srv_format(&m), Some(DXGI_FORMAT_R16G16_FLOAT));
+        m.Format = DXGI_FORMAT_R16G16_FLOAT;
+        assert_eq!(mvec_srv_format(&m), Some(DXGI_FORMAT_R16G16_FLOAT));
+        m.Format = DXGI_FORMAT_R32G32_FLOAT;
+        assert_eq!(mvec_srv_format(&m), Some(DXGI_FORMAT_R32G32_FLOAT));
+        m.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert_eq!(mvec_srv_format(&m), None);
     }
 }
