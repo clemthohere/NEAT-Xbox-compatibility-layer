@@ -256,7 +256,7 @@ fn replacements() {
             }
         }
     }
-    // The raw versions of the sun's and the lamps' shadow programs, which run in place of those above
+    // The raw versions of the sun, lamp, and diffuse GI programs, which run in place of those above
     // while DLSS Ray Reconstruction upscales (`larp-gpu`, `raw_shadows`): the folder `raw`, compiled
     // into a folder `raw` beside the others. Some include a program above, so the newest of those
     // counts as well.

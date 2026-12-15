@@ -248,7 +248,7 @@ $shaderFiles = foreach ($source in $sources) {
     $output
 }
 
-# The raw versions of the sun's and the lamps' shadow programs (README "Shadows through Ray
+# The raw versions of the sun, lamp, and diffuse GI programs (README "Shadows through Ray
 # Reconstruction"), in the folder raw beside the others. They may include a program of the folder above.
 $rawName = '^[0-9a-f]{16}\.compute\.dxil$'
 $rawOutput = Join-Path $shaderOutput 'raw'
