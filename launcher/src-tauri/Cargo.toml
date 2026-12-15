@@ -3,6 +3,10 @@ name = "larp-launcher"
 version = "0.1.2"
 edition = "2024"
 
+[[bin]]
+name = "neat-launcher"
+path = "src/main.rs"
+
 [workspace]
 
 [build-dependencies]

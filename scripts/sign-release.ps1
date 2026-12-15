@@ -8,12 +8,12 @@ $repo = Split-Path $PSScriptRoot
 $version = (Get-Content "$repo/launcher/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable x.y.z version' }
 $assetsPath = (Resolve-Path -LiteralPath $Assets).ProviderPath
-$names = 'whiskey-win64.zip','whiskey-source.zip'
+$names = 'neat-win64.zip','neat-source.zip'
 $lines = foreach ($name in $names) {
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $assetsPath $name)).Hash.ToLowerInvariant()
     "$digest  $name"
 }
-$manifest = "# Whiskey clemthohere/whiskey-multithread v$version" + [char]10 + ($lines -join [char]10) + [char]10
+$manifest = "# NEAT clemthohere/whiskey-multithread v$version" + [char]10 + ($lines -join [char]10) + [char]10
 $bytes = [Text.Encoding]::UTF8.GetBytes($manifest)
 $rsa = [Security.Cryptography.RSA]::Create()
 try {

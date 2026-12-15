@@ -162,6 +162,8 @@ impl Config {
             .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| {
                 [
+                    dir.join("neat.exe"),
+                    dir.join("bin").join("neat.exe"),
                     dir.join("whiskey.exe"),
                     dir.join("bin").join("whiskey.exe"),
                     dir.join("larp.exe"),
@@ -368,7 +370,8 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
-            n.eq_ignore_ascii_case("whiskey-launcher.exe")
+            n.eq_ignore_ascii_case("neat-launcher.exe")
+                || n.eq_ignore_ascii_case("whiskey-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
                 || n.eq_ignore_ascii_case("vodka-launcher.exe")
         });
@@ -395,11 +398,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the Whiskey executable (whiskey.exe)"
+                "Select the NEAT executable (neat.exe)"
             );
             ensure!(
                 !is_launcher_exe(path),
-                "That is the launcher itself (whiskey-launcher.exe). Select whiskey.exe instead."
+                "That is the launcher itself (neat-launcher.exe). Select neat.exe instead."
             );
         }
         "dataDir" => {
@@ -435,26 +438,118 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
         .larp_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"));
+        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe") || n.eq_ignore_ascii_case("whiskey.exe"));
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("whiskey.exe");
+        let sibling = parent.join("neat.exe");
         if sibling.is_file() {
             paths.larp_exe = sibling;
+            return true;
+        }
+    }
+    if is_legacy_name
+        && let Some(dir) = beside
+    {
+        let beside_neat = dir.join("neat.exe");
+        if beside_neat.is_file() {
+            paths.larp_exe = beside_neat;
             return true;
         }
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_whiskey = dir.join("whiskey.exe");
-        if beside_whiskey.is_file() {
-            paths.larp_exe = beside_whiskey;
-            return true;
+        for name in ["neat.exe", "whiskey.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                paths.larp_exe = candidate;
+                return true;
+            }
         }
     }
     false
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        if !a.as_os_str().is_empty() && norm(a) == norm(b) {
+            return true;
+        }
+    }
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(ca), Ok(cb)) if ca == cb)
+}
+
+fn copy_tree_missing(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).with_context(|| format!("Creating {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("Reading {}", src.display()))? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
+        if ty.is_dir() {
+            copy_tree_missing(&from, &to)?;
+        } else if ty.is_file() && !to.exists() {
+            fs::copy(&from, &to)
+                .with_context(|| format!("Copying {} to {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// First-run read-only copy migration from a legacy `app.whiskey.launcher` (or
+/// `whiskey-launcher`) config directory into `new_base` (`app.neat.launcher`).
+/// Never modifies or deletes anything in `legacy_base`, and keeps existing
+/// multi-GB shader/pipeline cache folders in place to avoid slow duplication.
+pub fn migrate_legacy_base(new_base: &Path, legacy_base: Option<&Path>) -> Result<bool> {
+    if new_base.join("launcher-config.json").is_file() {
+        return Ok(false);
+    }
+    let Some(old_base) = legacy_base.filter(|p| !same_path(p, new_base) && p.join("launcher-config.json").is_file()) else {
+        return Ok(false);
+    };
+    fs::create_dir_all(new_base).with_context(|| format!("Creating {}", new_base.display()))?;
+    let raw = fs::read(old_base.join("launcher-config.json"))
+        .with_context(|| format!("Reading legacy {}", old_base.display()))?;
+    let Ok(mut config) = serde_json::from_slice::<Config>(&raw) else {
+        settings::atomic_write(&new_base.join("launcher-config.json"), &raw)?;
+        return Ok(true);
+    };
+
+    let old_data = old_base.join("data");
+    if same_path(&config.paths.data_dir, old_base) {
+        let _ = copy_tree_missing(&old_base.join("7952987A"), &new_base.join("7952987A"));
+        config.paths.data_dir = new_base.to_path_buf();
+    } else if same_path(&config.paths.data_dir, &old_data) {
+        let _ = copy_tree_missing(&old_data.join("7952987A"), &new_base.join("data").join("7952987A"));
+        config.paths.data_dir = new_base.join("data");
+    }
+
+    let old_cache = old_base.join("cache");
+    if same_path(&config.paths.cache_dir, &old_cache) && !old_cache.is_dir() {
+        config.paths.cache_dir = new_base.join("cache");
+    }
+
+    let mut bytes = serde_json::to_vec_pretty(&config)?;
+    bytes.push(b'\n');
+    settings::atomic_write(&new_base.join("launcher-config.json"), &bytes)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -535,18 +630,66 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_whiskey_exe() {
+    fn migrates_legacy_larp_and_whiskey_exe_to_neat_exe() {
         let dir = tempfile::tempdir().unwrap();
-        let legacy = dir.path().join("larp.exe");
-        let whiskey = dir.path().join("whiskey.exe");
-        fs::write(&legacy, b"old").unwrap();
-        fs::write(&whiskey, b"new").unwrap();
-        let mut paths = Paths {
-            larp_exe: legacy,
-            ..Paths::default()
-        };
-        assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.larp_exe, whiskey);
+        let legacy_larp = dir.path().join("larp.exe");
+        let legacy_whiskey = dir.path().join("whiskey.exe");
+        let neat = dir.path().join("neat.exe");
+        fs::write(&legacy_larp, b"old").unwrap();
+        fs::write(&legacy_whiskey, b"old2").unwrap();
+        fs::write(&neat, b"new").unwrap();
+        for old in [legacy_larp, legacy_whiskey] {
+            let mut paths = Paths {
+                larp_exe: old,
+                ..Paths::default()
+            };
+            assert!(migrate_core_exe(&mut paths, None));
+            assert_eq!(paths.larp_exe, neat);
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_whiskey_base_without_modifying_source() {
+        let root = tempfile::tempdir().unwrap();
+        let old_base = root.path().join("app.whiskey.launcher");
+        let new_base = root.path().join("app.neat.launcher");
+        let old_title = old_base.join("7952987A");
+        let old_cache = old_base.join("cache");
+        fs::create_dir_all(old_title.join("saves")).unwrap();
+        fs::create_dir_all(&old_cache).unwrap();
+        fs::write(old_title.join("settings.ini"), "frame_rate = 60\n").unwrap();
+        fs::write(old_title.join("saves").join("slot1.bin"), b"save-data").unwrap();
+        fs::write(old_cache.join("big.blob"), b"cached").unwrap();
+
+        let mut old_cfg = Config::default();
+        old_cfg.paths.data_dir = old_base.clone();
+        old_cfg.paths.cache_dir = old_cache.clone();
+        old_cfg.launch.console = "series-s".into();
+        old_cfg.save(&old_base).unwrap();
+
+        assert!(migrate_legacy_base(&new_base, Some(&old_base)).unwrap());
+        // Running a second time is a no-op.
+        assert!(!migrate_legacy_base(&new_base, Some(&old_base)).unwrap());
+
+        let migrated = Config::load(&new_base).unwrap();
+        assert_eq!(migrated.launch.console, "series-s");
+        assert_eq!(migrated.paths.data_dir, new_base);
+        // Existing cache dir stays in place instead of duplicating GBs of blobs.
+        assert_eq!(migrated.paths.cache_dir, old_cache);
+        assert_eq!(
+            fs::read_to_string(new_base.join("7952987A").join("settings.ini")).unwrap(),
+            "frame_rate = 60\n"
+        );
+        assert_eq!(
+            fs::read(new_base.join("7952987A").join("saves").join("slot1.bin")).unwrap(),
+            b"save-data"
+        );
+        // Legacy source remains completely untouched (read-only).
+        assert!(old_base.join("launcher-config.json").is_file());
+        assert_eq!(
+            fs::read(old_title.join("saves").join("slot1.bin")).unwrap(),
+            b"save-data"
+        );
     }
 
     #[test]

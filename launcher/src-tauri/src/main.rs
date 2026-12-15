@@ -343,7 +343,7 @@ async fn clear_cache(
     scope: String,
 ) -> Reply<cache::ClearCacheResult> {
     if state.runner.is_active() {
-        return Err("Stop the active Whiskey process before clearing caches.".into());
+        return Err("Stop the active NEAT process before clearing caches.".into());
     }
     let result = async_runtime::spawn_blocking(move || cache::clear(&cache_dir, &scope))
         .await
@@ -395,13 +395,19 @@ fn main() {
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
                 .filter(|dir| dir.join("launcher-config.json").is_file());
-            let base = if let Some(dir) = portable {
-                dir
+            let (base, legacy_base) = if let Some(dir) = portable {
+                (dir, None)
             } else if user_data.is_dir() {
-                user_data.join("whiskey-launcher")
+                (
+                    user_data.join("neat-launcher"),
+                    Some(user_data.join("whiskey-launcher")),
+                )
             } else {
-                app.path().app_config_dir()?
+                let dir = app.path().app_config_dir()?;
+                let legacy = dir.parent().map(|p| p.join("app.whiskey.launcher"));
+                (dir, legacy)
             };
+            let _ = config::migrate_legacy_base(&base, legacy_base.as_deref());
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {

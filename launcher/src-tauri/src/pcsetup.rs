@@ -400,7 +400,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     let title = "NVIDIA shader cache profile";
     let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
     Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for whiskey.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for neat.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -415,7 +415,7 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
-    let title = "GPU used by whiskey.exe";
+    let title = "GPU used by neat.exe";
     Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
@@ -527,7 +527,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Bad,
-            "Missing shader-replace folder next to whiskey.exe. Extract the full whiskey-win64.zip archive (including shader-replace) into one folder.",
+            "Missing shader-replace folder next to neat.exe. Extract the full neat-win64.zip archive (including shader-replace) into one folder.",
         );
     };
     let audit = audit_shader_replace(&dir);
@@ -544,7 +544,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only Whiskey's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only NEAT's shipped shaders remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -559,14 +559,14 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Bad,
-            "The shader-replace folder has no Whiskey shader files. Re-extract shader-replace from whiskey-win64.zip.",
+            "The shader-replace folder has no NEAT shader files. Re-extract shader-replace from neat-win64.zip.",
         );
     }
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} Whiskey shader files, no foreign shader packs).", audit.whiskey_files),
+        format!("Clean ({} NEAT shader files, no foreign shader packs).", audit.whiskey_files),
     )
 }
 
@@ -595,7 +595,7 @@ fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for Whiskey (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for NEAT (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -603,7 +603,7 @@ fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (Whiskey reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (NEAT reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -695,7 +695,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             if !status.success() {
                 bail!("Windows refused the GPU preference.");
             }
-            Ok("whiskey.exe now runs on the High performance GPU.".into())
+            Ok("neat.exe now runs on the High performance GPU.".into())
         }
         "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)
@@ -838,7 +838,7 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let backup = title.join(format!("saves-backup-{stamp}"));
         fs::rename(&to, &backup).with_context(|| format!("Backing up {}", to.display()))?;
-        note = format!(" Your previous Whiskey saves were kept in {}.", backup.display());
+        note = format!(" Your previous NEAT saves were kept in {}.", backup.display());
     }
     let copied = copy_tree(&from, &to).context("Copying the saves")?;
     Ok(format!("Imported {copied} save files.{note}"))

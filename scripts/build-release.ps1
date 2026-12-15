@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (whiskey.exe and whiskey-launcher.exe).
+Builds and packages the portable Windows x64 release (neat.exe and neat-launcher.exe).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
@@ -131,8 +131,8 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\whiskey.exe"
-$launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
+$exe = Join-Path $TargetDir "$targetTriple\release\neat.exe"
+$launcherExe = Join-Path $launcherTargetDir 'release\neat-launcher.exe'
 
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe)) {
@@ -177,7 +177,7 @@ if ($SkipBuild) {
     $stripHome = "--remap-path-prefix=$HOME=build"
     $appFlags = @('-C','target-cpu=x86-64-v3',$stripHome) -join [char]31
 
-    # whiskey.exe: fat LTO and one codegen unit, as the published builds are.
+    # neat.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
         RUSTFLAGS = $null
@@ -199,9 +199,9 @@ if ($SkipBuild) {
         }
     }
     if (-not $updateRepo) { $updateRepo = "clemthohere/whiskey-multithread" }
-    Write-Host "Whiskey release feed is $updateRepo"
+    Write-Host "NEAT release feed is $updateRepo"
 
-    # whiskey-launcher.exe: the web UI, then the Tauri program that embeds it.
+    # neat-launcher.exe: the web UI, then the Tauri program that embeds it.
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs build }
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
@@ -214,8 +214,8 @@ if ($SkipBuild) {
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'whiskey.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'whiskey-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+Assert-BuildId 'neat.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+Assert-BuildId 'neat-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -279,7 +279,7 @@ if ($shadowOd.Length -lt 32 -or $shadowOd.LastWriteTimeUtc -lt (Get-Item (Join-P
     throw "Blackwell shadow shader is incomplete, stale or identical to the optimized shader."
 }
 
-$package = 'whiskey-win64'
+$package = 'neat-win64'
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
@@ -287,7 +287,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('whiskey.exe', 'whiskey-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('neat.exe', 'neat-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
@@ -354,8 +354,8 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'whiskey.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'whiskey-launcher.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'neat.exe')
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'neat-launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -372,7 +372,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('whiskey.exe', 'whiskey-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('neat.exe', 'neat-launcher.exe') + @($copies.Keys) +
         @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName") +
         @($rawFiles | ForEach-Object { "shader-replace/raw/$($_.Name)" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
@@ -392,7 +392,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('whiskey.exe', 'whiskey-launcher.exe')) {
+        foreach ($name in @('neat.exe', 'neat-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }

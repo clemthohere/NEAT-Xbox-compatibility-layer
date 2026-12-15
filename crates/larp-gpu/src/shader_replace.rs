@@ -852,7 +852,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Reinstall by extracting the full whiskey-win64.zip."
+             Using the translation. Reinstall by extracting the full neat-win64.zip."
         );
         false
     });

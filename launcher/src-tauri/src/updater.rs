@@ -17,7 +17,7 @@ use zip::ZipArchive;
 use crate::process;
 
 pub const REPO: &str = env!("WHISKEY_UPDATE_REPO");
-pub const ASSET_NAME: &str = "whiskey-win64.zip";
+pub const ASSET_NAME: &str = "neat-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -166,10 +166,13 @@ fn verified_digest(text: &str, repo: &str, version: &str) -> Result<String> {
     let public_key = include_bytes!("../update-public.der");
     UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key.as_slice())
         .verify(manifest.as_bytes(), &signature)
-        .map_err(|_| anyhow!("Whiskey publisher signature verification failed"))?;
-    ensure!(manifest.starts_with(&format!("# Whiskey {repo} v{version}\n")),
-        "Release source or version does not match the signed manifest");
-    parse_checksum(manifest, ASSET_NAME).context("Missing signed Whiskey ZIP checksum")
+        .map_err(|_| anyhow!("NEAT publisher signature verification failed"))?;
+    ensure!(
+        manifest.starts_with(&format!("# NEAT {repo} v{version}\n"))
+            || manifest.starts_with(&format!("# Whiskey {repo} v{version}\n")),
+        "Release source or version does not match the signed manifest"
+    );
+    parse_checksum(manifest, ASSET_NAME).context("Missing signed NEAT ZIP checksum")
 }
 
 fn signed_checksum(client: &Client, url: &str, version: &str) -> Result<String> {
@@ -204,7 +207,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
         }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("Whiskey-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("NEAT-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -232,7 +235,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Only the fork selected at build time can supply an update.
 pub fn check() -> Result<UpdateInfo> {
-    ensure!(!REPO.is_empty(), "This build has no Whiskey update repository configured.");
+    ensure!(!REPO.is_empty(), "This build has no NEAT update repository configured.");
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let client = http_client(Duration::from_secs(20))?;
     let request = client.get(url)
@@ -241,7 +244,7 @@ pub fn check() -> Result<UpdateInfo> {
     let name = "GitHub";
     let response = request
         .send()
-        .with_context(|| format!("Checking {name} for Whiskey updates"))?;
+        .with_context(|| format!("Checking {name} for NEAT updates"))?;
     // A fork with no release yet: nothing to update to.
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(UpdateInfo {
@@ -285,7 +288,7 @@ pub fn check() -> Result<UpdateInfo> {
     if update_available {
         for (file, entry) in [(ASSET_NAME, asset), (CHECKSUMS_NAME, checksums)] {
             ensure!(entry.is_some_and(|a| release_asset(REPO, &release.tag_name, file, &a.browser_download_url)),
-                "Missing or invalid Whiskey release file {file}");
+                "Missing or invalid NEAT release file {file}");
         }
     }
 
@@ -335,21 +338,21 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing whiskey-win64.zip")?;
+        .context("Release is missing neat-win64.zip")?;
 
     let expected_hash = info.signed_digest.as_deref().context("Missing verified publisher digest")?;
 
     emit_progress(
         app,
         "downloading",
-        format!("Downloading Whiskey v{}â€¦", info.latest_version),
+        format!("Downloading NEAT v{}...", info.latest_version),
         0,
         info.asset_size,
     );
     let mut response = client
         .get(asset_url)
         .send()
-        .context("Downloading whiskey-win64.zip")?;
+        .context("Downloading neat-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -386,7 +389,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading Whiskey v{}â€¦", info.latest_version),
+                format!("Downloading NEAT v{}...", info.latest_version),
                 downloaded,
                 total,
             );
@@ -433,7 +436,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "whiskey.exe" | "whiskey-launcher.exe" | "LICENSE" | "README.md"
+            "neat.exe" | "neat-launcher.exe" | "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -461,7 +464,7 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
 
 // Keep the previous package until the new launcher actually starts.
 // Publish the rollback directory with one rename, before the first live write.
-const JOURNAL: &str = ".whiskey-rollback";
+const JOURNAL: &str = ".neat-rollback";
 #[derive(Serialize, Deserialize)]
 struct Journal {
     launcher_sha: String,
@@ -471,13 +474,13 @@ struct Journal {
 
 fn install_lock(root: &Path) -> Result<File> {
     let file = File::options().read(true).write(true).create(true).truncate(false)
-        .open(root.join(".whiskey-install.lock"))?;
-    file.try_lock().context("Another Whiskey installation is running")?;
+        .open(root.join(".neat-install.lock"))?;
+    file.try_lock().context("Another NEAT installation is running")?;
     Ok(file)
 }
 
 fn plan_rollback(root: &Path, launcher: &[u8], paths: &[PathBuf]) -> Result<()> {
-    let temp = tempfile::Builder::new().prefix(".whiskey-backup-").tempdir_in(root)?;
+    let temp = tempfile::Builder::new().prefix(".neat-backup-").tempdir_in(root)?;
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for path in paths {
@@ -514,7 +517,7 @@ fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
     if !committed {
         for (i, (path, old)) in info.files.iter().enumerate().rev() {
             let checked = allowed_release_entry(path.to_str().context("Invalid update path")?);
-            ensure!(checked.as_ref() == Some(path) && path != Path::new("whiskey-launcher.exe"),
+            ensure!(checked.as_ref() == Some(path) && path != Path::new("neat-launcher.exe"),
                 "Unexpected rollback destination");
             let dest = root.join(path);
             if let Some(expected) = old {
@@ -529,7 +532,7 @@ fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
         }
     }
     // A second interruption during cleanup can only leave an inert temp dir.
-    let retired = tempfile::Builder::new().prefix(".whiskey-done-").tempdir_in(root)?;
+    let retired = tempfile::Builder::new().prefix(".neat-done-").tempdir_in(root)?;
     fs::rename(dir, retired.path().join("completed"))?;
     Ok(())
 }
@@ -539,7 +542,7 @@ pub fn recover_installation() -> Result<()> {
     let root = exe.parent().context("Missing install directory")?;
     if root.join(JOURNAL).try_exists()? {
         let _lock = install_lock(root)?;
-        recover(root, Some(&exe)).context("Restoring an interrupted Whiskey update")?;
+        recover(root, Some(&exe)).context("Restoring an interrupted NEAT update")?;
     }
     Ok(())
 }
@@ -580,15 +583,15 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
 }
 
 /// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns the new `whiskey-launcher.exe` bytes separately so the caller can perform
-/// self-replacement only after every non-launcher file (including `whiskey.exe`) succeeds.
+/// Returns the new `neat-launcher.exe` bytes separately so the caller can perform
+/// self-replacement only after every non-launcher file (including `neat.exe`) succeeds.
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
-    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart Whiskey to recover the previous update");
+    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart NEAT to recover the previous update");
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut remaining = 512 * 1024 * 1024u64;
     let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_whiskey_exe = false;
+    let mut installed_neat_exe = false;
 
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).context("Reading ZIP entry")?;
@@ -615,26 +618,26 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
             rel.display()
         );
         remaining = remaining.checked_sub(bytes.len() as u64)
-            .context("Whiskey archive exceeds the unpacked size limit")?;
-        if rel == Path::new("whiskey-launcher.exe") {
-            ensure!(launcher_bytes.is_none(), "Duplicate Whiskey launcher");
+            .context("NEAT archive exceeds the unpacked size limit")?;
+        if rel == Path::new("neat-launcher.exe") {
+            ensure!(launcher_bytes.is_none(), "Duplicate NEAT launcher");
             launcher_bytes = Some(bytes);
         } else {
-            if rel == Path::new("whiskey.exe") {
-                ensure!(!installed_whiskey_exe && !bytes.is_empty(), "Invalid Whiskey core");
-                installed_whiskey_exe = true;
+            if rel == Path::new("neat.exe") {
+                ensure!(!installed_neat_exe && !bytes.is_empty(), "Invalid NEAT core");
+                installed_neat_exe = true;
             }
             entries.push((rel, bytes));
         }
     }
 
     let launcher = launcher_bytes.filter(|bytes| !bytes.is_empty())
-        .context("Whiskey release is missing the launcher")?;
-    ensure!(installed_whiskey_exe, "Whiskey release is missing the core");
+        .context("NEAT release is missing the launcher")?;
+    ensure!(installed_neat_exe, "NEAT release is missing the core");
 
-    // Replace whiskey.exe first so if an external game process holds a lock we abort cleanly
+    // Replace neat.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("whiskey.exe") { 0 } else { 1 });
+    entries.sort_by_key(|(rel, _)| if rel == Path::new("neat.exe") { 0 } else { 1 });
 
     // Track shipped shader-replace/ files so retired .dxil/.views files left over from
     // older releases are pruned once the new release is written.
@@ -674,20 +677,20 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     Ok(launcher)
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch Whiskey from the latest GitHub Release.
+/// Download, SHA-256 verify, extract, self-replace, and relaunch NEAT from the latest GitHub Release.
 pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
     if !info.update_available {
-        bail!("Whiskey v{} is already up to date", info.current_version);
+        bail!("NEAT v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = current_exe.parent().context("Missing Whiskey install directory")?;
-    let local_core = install_dir.join("whiskey.exe");
-    ensure!(current_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("whiskey-launcher.exe"))
+    let install_dir = current_exe.parent().context("Missing NEAT install directory")?;
+    let local_core = install_dir.join("neat.exe");
+    ensure!(current_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("neat-launcher.exe"))
         && local_core.is_file()
         && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
-        "Keep whiskey-launcher.exe beside whiskey.exe and select that copy before updating.");
+        "Keep neat-launcher.exe beside neat.exe and select that copy before updating.");
 
     let client = http_client(Duration::from_secs(300))?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
@@ -695,7 +698,7 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     emit_progress(
         app,
         "installing",
-        format!("Installing Whiskey v{}â€¦", info.latest_version),
+        format!("Installing NEAT v{}...", info.latest_version),
         0,
         None,
     );
@@ -714,7 +717,7 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     emit_progress(
         app,
         "restarting",
-        format!("Updated to v{} â€” restarting Whiskeyâ€¦", info.latest_version),
+        format!("Updated to v{} — restarting NEAT...", info.latest_version),
         0,
         None,
     );
@@ -742,14 +745,14 @@ mod tests {
         assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
         assert!(verified_digest(&manifest, REPO, "0.0.0").is_err());
         assert!(verified_digest(&manifest, "other/project", CURRENT_VERSION).is_err());
-        let altered = manifest.replace("whiskey-source.zip", "different.zip");
+        let altered = manifest.replace("neat-source.zip", "different.zip");
         assert!(verified_digest(&altered, REPO, CURRENT_VERSION).is_err());
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("launcher-config.json"), "keep").unwrap();
         let launcher = apply_archive(File::open(root.join(ASSET_NAME)).unwrap(), dir.path()).unwrap();
         assert!(launcher.starts_with(b"MZ"));
         assert_eq!(fs::read_to_string(dir.path().join("launcher-config.json")).unwrap(), "keep");
-        assert!(dir.path().join("whiskey.exe").is_file());
+        assert!(dir.path().join("neat.exe").is_file());
     }
 
     #[test]
@@ -772,33 +775,33 @@ mod tests {
     fn live_self_replace_and_relaunch() {
         const NAME: &str = "updater::tests::live_self_replace_and_relaunch";
         let exe = std::env::current_exe().unwrap();
-        if exe.file_name().is_some_and(|n| n == "whiskey-launcher.exe")
-            && exe.parent().unwrap().file_name().is_some_and(|n| n.to_string_lossy().starts_with("whiskey-test-"))
+        if exe.file_name().is_some_and(|n| n == "neat-launcher.exe")
+            && exe.parent().unwrap().file_name().is_some_and(|n| n.to_string_lossy().starts_with("neat-test-"))
         {
             let root = exe.parent().unwrap();
             if root.join(JOURNAL).exists() {
                 recover_installation().unwrap();
                 assert!(!root.join(JOURNAL).exists());
-                assert_eq!(fs::read(root.join("whiskey.exe")).unwrap(), b"new core");
+                assert_eq!(fs::read(root.join("neat.exe")).unwrap(), b"new core");
                 fs::write(root.join("restarted"), b"ok").unwrap();
                 return;
             }
             let mut bytes = fs::read(&exe).unwrap();
             // Harmless PE overlay distinguishes the two process images.
-            bytes.extend_from_slice(b"Whiskey test fixture");
+            bytes.extend_from_slice(b"NEAT test fixture");
             let lock = install_lock(root).unwrap();
-            plan_rollback(root, &bytes, &[PathBuf::from("whiskey.exe")]).unwrap();
-            write_atomic_file(&root.join("whiskey.exe"), b"new core").unwrap();
+            plan_rollback(root, &bytes, &[PathBuf::from("neat.exe")]).unwrap();
+            write_atomic_file(&root.join("neat.exe"), b"new core").unwrap();
             fs::write(root.join(JOURNAL).join("complete"), b"").unwrap();
             self_replace_executable(&exe, &bytes).unwrap();
             drop(lock);
             assert!(process::command(&exe).args(["--exact", NAME]).status().unwrap().success());
             return;
         }
-        let temp = tempfile::Builder::new().prefix("whiskey-test-").tempdir().unwrap();
-        let target = temp.path().join("whiskey-launcher.exe");
+        let temp = tempfile::Builder::new().prefix("neat-test-").tempdir().unwrap();
+        let target = temp.path().join("neat-launcher.exe");
         fs::copy(exe, &target).unwrap();
-        fs::write(temp.path().join("whiskey.exe"), b"old core").unwrap();
+        fs::write(temp.path().join("neat.exe"), b"old core").unwrap();
         assert!(process::command(&target).args(["--exact", NAME]).status().unwrap().success());
         assert_eq!(fs::read(temp.path().join("restarted")).unwrap(), b"ok");
         assert!(append_suffix(&target, ".old").is_file());
@@ -808,12 +811,12 @@ mod tests {
     fn recovery_is_repeatable_and_keeps_the_active_release_coherent() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let core = root.join("whiskey.exe");
-        let launcher = root.join("whiskey-launcher.exe");
+        let core = root.join("neat.exe");
+        let launcher = root.join("neat-launcher.exe");
         let added = root.join("README.md");
         fs::write(&core, b"original").unwrap();
         fs::write(&launcher, b"old launcher").unwrap();
-        let paths = vec![PathBuf::from("whiskey.exe"), PathBuf::from("README.md")];
+        let paths = vec![PathBuf::from("neat.exe"), PathBuf::from("README.md")];
         plan_rollback(root, b"next", &paths).unwrap();
         fs::write(&core, b"incomplete").unwrap();
         fs::write(&added, b"partial").unwrap();
@@ -835,11 +838,11 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  whiskey-win64.zip\n");
+        let text = format!("# release sums\n{hash}  neat-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/whiskey-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/neat-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  whiskey-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum("badhash  neat-win64.zip", ASSET_NAME), None);
     }
 
     #[test]
@@ -855,9 +858,9 @@ mod tests {
             let f = File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = SimpleFileOptions::default();
-            zw.start_file("whiskey.exe", opts).unwrap();
-            zw.write_all(b"NEW-WHISKEY-CORE").unwrap();
-            zw.start_file("whiskey-launcher.exe", opts).unwrap();
+            zw.start_file("neat.exe", opts).unwrap();
+            zw.write_all(b"NEW-NEAT-CORE").unwrap();
+            zw.start_file("neat-launcher.exe", opts).unwrap();
             zw.write_all(b"NEW-LAUNCHER").unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
@@ -872,7 +875,7 @@ mod tests {
 
         let launcher = apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
         assert_eq!(launcher.as_slice(), b"NEW-LAUNCHER");
-        assert_eq!(fs::read(dir.path().join("whiskey.exe")).unwrap(), b"NEW-WHISKEY-CORE");
+        assert_eq!(fs::read(dir.path().join("neat.exe")).unwrap(), b"NEW-NEAT-CORE");
         assert_eq!(
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
@@ -884,13 +887,14 @@ mod tests {
 
     #[test]
     fn pinned_release_requires_our_repository_tag_and_asset() {
-        let url = "https://github.com/example/whiskey/releases/download/v1.2.3/whiskey-win64.zip";
-        assert!(release_asset("example/whiskey", "v1.2.3", ASSET_NAME, url));
-        assert!(!release_asset("other/whiskey", "v1.2.3", ASSET_NAME, url));
-        assert!(!release_asset("example/whiskey", "v1.2.4", ASSET_NAME, url));
-        assert!(!release_asset("example/whiskey", "v1.2.3", CHECKSUMS_NAME, url));
+        let url = "https://github.com/example/neat/releases/download/v1.2.3/neat-win64.zip";
+        assert!(release_asset("example/neat", "v1.2.3", ASSET_NAME, url));
+        assert!(!release_asset("other/neat", "v1.2.3", ASSET_NAME, url));
+        assert!(!release_asset("example/neat", "v1.2.4", ASSET_NAME, url));
+        assert!(!release_asset("example/neat", "v1.2.3", CHECKSUMS_NAME, url));
         assert!(allowed_release_entry("vodka.exe").is_none());
         assert!(allowed_release_entry("larp.exe").is_none());
+        assert!(allowed_release_entry("whiskey.exe").is_none());
         assert!(allowed_release_entry("scripts/.. /settings.ini").is_none());
         assert!(allowed_release_entry("scripts/asset:stream").is_none());
     }
