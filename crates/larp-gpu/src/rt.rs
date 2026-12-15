@@ -125,9 +125,9 @@ fn pool_bytes() -> u64 {
     mb << 20
 }
 
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
-/// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
-const POOL_MB: u64 = 512;
+/// [`pool_bytes`] by default. Each triangle stores one 4-byte packed unit geometric normal
+/// (`oct16x2`, 9x smaller than raw 36-byte vertex positions; 64 MiB holds ~16M triangles).
+const POOL_MB: u64 = 64;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -367,10 +367,11 @@ const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
 /// an array before anything reads it, so a chunk mapped anew holds nothing that is read.
 ///
 /// A copy: dword 0 the geometries G, dwords 1 to G the first triangle of each geometry, dword
-/// G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, its three vertices' float3 in
-/// the order of its indices, after the geometry's Transform3x4 (the bottom level's space). An
-/// array: one dword an instance, in the top level's instance order: the pool offset of the
-/// copy of the bottom level the instance names, or [`NONE`].
+/// G + 1 the triangles; from byte 4 (G + 2) 4 bytes a triangle: one `uint` holding the signed
+/// 16-bit octahedral unit geometric normal (`[-32767, +32767]` per component) in the bottom
+/// level's space after `Transform3x4`, or `0x80008000` for degenerate triangles. An array: one
+/// dword an instance, in the top level's instance order: the pool offset of the copy of the
+/// bottom level the instance names, or [`NONE`].
 pub(crate) struct Range {
     at: u64,
     len: u64,
@@ -533,10 +534,10 @@ fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     }
 }
 
-/// The bytes of a copy of `geometries`, with their triangles.
+/// The bytes of a copy of `geometries`, with their triangles (4 bytes per triangle: packed normal).
 fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
     let triangles: u64 = geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
-    (4 * (geometries.len() as u64 + 2) + 36 * triangles, triangles)
+    (4 * (geometries.len() as u64 + 2) + 4 * triangles, triangles)
 }
 
 /// Positions' counts ([`POS`]): copies written (and of them in their own range again), their
@@ -6010,10 +6011,27 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 p0 = placed(vertex(idx.x), r0, r1, r2);
         float3 p1 = placed(vertex(idx.y), r0, r1, r2);
         float3 p2 = placed(vertex(idx.z), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+        float3 e1 = p1 - p0;
+        float3 e2 = p2 - p0;
+        float d1 = dot(e1, e1);
+        float d2 = dot(e2, e2);
+        uint packed = 0x80008000u;
+        if (d1 > 0.0 && d2 > 0.0) {
+            float3 c = cross(e1 * rsqrt(d1), e2 * rsqrt(d2));
+            float len2 = dot(c, c);
+            if (len2 > 0.0 && len2 < 3.4e38) {
+                float3 n = c * rsqrt(len2);
+                float inv_l1 = 1.0 / (abs(n.x) + abs(n.y) + abs(n.z));
+                float2 o = n.xy * inv_l1;
+                if (n.z < 0.0) {
+                    float2 s = float2(o.x >= 0.0 ? 1.0 : -1.0, o.y >= 0.0 ? 1.0 : -1.0);
+                    o = (1.0 - abs(o.yx)) * s;
+                }
+                int2 q = clamp(int2(round(o * 32767.0)), -32767, 32767);
+                packed = (uint(q.x) & 0xFFFFu) | ((uint(q.y) & 0xFFFFu) << 16u);
+            }
+        }
+        outb.Store(area + 4u * (first + t), packed);
     }
 }
 ";
@@ -7445,7 +7463,8 @@ mod meshlet_bounds_tests {
             assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
         }
 
-        // TRIANGLES reads the index and vertex streams through aliased root SRVs.
+        // TRIANGLES reads the index and vertex streams through aliased root SRVs
+        // and emits 4-byte oct16x2 packed unit geometric normals (or 0x80008000 for degenerate).
         // The two triangles alternate halfword alignment. Poison the unused fourth
         // component and include an out-of-range index (clamped to the last vertex).
         use super::{TRIANGLES, TRIANGLES_ROOT};
@@ -7455,6 +7474,7 @@ mod meshlet_bounds_tests {
                 let mut input = [0xa5u8; 96];
                 let mut expected = vec![1, 0, 2];
                 let order = if index_size == 0 { [0, 1, 2, 3, 4, 5] } else { [6, 4, 5, 4, 65535, 6] };
+                let mut verts = [[0.0f32; 3]; 6];
                 for (i, index) in order.into_iter().enumerate() {
                     let at = ibias + i * index_size;
                     input[at..at + index_size].copy_from_slice(&u32::to_le_bytes(index)[..index_size]);
@@ -7464,8 +7484,11 @@ mod meshlet_bounds_tests {
                         let offset = vbias + 8 * v + 2 * axis;
                         let component = if on { one } else { 0 };
                         input[offset..offset + 2].copy_from_slice(&component.to_le_bytes());
-                        expected.push(if on { 1.0f32.to_bits() } else { 0 });
+                        verts[i][axis] = if on { 1.0 } else { 0.0 };
                     }
+                }
+                for tri in verts.chunks_exact(3) {
+                    expected.push(super::triangles_shader_tests::pack_oct_normal(tri[0], tri[1], tri[2]));
                 }
                 let constants = [
                     2, 0, 0, 1, format, 8, 8, vbias as u32, index_size as u32, ibias as u32, 0, 0, 64, 0, 0, 0,
@@ -7479,6 +7502,96 @@ mod meshlet_bounds_tests {
 #[cfg(test)]
 mod triangles_shader_tests {
     use super::*;
+
+    pub(super) fn pack_oct_normal(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> u32 {
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let e1 = sub(p1, p0);
+        let e2 = sub(p2, p0);
+        let (d1, d2) = (dot(e1, e1), dot(e2, e2));
+        if !(d1 > 0.0 && d2 > 0.0) {
+            return 0x8000_8000;
+        }
+        let (s1, s2) = (d1.sqrt().recip(), d2.sqrt().recip());
+        let u1 = [e1[0] * s1, e1[1] * s1, e1[2] * s1];
+        let u2 = [e2[0] * s2, e2[1] * s2, e2[2] * s2];
+        let c = [u1[1] * u2[2] - u1[2] * u2[1], u1[2] * u2[0] - u1[0] * u2[2], u1[0] * u2[1] - u1[1] * u2[0]];
+        let len2 = dot(c, c);
+        if !(len2 > 0.0 && len2 < 3.4e38) {
+            return 0x8000_8000;
+        }
+        let inv = len2.sqrt().recip();
+        let n = [c[0] * inv, c[1] * inv, c[2] * inv];
+        let inv_l1 = (n[0].abs() + n[1].abs() + n[2].abs()).recip();
+        let (mut ox, mut oy) = (n[0] * inv_l1, n[1] * inv_l1);
+        if n[2] < 0.0 {
+            let (sx, sy) = (if ox >= 0.0 { 1.0 } else { -1.0 }, if oy >= 0.0 { 1.0 } else { -1.0 });
+            (ox, oy) = ((1.0 - oy.abs()) * sx, (1.0 - ox.abs()) * sy);
+        }
+        let qx = (ox * 32767.0).round_ties_even().clamp(-32767.0, 32767.0) as i32;
+        let qy = (oy * 32767.0).round_ties_even().clamp(-32767.0, 32767.0) as i32;
+        ((qx as u32) & 0xFFFF) | (((qy as u32) & 0xFFFF) << 16)
+    }
+
+    fn unpack_oct_normal(packed: u32) -> [f32; 3] {
+        if packed == 0x8000_8000 {
+            return [0.0; 3];
+        }
+        let sx = ((packed << 16) as i32) >> 16;
+        let sy = (packed as i32) >> 16;
+        let (ox, oy) = (sx as f32 / 32767.0, sy as f32 / 32767.0);
+        let nz = 1.0 - ox.abs() - oy.abs();
+        let (nx, ny) = if nz < 0.0 {
+            let (ax, ay) = (if ox >= 0.0 { 1.0 } else { -1.0 }, if oy >= 0.0 { 1.0 } else { -1.0 });
+            ((1.0 - oy.abs()) * ax, (1.0 - ox.abs()) * ay)
+        } else {
+            (ox, oy)
+        };
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        [nx / len, ny / len, nz / len]
+    }
+
+    #[test]
+    fn packed_normal_round_trips_all_octants_and_degenerate() {
+        assert_eq!(pack_oct_normal([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [2.0, 2.0, 3.0]), 0x8000_8000);
+        assert_eq!(unpack_oct_normal(0x8000_8000), [0.0; 3]);
+        let samples = [
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.2, -0.3, 0.5], [1.5, 0.4, 0.1], [-0.4, 1.1, 1.9]),
+            ([0.2, -0.3, 0.5], [-0.4, 1.1, 1.9], [1.5, 0.4, 0.1]),
+            ([0.0, 0.0, 0.0], [1.0, 0.5, -0.7], [-0.3, -1.2, -0.4]),
+        ];
+        for (p0, p1, p2) in samples {
+            let packed = pack_oct_normal(p0, p1, p2);
+            assert_ne!(packed, 0x8000_8000);
+            let u = unpack_oct_normal(packed);
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let c = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+            let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+            let dot = (c[0] * u[0] + c[1] * u[1] + c[2] * u[2]) / len;
+            assert!(dot > 0.999_999, "normal dot={dot} for {p0:?}/{p1:?}/{p2:?}");
+        }
+    }
+
+    #[test]
+    fn copy_len_uses_four_bytes_per_triangle() {
+        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexCount: 30,
+                    IndexCount: 30,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x1000, StrideInBytes: 12 },
+                    ..Default::default()
+                },
+            },
+        };
+        assert_eq!(copy_len(&[geom]), (4 * 3 + 4 * 10, 10));
+    }
 
     #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {

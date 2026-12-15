@@ -202,10 +202,11 @@ A view declared with `positions` adds to the interface:
   pool offset of the copy of the instance's bottom level, or `0xFFFFFFFF` (none: no host structure, or its copy
   refused for want of room);
 - `u254 space1`, the pool (one for all views). A copy: dword 0 the geometries G, dwords 1 to G the first triangle
-  of each geometry, dword G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, for primitive p of
-  geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's
-  indices, after the geometry's Transform3x4 (the bottom level's space, as `ObjectToWorld3x4` takes it). The
-  vertices are decoded as D3D12 reads the build's format (a two-component format's z 0);
+  of each geometry, dword G + 1 the triangles; from byte 4 (G + 2) 4 bytes a triangle, for primitive p of
+  geometry g at `4 (G + 2) + 4 (first[g] + p)`: one `uint` holding the signed 16-bit octahedral unit geometric
+  normal (`[-32767, +32767]` per component, `0x80008000` for degenerate triangles) in the bottom level's space
+  after the geometry's Transform3x4 (`rt_normal.hlsli`). The vertices are decoded as D3D12 reads the build's
+  format (a two-component format's z 0);
 - `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
