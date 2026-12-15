@@ -1,3 +1,10 @@
+// Raw lamp shadows (raw_lamps.hlsli), with LAMP_RAW: every lane stores its own pixel at once, as the program
+// does where the tile's radius is 0, so the atlas the lighting reads holds each pixel's own ray for Ray Reconstruction
+// to clean; the taps and the eight reads are left out. The barrier is outside the test, so every thread still meets it.
+// Without LAMP_RAW the program is as before.
+#ifndef LAMP_RAW
+#define LAMP_RAW 0
+#endif
 // b1eb5db361c10621, compute (64 x 1 x 1). Offsets are the console program's.
 //
 // What it does, as its reads and writes show it. A group is one console wave of 64 lanes. It takes s7 + (v0 >> 3),
@@ -404,7 +411,7 @@ void comp_main()
     bool _920 = _917 == 0.0f;
     float _923 = (_920 || (_918 == 0.0f)) ? 0.0f : _919;
     uint _924 = asuint(_923);
-    bool _925 = 0u == _913;
+    bool _925 = (LAMP_RAW != 0) || (0u == _913);
     bool _927 = _297 && (_319 && _925);
     uint _928 = _927 ? _423 : _323;
     float _930 = asfloat(_928);

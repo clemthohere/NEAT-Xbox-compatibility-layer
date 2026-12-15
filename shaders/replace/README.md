@@ -259,14 +259,20 @@ converted by hand, as `6d7fe7745ab9c6d8`'s was.
 
 ## Compiling
 
-The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations
-and `.interface` files there (`apps/larp/build.rs`, which says when a file is compiled and with which
-dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
-refuses a source changed since the build. One file by hand, into a folder of one's own:
+The program's build compiles this folder into `target/shader-replace/` and copies the sidecar files (`.views`,
+`.interface`, `.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`) beside each `.dxil` (`apps/larp/build.rs`, which says when a
+file is compiled and with which dxc and flags), so `cargo build` of the program is enough and a file that fails
+fails the build. A launch refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
 reflection stripped). A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
+
+The folder `raw` holds the raw versions of the sun's and the lamps' shadow programs, one `<hash>.compute.hlsl`
+each (5 sun, 6 lamp), for DLSS Ray Reconstruction (`crates/larp-gpu/src/raw_shadows.rs`). They compile into
+`target/shader-replace/raw/`, and while Ray Reconstruction upscales they run in place of the programs of their
+names here, with what is bound for those (their `.views` and `.interface` serve both), while redundant sun and
+lamp blur/dilate passes are skipped before binding.
 
 ## What the log says
 
@@ -283,6 +289,10 @@ log line.
   file`, with that interface, before `shader replaced`, for a program that does not translate.
 - `shader replacement refused: it binds <binding>, which the host does not declare` at the program's first
   use, or `it declares structure view k at ..., the translation at ...`: the translation runs instead.
+- `raw shadows: <mode>` at startup (`LARP_RAW_SHADOWS`), followed by `sun shadows:` and `lamp shadows:` when
+  loading `shader-replace/raw/` (or warning if any raw file is missing/unusable), on each switch between
+  `raw, Ray Reconstruction cleans them` and `as before` (first ten, then every hundredth), and if a raw
+  pipeline fails to compile (`never raw in this run, a program for that is not usable`).
 - Diagnostics report: in `host ray tracing, query programs per frame`, per program
   with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
   to the empty one, and its dispatches dropped before the host side was ready.
