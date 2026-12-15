@@ -90,7 +90,7 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             gi_ultra_range: "medium".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 0,
             lazy_pipelines: false,
             perf_overlay: false,
             ultrawide: false,
@@ -468,7 +468,7 @@ mod tests {
         assert!(config.launch.close_on_launch);
         assert!(config.launch.ultimate_edition);
         assert!(config.launch.vice_city_pack);
-        assert_eq!(config.launch.subrender_workers, 8);
+        assert_eq!(config.launch.subrender_workers, 0);
         assert!(config.launch.async_compute);
         assert!(config.launch.weather_fix);
         assert!(config.launch.district_logos);
@@ -477,8 +477,8 @@ mod tests {
             config.launch.subrender_workers = n;
             assert_eq!(config.validate().is_ok(), matches!(n, 0 | 5..=8));
         }
-        let existing: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":0,"console":"series-s"}}"#).unwrap();
-        assert_eq!(existing.launch.subrender_workers, 0);
+        let existing: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":8,"console":"series-s"}}"#).unwrap();
+        assert_eq!(existing.launch.subrender_workers, 8);
         assert_eq!(existing.launch.console, "series-s");
     }
 
