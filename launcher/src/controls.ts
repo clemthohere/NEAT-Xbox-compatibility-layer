@@ -169,6 +169,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'rainFix',
+    label: 'Rain Fix (Experimental)',
+    description: 'Restores missing rainfall during free roam on build 1.0.2.1 while keeping mission and cutscene weather untouched. Off by default.',
+    control: 'toggle',
+  },
+  {
     key: 'districtLogos',
     label: 'District Logos Every Entry',
     description: 'Shows a district\'s logo each time you enter a different district, not only when you first discover it. Discovery and saves are unchanged. On by default.',
@@ -192,17 +198,6 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Dynamic keeps 5 recording workers with async compute and requests up to 8 when it is off. Fixed choices above 5 disable game async compute.',
     control: 'select',
     choices: [['0', 'Dynamic (5 / 8)'], ...pairChoices('5', '6', '7', '8')],
-  },
-  {
-    key: 'giUltraRange',
-    label: 'Ultra GI Reflection Range',
-    description: 'Roughness range for RT reflections when Global Illumination Quality is set to Ultra (applies on next launch). Medium (0.75–1.0) is the safe default; Wide (0.90–1.0) and Max (0.95–1.0) keep RT reflections active on rougher surfaces.',
-    control: 'select',
-    choices: [
-      ['medium', 'Medium (0.75–1.0 · Default)'],
-      ['wide', 'Wide (0.90–1.0)'],
-      ['max', 'Max (0.95–1.0)'],
-    ],
   },
   {
     key: 'giUltraRange',
@@ -382,9 +377,9 @@ export const keybindGroups: KeybindGroupMeta[] = [
     title: 'Menus & D-Pad',
     actions: [
       { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: 'Opens the game pause menu and map.' },
-      { key: 'View', label: 'Change Camera', pad: 'View', description: 'Cycles camera distance and first-person view.' },
+      { key: 'View', label: 'Map / View', pad: 'View', description: 'Sends the View button to open the map. Hold D-Pad Down and press Space for Quick Navigation camera cycling; press F7 for first-person view.' },
       { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
-      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character wheel / radar zoom.' },
+      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Hold for Quick Navigation. Press Space while holding to cycle cameras.' },
       { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
       { key: 'DpadRight', label: 'Interact / D-Pad Right', pad: 'D-Right', description: 'Context interact, partner menu, and headlights fallback (E or Right).' },
     ],
@@ -446,10 +441,12 @@ export const upscalingTabFields: string[] = [
   'frame_generator',
   'useMfgUnlocker',
   'reflex',
+  'frame_warp',
+  'frame_warp_reach',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'districtLogos']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'rainFix', 'districtLogos']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -484,6 +481,9 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); Intel XeSS runs at 2× on NVIDIA GPUs.',
   scaling_mode: "The game's own render size as a part of the output size; while DLSS or XeSS upscales, its size is used instead.",
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
+  frame_warp: 'Experimental Reflex 2 Frame Warp. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (Runtimes), and an active upscaler. Works without Frame Generation or with DLSS Frame Generation; unsupported with XeSS Frame Generation. Off by default.',
+  frame_warp_reach: 'Limits how far Reflex 2 Frame Warp can rotate each frame (1.0°–4.0°). Default 1.9° matches the NGX single-pass gather kernel; higher values may cause edge artifacts.',
+  neural_rendering_scale: 'At 25%, DLSS 5 processes fewer pixels for higher FPS, though lighting and fine detail may look softer. Display resolution stays the same.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
   depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
@@ -544,6 +544,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On', matches: ['default', 'on'] },
     { value: 'boost', label: 'Boost' },
   ],
+  frame_warp: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
   texture_detail: [
     { value: 'full', label: 'Full', matches: ['default', 'full'] },
     { value: '1 level down', label: '−1 Level' },
@@ -599,6 +603,7 @@ export const runtimeHighlights: Record<string, string> = {
   sdl: 'Window & Input',
   dlss: 'RTX Upscaling',
   'dlss-rr': 'RTX Ray Reconstruction',
+  'dlss-latewarp': 'RTX Reflex 2 Frame Warp',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',

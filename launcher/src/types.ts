@@ -40,6 +40,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  rainFix: boolean
   districtLogos: boolean
   dsTriggers: boolean
   dsTriggerStrength: string

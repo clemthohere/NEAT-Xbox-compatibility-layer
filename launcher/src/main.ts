@@ -380,6 +380,17 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
     if (gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
+  if (key === 'frame_warp') {
+    if (up === 'off') return { disabled: true, offHint: 'Requires an active upscaler.' }
+    if (!fgOff && gen === 'xess') {
+      return { disabled: true, offHint: 'Unsupported with XeSS Frame Generation. Switch Frame Generator to DLSS or turn Frame Generation off.' }
+    }
+  }
+  if (key === 'frame_warp_reach') {
+    if (settingValue('frame_warp') !== 'on') {
+      return { disabled: true, offHint: 'Turn on Reflex 2 Frame Warp above to adjust reach.' }
+    }
+  }
   return { disabled: false }
 }
 
@@ -1266,6 +1277,7 @@ function requiredRuntimeIds(): string[] {
 
   if (usesDlss) ids.push('dlss')
   if (usesDlss && settingValue('ray_reconstruction') === 'on') ids.push('dlss-rr')
+  if (isNvidiaGpu() && settingValue('frame_warp') === 'on') ids.push('dlss-latewarp')
   if (usesDlss && config.launch.dlssInt8 !== 'off') ids.push('dlss-int8')
   if (up === 'xess' || (fgActive && gen === 'xess')) ids.push('xess')
   if (fgActive && gen !== 'xess') {
@@ -1768,7 +1780,7 @@ function renderUpscalingCallout(): string {
       </div>`
   }
 
-  const missingReq = missingRequiredPackages().filter(p => ['dlss', 'dlss-rr', 'dlss-int8', 'xess', 'streamline', 'mfg'].includes(p.id))
+  const missingReq = missingRequiredPackages().filter(p => ['dlss', 'dlss-rr', 'dlss-latewarp', 'dlss-int8', 'xess', 'streamline', 'mfg'].includes(p.id))
   const needsInstall = missingReq.length > 0
   return `
     <div class="callout" role="note">
@@ -1798,6 +1810,7 @@ function renderDlssRuntimeCallouts(): string {
   const features = [
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
+    { enabled: isNvidiaGpu() && settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'NVIDIA Reflex 2 Frame Warp' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
   ]
   const unavailable = !config.paths.larpExe

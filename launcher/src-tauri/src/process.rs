@@ -469,6 +469,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
+    if launch.rain_fix {
+        child.env("LARP_RAIN_FIX", "1");
+    }
     if launch.gi_ultra_range != "medium" {
         child.env("LARP_GI_ULTRA_RANGE", &launch.gi_ultra_range);
     }
