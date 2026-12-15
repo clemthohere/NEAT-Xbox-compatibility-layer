@@ -1190,6 +1190,12 @@ select:disabled {
 }
 
 /* the quick settings and the MFG card share one two-column grid */
+.loadout-links {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
 .loadout #quick-graphics-body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1579,6 +1585,13 @@ select:disabled {
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
+}
+
+.quality-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 4px;
 }
 
 .underline-tab:hover {

@@ -22,6 +22,7 @@ import {
   postfxFields,
   worldFields,
   promptStyleOptions,
+  qualityGroupShortLabels,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
@@ -167,7 +168,7 @@ let autoScroll = true
 let search = ''
 let onlyModified = false
 let settingsTab: SettingsTab = 'graphics'
-let untestedOpen = false
+let qualityGroupFilter = 'all'
 let paletteOpen = false
 let tokensOpen = false
 let colorSaveTimer: number | undefined
@@ -1408,9 +1409,14 @@ function renderPlay(): string {
       <section class="loadout glass" aria-label="Launch settings">
         <div class="loadout-head">
           <h2 class="section-title">Launch settings</h2>
-          <button type="button" class="link-btn" data-jump-settings="graphics">
-            <span>All settings</span>${icons.arrowRight}
-          </button>
+          <div class="loadout-links">
+            <button type="button" class="link-btn quiet" data-jump-settings="quality">
+              <span>Graphics quality</span>
+            </button>
+            <button type="button" class="link-btn" data-jump-settings="graphics">
+              <span>All settings</span>${icons.arrowRight}
+            </button>
+          </div>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>
@@ -2274,18 +2280,20 @@ function countModifiedKeys(keys: string[]): number {
 
 function settingsModifiedCounts(): Record<SettingsTab | 'total', number> {
   const graphics = countModifiedKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+  const qualityKeys = [...definitions.values()].filter(d => d.advanced).map(d => d.key)
+  const quality = countModifiedKeys(qualityKeys)
   const upscaling = countModifiedKeys(upscalingTabFields)
   const keybinds = countModifiedKeys(dualsenseFields)
   const game = countModifiedKeys(gameTabLaunchFields)
-  const untestedKeys = [...definitions.values()].filter(d => d.advanced).map(d => d.key)
-  const advanced = countModifiedKeys([...advancedEngineFields, ...advancedOverrideFields, ...untestedKeys])
+  const advanced = countModifiedKeys([...advancedEngineFields, ...advancedOverrideFields])
   return {
     graphics,
+    quality,
     upscaling,
     keybinds,
     game,
     advanced,
-    total: graphics + upscaling + keybinds + game + advanced,
+    total: graphics + quality + upscaling + keybinds + game + advanced,
   }
 }
 
@@ -2365,34 +2373,22 @@ function renderFilteredSettingsView(): string {
     )
     .join('')
 
-  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
-  let untestedCount = 0
-  const untestedGroupsHtml = advancedGroups
-    .map(group => {
-      const defs = advancedDefs.filter(
-        def =>
-          advancedGroup(def) === group &&
-          matches(def.key, 'untested engine graphics advanced', group, def.key, def.label, def.description, ...def.choices),
-      )
-      if (!defs.length) return ''
-      untestedCount += defs.length
-      return `<div class="adv-group-title">${esc(group)} · ${defs.length}</div>
-        <div class="flat-rows inset">${defs.map(renderTitleSettingRow).join('')}</div>`
-    })
-    .join('')
-
-  if (untestedGroupsHtml) {
+  const qualityDefs = [...definitions.values()].filter(def => def.advanced)
+  for (const group of advancedGroups) {
+    const defs = qualityDefs.filter(
+      def =>
+        advancedGroup(def) === group &&
+        matches(def.key, 'quality engine graphics', group, def.key, def.label, def.description, ...def.choices),
+    )
+    if (!defs.length) continue
     sections += `
-      <details class="card adv-disclosure" id="advanced-disclosure" open>
-        <summary>
-          <span class="card-head-left">
-            <span class="card-title">Untested Title Graphics</span>
-            <span class="card-subtitle">${untestedCount} matching raw engine setting${untestedCount === 1 ? '' : 's'}</span>
-          </span>
-          <span class="chevron">${icons.chevron}</span>
-        </summary>
-        ${untestedGroupsHtml}
-      </details>`
+      <div class="adv-section">
+        <div class="search-section-head">
+          <h3 class="adv-section-title">${esc(group)} · ${defs.length}</h3>
+          <button type="button" class="link-btn quiet" data-jump-settings-tab="quality">Open tab</button>
+        </div>
+        <div class="flat-rows">${defs.map(renderTitleSettingRow).join('')}</div>
+      </div>`
   }
 
   if (!sections) {
@@ -2426,6 +2422,47 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">World &amp; Performance</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
       </div>`
+    return
+  }
+
+  if (settingsTab === 'quality') {
+    const qualityDefs = [...definitions.values()].filter(def => def.advanced)
+    const grouped = advancedGroups
+      .map(group => ({
+        group,
+        short: qualityGroupShortLabels[group] ?? group,
+        defs: qualityDefs.filter(def => advancedGroup(def) === group),
+      }))
+      .filter(entry => entry.defs.length > 0)
+
+    const pillsHtml = [
+      `<button type="button" class="filter-pill" data-quality-group="all" aria-pressed="${qualityGroupFilter === 'all'}">
+        <span>All</span><span class="filter-pill-count">${qualityDefs.length}</span>
+      </button>`,
+      ...grouped.map(
+        ({ group, short, defs }) =>
+          `<button type="button" class="filter-pill" data-quality-group="${esc(group)}" aria-pressed="${qualityGroupFilter === group}">
+            <span>${esc(short)}</span><span class="filter-pill-count">${defs.length}</span>
+          </button>`,
+      ),
+    ].join('')
+
+    const visibleGroups =
+      qualityGroupFilter === 'all' ? grouped : grouped.filter(entry => entry.group === qualityGroupFilter)
+
+    const sectionsHtml = visibleGroups
+      .map(
+        ({ group, defs }) => `
+          <div class="adv-section">
+            <h3 class="adv-section-title">${esc(group)} · ${defs.length}</h3>
+            <div class="flat-rows">${defs.map(renderTitleSettingRow).join('')}</div>
+          </div>`,
+      )
+      .join('')
+
+    host.innerHTML = `
+      <div class="pill-bar quality-pills" role="group" aria-label="Quality categories">${pillsHtml}</div>
+      ${sectionsHtml}`
     return
   }
 
@@ -2472,21 +2509,9 @@ function drawSettingsTabContent(): void {
     return
   }
 
-  // Advanced tab: Engine Tuning + Overrides + Untested engine fields
+  // Advanced tab: Engine Tuning + Overrides
   const engineHtml = advancedEngineFields.map(renderFieldByKey).join('')
   const overridesHtml = advancedOverrideFields.map(renderFieldByKey).join('') + renderPathSettingRow('shaderReplace')
-
-  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
-  let untestedCount = 0
-  const untestedGroupsHtml = advancedGroups
-    .map(group => {
-      const defs = advancedDefs.filter(def => advancedGroup(def) === group)
-      if (!defs.length) return ''
-      untestedCount += defs.length
-      return `<div class="adv-group-title">${esc(group)} · ${defs.length}</div>
-        <div class="flat-rows inset">${defs.map(renderTitleSettingRow).join('')}</div>`
-    })
-    .join('')
 
   host.innerHTML = `
     <div class="adv-section">
@@ -2496,17 +2521,7 @@ function drawSettingsTabContent(): void {
     <div class="adv-section">
       <h3 class="adv-section-title">Overrides &amp; Entitlements</h3>
       <div class="flat-rows">${overridesHtml}</div>
-    </div>
-    <details class="card adv-disclosure" id="advanced-disclosure"${untestedOpen ? ' open' : ''}>
-      <summary>
-        <span class="card-head-left">
-          <span class="card-title">Untested Title Graphics</span>
-          <span class="card-subtitle">${untestedCount} raw engine settings · host effect untested</span>
-        </span>
-        <span class="chevron">${icons.chevron}</span>
-      </summary>
-      ${untestedGroupsHtml}
-    </details>`
+    </div>`
 }
 
 function renderSettings(): string {
@@ -3530,18 +3545,16 @@ async function resetActiveSettingsTab(): Promise<void> {
   if (settingsTab === 'graphics') {
     tabLabel = 'Graphics'
     launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+  } else if (settingsTab === 'quality') {
+    tabLabel = 'Quality'
+    launchChanged = resetKeys([...definitions.values()].filter(d => d.advanced).map(d => d.key))
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     // the sharpener choice is no longer shown, but a reset still puts it back to its default
     launchChanged = resetKeys([...upscalingTabFields, 'upscaler_sharpener'])
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
-    const allAdv = [
-      ...advancedEngineFields,
-      ...advancedOverrideFields,
-      ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
-    ]
-    launchChanged = resetKeys(allAdv)
+    launchChanged = resetKeys([...advancedEngineFields, ...advancedOverrideFields])
   }
 
   drawSettingsTabContent()
@@ -4281,6 +4294,11 @@ function wireEvents(): void {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
           setLaunchOptionValue(key as keyof LaunchOptions, defVal)
         }
+      } else if (button.dataset.qualityGroup) {
+        qualityGroupFilter = button.dataset.qualityGroup
+        drawSettingsTabContent()
+        const canvas = el('canvas')
+        if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.logFilter) {
         logFilter = button.dataset.logFilter as LogFilter
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-log-filter]')) {
@@ -4353,7 +4371,6 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement
 
     if (target.id === 'setting-search') {
-      if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
       drawSettingsTabContent()
     } else if (target.id === 'console-search') {
@@ -4406,8 +4423,6 @@ function wireEvents(): void {
       const target = event.target as HTMLElement
       if (target.id === 'palette-tokens-disclosure') {
         tokensOpen = (target as HTMLDetailsElement).open
-      } else if (target.id === 'advanced-disclosure') {
-        untestedOpen = (target as HTMLDetailsElement).open
       } else if (target.id === 'kb-look-disclosure') {
         lookKeysOpen = (target as HTMLDetailsElement).open
       }

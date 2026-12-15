@@ -282,6 +282,7 @@ export const launchFields: LaunchFieldMeta[] = [
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
+  { id: 'quality', label: 'Quality' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
   { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
@@ -579,6 +580,14 @@ export const advancedGroups = [
   'LOD & Streaming',
   'World, Vehicles & Peds',
 ]
+
+export const qualityGroupShortLabels: Record<string, string> = {
+  'Shadows & Ray Tracing': 'Shadows & RT',
+  'Lighting & Global Illumination': 'Lighting & GI',
+  'Water & Reflections': 'Water & Reflections',
+  'LOD & Streaming': 'LOD & Streaming',
+  'World, Vehicles & Peds': 'World & Misc',
+}
 
 export const runtimeHighlights: Record<string, string> = {
   agility: 'Core D3D12',
