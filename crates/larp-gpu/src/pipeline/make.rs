@@ -3000,6 +3000,36 @@ struct WorkerPlan {
     spawn: usize,
 }
 
+/// Offline `prepare-pipelines` sizing (no game loaded, blobs written and
+/// immediately released, DXIL shed every 30 s): reserves 2 GiB for Windows
+/// and uses 512 MiB per worker instead of the 1.5 GiB in-game allowance.
+/// `BulkLimit` still throttles live if free RAM or commit dips below 2 GiB.
+const OFFLINE_RESERVE: u64 = 2 << 30;
+const OFFLINE_PHYS_PER_WORKER: u64 = 1 << 29;
+
+fn offline_worker_plan(
+    logical: usize,
+    asked: Option<usize>,
+    amd: bool,
+    avail_phys: Option<u64>,
+) -> WorkerPlan {
+    let n = if let Some(n) = asked {
+        n
+    } else {
+        let mut cpu_cap = (logical * 3 / 4).clamp(4, 24);
+        if amd {
+            cpu_cap = cpu_cap.min(8);
+        }
+        let ram_cap = match avail_phys {
+            Some(avail) => usize::try_from(avail.saturating_sub(OFFLINE_RESERVE) / OFFLINE_PHYS_PER_WORKER)
+                .unwrap_or(usize::MAX),
+            None => cpu_cap.min(8),
+        };
+        ram_cap.min(cpu_cap).max(THROTTLED_WORKERS)
+    };
+    WorkerPlan { steady: n, initial: n, spawn: n }
+}
+
 fn worker_plan(
     logical: usize,
     ram_gib: Option<u64>,
@@ -3042,9 +3072,14 @@ fn worker_count() -> WorkerPlan {
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let offline = OFFLINE.load(Ordering::Relaxed);
+    let plan = if offline {
+        offline_worker_plan(logical, asked, larp_shader::emit::host_is_amd(), avail_phys)
+    } else {
+        worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover)
+    };
     tracing::info!(
-        workers = plan.steady, while_held = plan.initial, logical,
+        workers = plan.steady, while_held = plan.initial, logical, offline,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
@@ -4235,6 +4270,33 @@ mod tests {
         }
         let amd = worker_plan(32, Some(128), None, true, Some(6 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
+    }
+
+    #[test]
+    fn offline_worker_plan_scales_beyond_in_game_ram_cap() {
+        // 16 GB / 32-thread PC with ~8.2 GiB free -> 12 workers offline (vs 5 in-game).
+        assert_eq!(
+            offline_worker_plan(32, None, false, Some(8 * GIB + (200 << 20))),
+            WorkerPlan { steady: 12, initial: 12, spawn: 12 }
+        );
+        // 32 GB / 32-thread PC with 20 GiB free -> 24 workers.
+        assert_eq!(
+            offline_worker_plan(32, None, false, Some(20 * GIB)),
+            WorkerPlan { steady: 24, initial: 24, spawn: 24 }
+        );
+        // Tight RAM floors at THROTTLED_WORKERS (2); explicit override and AMD cap apply.
+        assert_eq!(
+            offline_worker_plan(32, None, false, Some(2 * GIB)),
+            WorkerPlan { steady: 2, initial: 2, spawn: 2 }
+        );
+        assert_eq!(
+            offline_worker_plan(32, None, true, Some(20 * GIB)),
+            WorkerPlan { steady: 8, initial: 8, spawn: 8 }
+        );
+        assert_eq!(
+            offline_worker_plan(32, Some(16), false, Some(2 * GIB)),
+            WorkerPlan { steady: 16, initial: 16, spawn: 16 }
+        );
     }
 
     #[test]
