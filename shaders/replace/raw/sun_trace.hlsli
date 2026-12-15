@@ -206,7 +206,9 @@ void sun_block_of(SunView v, uint group, uint lane)
             }
             if (turn == 0u)
             {
-                wave_movable = WaveActiveAnyTrue(mine && movable);
+                // Non-short-circuiting bitwise uint ops: DXC -HV 2021 -O3 sinks @dx.op.waveAnyTrue
+                // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
+                wave_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
             }
 
             uint ray_count = (turn == 0u) ? 1u : (1u + extra_rays);
@@ -234,9 +236,10 @@ void sun_block_of(SunView v, uint group, uint lane)
 #if !SUN_AWAY_ALONE
                 if (r_idx == 0u)
                 {
-                    bool opens = (turn == 0u)
-                        ? WaveActiveAnyTrue(mine && !layer && trace_me)
-                        : WaveActiveAnyTrue(mine && (layer ? sun_faces(s, r) : trace_me));
+                    uint open_lane = (turn == 0u)
+                        ? (uint(mine) & uint(!layer) & uint(trace_me))
+                        : (uint(mine) & uint(layer ? sun_faces(s, r) : trace_me));
+                    bool opens = WaveActiveAnyTrue(open_lane != 0u);
                     trace_me = mine && (layer || opens);
                 }
 #endif
@@ -253,16 +256,19 @@ void sun_block_of(SunView v, uint group, uint lane)
                 {
                     // Pass 0 wave vote: detect edge disagreement and moving casters.
                     wave_hit_moved = WaveActiveAnyTrue(hit_m);
-                    bool opened = WaveActiveAnyTrue(mine && !layer && first_faces && !swapped);
-                    bool unlit = mine && !first_faces && (swapped || !opened);
-                    disagree = WaveActiveAnyTrue(mine && reached) && WaveActiveAnyTrue(mine && (!reached || unlit));
+                    bool opened = WaveActiveAnyTrue((uint(mine) & uint(!layer) & uint(first_faces) & uint(!swapped)) != 0u);
+                    bool unlit = (uint(mine) & uint(!first_faces) & (uint(swapped) | uint(!opened))) != 0u;
+                    bool any_reached = WaveActiveAnyTrue((uint(mine) & uint(reached)) != 0u);
+                    bool any_unlit = WaveActiveAnyTrue((uint(mine) & (uint(!reached) | uint(unlit))) != 0u);
+                    disagree = (uint(any_reached) & uint(any_unlit)) != 0u;
                     bool moving_edge = disagree && (tile_moving || wave_hit_moved || wave_movable);
                     extra_rays = moving_edge ? 3u : 0u;
                     ray_count = 1u + extra_rays;
                 }
             }
 
-            wave_hit_moved = wave_hit_moved || WaveActiveAnyTrue(hit_m);
+            bool turn_hit_moved = WaveActiveAnyTrue(hit_m);
+            wave_hit_moved = (uint(wave_hit_moved) | uint(turn_hit_moved)) != 0u;
 
             if (mine)
             {
@@ -353,8 +359,10 @@ void sun_block_of(SunView v, uint group, uint lane)
 
     // The block's info texel, dilated next frame by b261b29557774953 (bits 1=moving, 5=all-lit, 7=all-dark).
     bool any = WaveActiveAnyTrue(surf0);
-    bool dark = WaveActiveAnyTrue((surf0 && (vis0 < 1.0f)) || (surf1 && (vis1 < 1.0f)));
-    bool light = WaveActiveAnyTrue((surf0 && (vis0 > 0.0f)) || (surf1 && (vis1 > 0.0f)));
+    uint dark_lane = (uint(surf0) & uint(vis0 < 1.0f)) | (uint(surf1) & uint(vis1 < 1.0f));
+    uint light_lane = (uint(surf0) & uint(vis0 > 0.0f)) | (uint(surf1) & uint(vis1 > 0.0f));
+    bool dark = WaveActiveAnyTrue(dark_lane != 0u);
+    bool light = WaveActiveAnyTrue(light_lane != 0u);
     if (WaveIsFirstLane())
     {
         uint bits = (any && !dark) ? 32u : ((any && !light) ? 128u : 0u);

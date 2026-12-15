@@ -806,7 +806,9 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
     old_flag = WaveReadLaneFirst(old_flag);
     bool tile_moving = ((WaveReadLaneFirst(neigh_flags) & 2u) != 0u) || l.light_moved || v.global_reset;
 
-    if (!WaveActiveAnyTrue(in0 || in1))
+    // Non-short-circuiting bitwise uint ops: DXC -HV 2021 -O3 sinks @dx.op.waveAnyTrue
+    // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
+    if (!WaveActiveAnyTrue((uint(in0) | uint(in1)) != 0u))
     {
         if (WaveIsFirstLane())
         {
@@ -866,8 +868,8 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
                 {
                     wave_hit_moved = WaveActiveAnyTrue(hit_m);
                     float v0_probe = mine ? (reached ? 1.0f : 0.0f) : vis0;
-                    bool any_lit0 = WaveActiveAnyTrue(in0 && (v0_probe > 0.5f));
-                    bool any_dark0 = WaveActiveAnyTrue(in0 && (v0_probe < 0.5f));
+                    bool any_lit0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe > 0.5f)) != 0u);
+                    bool any_dark0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe < 0.5f)) != 0u);
                     if (any_lit0 && any_dark0 && (tile_moving || wave_hit_moved))
                     {
                         extra_rays = 3u;
@@ -876,7 +878,8 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
                 }
             }
 
-            wave_hit_moved = wave_hit_moved || WaveActiveAnyTrue(hit_m);
+            bool turn_hit_moved = WaveActiveAnyTrue(hit_m);
+            wave_hit_moved = (uint(wave_hit_moved) | uint(turn_hit_moved)) != 0u;
             if (mine)
             {
                 vis = (ray_count > 1u) ? (sum * (1.0f / float(ray_count))) : sum;
@@ -897,10 +900,11 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
                 bool match = (surf1 == other_surf) && (!surf1 || (0.1f > abs((-other_d) * inv1 + 1.0f)));
                 similar = similar || match;
             }
-            bool any_lit0 = WaveActiveAnyTrue(in0 && (vis0 > 0.0f));
-            bool any_dark0 = WaveActiveAnyTrue(in0 && (vis0 < 1.0f));
-            bool disagree = any_lit0 && any_dark0;
-            bool need_pass1 = disagree || WaveActiveAnyTrue(in1 && !similar);
+            bool any_lit0 = WaveActiveAnyTrue((uint(in0) & uint(vis0 > 0.0f)) != 0u);
+            bool any_dark0 = WaveActiveAnyTrue((uint(in0) & uint(vis0 < 1.0f)) != 0u);
+            bool disagree = (uint(any_lit0) & uint(any_dark0)) != 0u;
+            bool any_dissimilar1 = WaveActiveAnyTrue((uint(in1) & uint(!similar)) != 0u);
+            bool need_pass1 = (uint(disagree) | uint(any_dissimilar1)) != 0u;
             if (!need_pass1)
             {
                 break;
@@ -922,7 +926,7 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
 
     if (!did_pass1)
     {
-        bool any_lit0 = WaveActiveAnyTrue(in0 && (vis0 > 0.0f));
+        bool any_lit0 = WaveActiveAnyTrue((uint(in0) & uint(vis0 > 0.0f)) != 0u);
         if (WaveIsFirstLane())
         {
             uint prev_vt = lamp_prev_value_fast(v, l, !moving_reset, tile);
@@ -932,8 +936,10 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
         return;
     }
 
-    bool any_lit = WaveActiveAnyTrue((in0 && (vis0 > 0.0f)) || (in1 && (vis1 > 0.0f)));
-    bool any_dark = WaveActiveAnyTrue((in0 && (vis0 < 1.0f)) || (in1 && (vis1 < 1.0f)));
+    uint lit_lane = (uint(in0) & uint(vis0 > 0.0f)) | (uint(in1) & uint(vis1 > 0.0f));
+    uint dark_lane = (uint(in0) & uint(vis0 < 1.0f)) | (uint(in1) & uint(vis1 < 1.0f));
+    bool any_lit = WaveActiveAnyTrue(lit_lane != 0u);
+    bool any_dark = WaveActiveAnyTrue(dark_lane != 0u);
     if (!(any_lit && any_dark))
     {
         if (WaveIsFirstLane())
