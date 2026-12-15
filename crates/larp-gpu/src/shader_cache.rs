@@ -128,7 +128,45 @@ pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
 /// Translates `container` through the disk shader cache using the exact same
 /// cache key as `larp run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
-    host_shader(container)
+    let hex = blake3::hash(container).to_hex();
+    if replacement_abi(container, &hex[..16], None) {
+        host_shader_unpromoted(container)
+    } else {
+        host_shader(container)
+    }
+}
+
+/// Replacement code expects the original unpromoted bindings. A stripped
+/// program keeps the translated code and its ordinary ABI in both paths.
+pub(crate) fn replacement_abi(container: &[u8], hash: &str, stage: Option<&str>) -> bool {
+    use_replacement_abi(
+        stage,
+        |stage| crate::shader_replace::has(hash, stage),
+        || {
+            let c = larp_shader::Container::parse(container).ok()?;
+            let programs = larp_shader::native_programs(c.part(larp_shader::FourCC::DXIL)?.data).ok()?;
+            programs.iter().find_map(|p| crate::shader_replace::stage_name(p.stage))
+        },
+        || postfx_strips(container).any(),
+    )
+}
+
+fn use_replacement_abi(
+    stage: Option<&str>,
+    has: impl Fn(&str) -> bool,
+    discover: impl FnOnce() -> Option<&'static str>,
+    stripped: impl FnOnce() -> bool,
+) -> bool {
+    // Offline discovery has no stage. Decode native programs only for
+    // candidate hashes, then verify the actual stage just as gameplay does.
+    let stage = stage.or_else(|| {
+        if ["vertex", "pixel", "compute", "mesh"].into_iter().any(&has) {
+            discover()
+        } else {
+            None
+        }
+    });
+    stage.is_some_and(has) && !stripped()
 }
 
 /// Shaders found in the disk cache and newly translated during this process.
@@ -305,7 +343,18 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, translate)
+    translation(container, Variant::Base, translate)
+}
+
+/// Stock-interface translation (`LARP_PROMOTE_CBVS`, `LARP_PROMOTE_SRVS`, and
+/// `LARP_PACKED_SHIFTS` disabled) cached separately for hand-written HLSL
+/// replacements and 64-DWORD root-signature fallback pipelines.
+pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, Variant::BaseUnpromoted, translate)
 }
 
 /// `LARP_SHADER_SPECIALIZE`: the translation [`host_shader`] makes of
@@ -328,37 +377,45 @@ pub(crate) fn host_shader_assuming(
     .map_err(|e| e.to_string())
 }
 
-/// Stock-interface translation (`LARP_PROMOTE_CBVS`, `LARP_PROMOTE_SRVS`, and
-/// `LARP_PACKED_SHIFTS` disabled) cached separately for hand-written HLSL
-/// replacements, so offline `prepare-shaders` caches never conflict with
-/// replacement `b0`/`t252`/`t253` bindings.
-pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
-    };
-    translation_with_id(container, "shader-replace-base.dxil", translate)
-}
-
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, translate)
+    translation(container, Variant::Quad, translate)
 }
 
-fn variant_id(quad: bool) -> &'static str {
-    if quad {
-        "shader-quad-mask.dxil"
-    } else {
-        "shader.dxil"
+/// Retain the per-pixel coverage test even when promotions were the
+/// reason the masked graphics pipeline exceeded the device root limit.
+/// Never share cache entries with the normal or promoted mask variants.
+pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, Variant::QuadUnpromoted, translate)
+}
+
+#[derive(Clone, Copy)]
+enum Variant {
+    Base,
+    Quad,
+    BaseUnpromoted,
+    QuadUnpromoted,
+}
+
+fn variant_id(variant: Variant) -> &'static str {
+    match variant {
+        Variant::Base => "shader.dxil",
+        Variant::Quad => "shader-quad-mask.dxil",
+        Variant::BaseUnpromoted => "shader-replace-base.dxil",
+        Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
     }
 }
 
-fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
+fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
     cache_key(
-        variant_id(quad),
+        variant_id(variant),
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
@@ -370,30 +427,23 @@ fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
+    cached_dxil_variant(container, quad, false)
 }
 
-/// Retain the per-pixel coverage test even when promotions were the
-/// reason the masked graphics pipeline exceeded the device root limit.
-/// Never share cache entries with the normal or promoted mask variants.
-pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
-    translation_with_id(container, "shader-quad-mask-lean.dxil", |c| {
-        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
-            .map_err(|e| e.to_string())
-    })
+/// Variant-aware persistence probe (promoted vs unpromoted fallback).
+pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Vec<u8>> {
+    let variant = match (quad, unpromoted) {
+        (false, false) => Variant::Base,
+        (true, false) => Variant::Quad,
+        (false, true) => Variant::BaseUnpromoted,
+        (true, true) => Variant::QuadUnpromoted,
+    };
+    CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
 }
 
 fn translation(
     container: &[u8],
-    quad: bool,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    translation_with_id(container, variant_id(quad), translate)
-}
-
-fn translation_with_id(
-    container: &[u8],
-    id: &'static str,
+    variant: Variant,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -402,20 +452,11 @@ fn translation_with_id(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || {
-            cache_key(
-                id,
-                build(),
-                larp_shader::emit::host_uses_wave32(),
-                larp_shader::emit::differs_by_diagnostics(container),
-                &postfx_key(larp_shader::emit::rules_for(container), strips),
-                container,
-            )
-        },
+        || translation_key(container, variant, strips),
         translate,
     );
     if strips.any() {
-        stripped(container, id, strips, &out);
+        stripped(container, variant_id(variant), strips, &out);
     }
     out
 }
@@ -979,6 +1020,22 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn preparation_and_live_translation_choose_the_same_binding_abi() {
+        for actual in ["vertex", "pixel", "compute", "mesh"] {
+            for replacement in [None, Some(actual), Some("compute")] {
+                for stripped in [false, true] {
+                    let has = |stage: &str| replacement == Some(stage);
+                    let live = use_replacement_abi(Some(actual), has, || unreachable!(), || stripped);
+                    let offline = use_replacement_abi(None, has, || Some(actual), || stripped);
+                    assert_eq!(live, replacement == Some(actual) && !stripped);
+                    assert_eq!(offline, live);
+                }
+            }
+        }
+        assert!(!use_replacement_abi(None, |_| false, || unreachable!(), || unreachable!()));
+    }
+
     /// A shader with every kind of promoted binding the cache keeps.
     fn promoted_shader() -> HostShader {
         HostShader {
@@ -1076,7 +1133,7 @@ mod tests {
         }
 
         fn key() -> CacheKey {
-            cache_key(variant_id(false), &[3; 32], true, false, &[7; 32], b"container")
+            cache_key(variant_id(Variant::Base), &[3; 32], true, false, &[7; 32], b"container")
         }
 
         fn failures(&self) -> u64 {
@@ -1152,8 +1209,8 @@ mod tests {
         assert!(!fixture.path.exists());
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
-        let normal = variant_id(false);
-        let quad = variant_id(true);
+        let normal = variant_id(Variant::Base);
+        let quad = variant_id(Variant::Quad);
         let stripped = postfx_key([7; 32], Strips { dof: true, ..Strips::default() });
         for (id, wave, diagnostics, rules) in [
             (quad, true, false, [7; 32]),
@@ -1196,7 +1253,7 @@ mod tests {
         let cache = &fixture.cache;
         // A loop barrier can require pairing even when no rule by hash applies.
         let key = |build, wave32| {
-            cache_key(variant_id(false), &[build; 32], wave32, false, &[0; 32], b"container")
+            cache_key(variant_id(Variant::Base), &[build; 32], wave32, false, &[0; 32], b"container")
         };
         let previous = || key(1, true);
         let wave64 = || key(2, false);
@@ -1249,7 +1306,7 @@ mod tests {
         let fixture = Fixture::new("swapped");
         let cache = &fixture.cache;
         let disk = cache.disk.get().unwrap();
-        let quad = || cache_key(variant_id(true), &[3; 32], true, false, &[7; 32], b"container");
+        let quad = || cache_key(variant_id(Variant::Quad), &[3; 32], true, false, &[7; 32], b"container");
         let mut masked = shader();
         masked.dxil[0] ^= 1;
         let base_bytes = encode(&Fixture::key(), &shader());

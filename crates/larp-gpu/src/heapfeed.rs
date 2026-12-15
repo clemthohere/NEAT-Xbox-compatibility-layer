@@ -2140,9 +2140,8 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
 }
 
-/// Whether title memory `[at, at + len)` intersects the card's own GPU-written
-/// ranges ([`cards_own`], frame heaps 4 & 5), or `cards_own` has not yet been
-/// registered by the first frame-heap flip (conservatively returns `true`).
+/// Frame heaps 4 and 5 are GPU-written. Until the first flip publishes their
+/// ranges, a nonempty read must use the card's copy of the fed heap.
 pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
     if len == 0 {
         return false;
@@ -2150,17 +2149,17 @@ pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
     if !CARDS_OWN_ANY.load(Ordering::Acquire) {
         return true;
     }
-    let from = at as usize;
-    let to = from.saturating_add(len as usize);
-    cards_own_mine(|own| {
-        let Some(ranges) = own else {
-            return true;
-        };
-        if ranges.is_empty() {
-            return true;
-        }
-        ranges.iter().any(|&(a, b)| a < to && b > from)
-    })
+    cards_own_mine(|own| touches_card_ranges(at, len, own.unwrap_or_default()))
+}
+
+fn touches_card_ranges(at: u64, len: u64, ranges: &[(usize, usize)]) -> bool {
+    let (Ok(from), Ok(len)) = (usize::try_from(at), usize::try_from(len)) else {
+        return true;
+    };
+    let Some(to) = from.checked_add(len) else {
+        return true;
+    };
+    ranges.is_empty() || ranges.iter().any(|&(a, b)| a < to && b > from)
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -4264,6 +4263,26 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_reads_before_the_first_flip_are_conservative_except_for_empty_reads() {
+        assert!(!touches_cards_own(u64::MAX, 0));
+        assert!(touches_cards_own(100, 4));
+        assert!(touches_card_ranges(100, 4, &[]));
+    }
+
+    #[test]
+    fn card_reads_use_half_open_ranges_and_reject_overflow() {
+        let ranges = &[(100, 200), (300, 400)];
+        assert!(!touches_card_ranges(220, 16, ranges));
+        assert!(!touches_card_ranges(96, 4, ranges));
+        assert!(!touches_card_ranges(200, 4, ranges));
+        assert!(touches_card_ranges(96, 5, ranges));
+        assert!(touches_card_ranges(199, 4, ranges));
+        assert!(touches_card_ranges(320, 16, ranges));
+        assert!(touches_card_ranges(u64::MAX - 1, 2, ranges));
+        assert!(touches_card_ranges(u64::MAX, 1, ranges));
+    }
 
     #[test]
     fn mapped_first_fill_tracks_submissions_before_heap_publication() {

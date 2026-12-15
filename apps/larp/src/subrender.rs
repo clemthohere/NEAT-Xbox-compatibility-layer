@@ -281,24 +281,47 @@ mod tests {
 
     #[test]
     fn asked_with_respects_auto_and_explicit_async_compute() {
+        // 16 frame threads: VODKA's default is 8 here, Whiskey's was `most` (8).
         // `auto` chooses 5 (None) when async compute is active, 8 when disabled or one-queue.
-        assert_eq!(asked_with(8, Some("auto"), None, None), None);
-        assert_eq!(asked_with(8, Some("auto"), Some("1"), None), None);
-        assert_eq!(asked_with(8, Some("auto"), Some("0"), None), Some(8));
-        assert_eq!(asked_with(8, Some("auto"), Some("off"), None), Some(8));
-        assert_eq!(asked_with(8, Some("auto"), Some("1"), Some("1")), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), None, None, 16), None);
+        assert_eq!(asked_with(8, Some("auto"), Some("1"), None, 16), None);
+        assert_eq!(asked_with(8, Some("auto"), Some("0"), None, 16), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), Some("off"), None, 16), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), Some("1"), Some("1"), 16), Some(8));
         // Unset workers honors explicit LARP_ASYNC_COMPUTE=1 by keeping 5 workers,
-        // and preserves legacy default 8 when async_compute is unset or off.
-        assert_eq!(asked_with(8, None, Some("1"), None), None);
-        assert_eq!(asked_with(8, None, Some("true"), None), None);
-        assert_eq!(asked_with(8, None, Some("1"), Some("1")), Some(8));
-        assert_eq!(asked_with(8, None, None, None), Some(8));
-        assert_eq!(asked_with(8, None, Some("0"), None), Some(8));
+        // and preserves the default when async_compute is unset or off.
+        assert_eq!(asked_with(8, None, Some("1"), None, 16), None);
+        assert_eq!(asked_with(8, None, Some("true"), None, 16), None);
+        assert_eq!(asked_with(8, None, Some("1"), Some("1"), 16), Some(8));
+        assert_eq!(asked_with(8, None, None, None, 16), Some(8));
+        assert_eq!(asked_with(8, None, Some("0"), None, 16), Some(8));
         // Explicit worker counts always take precedence.
-        assert_eq!(asked_with(8, Some("5"), Some("0"), None), None);
-        assert_eq!(asked_with(8, Some("6"), Some("1"), None), Some(6));
-        assert_eq!(asked_with(8, Some("8"), Some("1"), None), Some(8));
-        assert_eq!(asked_with(8, Some("12"), None, None), Some(8));
+        assert_eq!(asked_with(8, Some("5"), Some("0"), None, 16), None);
+        assert_eq!(asked_with(8, Some("6"), Some("1"), None, 16), Some(6));
+        assert_eq!(asked_with(8, Some("8"), Some("1"), None, 16), Some(8));
+        assert_eq!(asked_with(8, Some("12"), None, None, 16), Some(8));
+    }
+
+    #[test]
+    fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
+        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
+        assert_eq!(default_workers(8, 8), Some(6));
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 32), Some(8));
+        assert_eq!(default_workers(5, 16), None);
+
+        // Explicit LARP_SUBRENDER_WORKERS always overrides the default scaling;
+        // `auto` and a bad value fall back to it.
+        assert_eq!(asked_with(8, Some("8"), None, None, 12), Some(8));
+        assert_eq!(asked_with(8, Some("7"), None, None, 12), Some(7));
+        assert_eq!(asked_with(8, Some("5"), None, None, 16), None);
+        assert_eq!(asked_with(8, Some("4"), None, None, 16), None);
+        assert_eq!(asked_with(8, Some("12"), None, None, 12), Some(8));
+        assert_eq!(asked_with(8, Some("bad"), None, None, 12), Some(6));
+        assert_eq!(asked_with(8, Some("auto"), Some("0"), None, 12), Some(6));
+        assert_eq!(asked_with(8, None, None, None, 12), Some(6));
     }
 }
 
@@ -774,8 +797,24 @@ fn async_compute_active(async_compute_env: Option<&str>, one_queue_env: Option<&
     !env_truthy(one_queue_env) && !env_falsy(async_compute_env)
 }
 
+/// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset (VODKA 0.7.3).
+///
+/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
+/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
+/// 6 physical cores with 8 recording threads alongside 6 deferred-list
+/// translators and trims added-slot thunk/setter-replay work from 3 threads
+/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
+/// switch remains unchanged unless the user explicitly asks for `5`.
+fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+}
+
 /// Pure worker-count resolver (`None` keeps the title's built-in 5 workers and
-/// preserves its native async compute queue).
+/// preserves its native async compute queue). Unset, `auto` with async compute
+/// off, or not a number: [`default_workers`] for `logical_frame_threads`.
 ///
 /// Static PE analysis of `game_scarlett_master.exe` proves why >5 workers
 /// cannot run alongside the title's async compute queue without rewriting 473
@@ -790,6 +829,7 @@ fn asked_with(
     workers: Option<&str>,
     async_compute_env: Option<&str>,
     one_queue_env: Option<&str>,
+    logical_frame_threads: usize,
 ) -> Option<usize> {
     let Some(raw) = workers else {
         if env_truthy(async_compute_env) && !env_truthy(one_queue_env) {
@@ -799,7 +839,7 @@ fn asked_with(
             );
             return None;
         }
-        return (most > BUILT).then_some(most);
+        return default_workers(most, logical_frame_threads);
     };
     let text = raw.trim();
     if text.eq_ignore_ascii_case("auto") {
@@ -809,7 +849,7 @@ fn asked_with(
             );
             return None;
         }
-        return (most > BUILT).then_some(most);
+        return default_workers(most, logical_frame_threads);
     }
     match text.parse::<usize>() {
         Ok(n) if n <= BUILT => {
@@ -824,20 +864,24 @@ fn asked_with(
         }
         Ok(n) => Some(n),
         Err(_) => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}, or auto); using {most}");
-            (most > BUILT).then_some(most)
+            let fallback = default_workers(most, logical_frame_threads);
+            let shown = fallback.unwrap_or(BUILT);
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}, or auto); using {shown}");
+            fallback
         }
     }
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for (`5..=8` or `auto`), else `most`
+/// `LARP_SUBRENDER_WORKERS` asks for (`5..=8` or `auto`), else
+/// [`default_workers`] for the effective title/frame processor pool
 /// (or `5` when `LARP_ASYNC_COMPUTE=1` is explicitly set).
 fn asked(most: usize) -> Option<usize> {
     let workers = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
     let one_q = std::env::var("LARP_ONE_QUEUE").ok();
-    let chosen = asked_with(most, workers.as_deref(), async_env.as_deref(), one_q.as_deref());
+    let logical = larp_hle::modules::placement::effective_frame_threads();
+    let chosen = asked_with(most, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), logical);
     if let Some(n) = chosen
         && async_compute_active(async_env.as_deref(), one_q.as_deref())
     {
