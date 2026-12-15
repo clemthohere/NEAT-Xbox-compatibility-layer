@@ -367,7 +367,7 @@ bool sun_on_layer(SunView v, uint flags, uint2 pixel, float depth)
 
 // A pixel's surface. `flags` is the tile's word of the list, `layer` as sun_on_layer() says.
 // Returns true if the pixel is strictly back-facing opaque (`away = true`, no ray needed).
-bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool layer, float reject_disc, out SunPixel s, out bool movable)
+bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool layer, out SunPixel s, out bool movable)
 {
     s = (SunPixel)0;
     movable = false;
@@ -381,7 +381,7 @@ bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool laye
 #if SUN_AWAY_ALONE
     // Strictly back-facing opaque pixels have N.L < -max_disc across the entire sun disc and back == 0:
     // lighting multiplies by max(N.L, 0) = 0, so skip all remaining G-buffer loads and ray setup.
-    if (!layer && !has_thin_back && (kind != 29u) && (dot(normal, v.sun.to_sun) < -reject_disc))
+    if (!layer && !has_thin_back && (kind != 29u) && (dot(normal, v.sun.to_sun) < -v.max_disc))
     {
         return true;
     }
@@ -522,7 +522,7 @@ struct SunRay
     float facing;  // the cosine between the direction and the surface's normal
 };
 
-SunRay sun_aim(SunView v, SunPixel s, float disc, uint slice, uint2 shift)
+SunRay sun_aim(SunView v, SunPixel s, uint slice, uint2 shift)
 {
     uint2 q = (s.pixel + shift) & 127u;
     Buffer<float4> texels = ResourceDescriptorHeap[v.noise_slot];
@@ -536,7 +536,7 @@ SunRay sun_aim(SunView v, SunPixel s, float disc, uint slice, uint2 shift)
     float turn = wide ? (0.785398185253143310546875f * (b * (1.0f / a))) : ((a * (1.0f / b)) * (-0.785398185253143310546875f) + 1.57079637050628662109375f);
     float2 ring;
     sincos(turn, ring.y, ring.x);
-    float2 e = disc * ((wide ? a : b) * ring);
+    float2 e = s.disc * ((wide ? a : b) * ring);
 
     SunRay r;
     r.direction = (v.sun.axis_cos * e.x + v.sun.axis_sin * e.y) + v.sun.to_sun * sqrt(max(0.0f, 1.0f - dot(e, e)));
@@ -590,18 +590,16 @@ bool sun_commits_fast(SunView v, uint record, uint instance, float3 at, SamplerS
 struct SunReach
 {
     bool lit;
-    bool hit_proxy;
     bool hit_moved;
 };
 
-// Whether the ray reaches the sun, plus hit metadata (coarse foliage/far proxy and moving blocker).
+// Whether the ray reaches the sun, plus hit metadata (moving blocker).
 // Three legs at most: what is near; on from a close back face of a kind that a ray passes (bit 13 of its record);
 // then what is far. One query object and one loop for the three, so there is one alpha test in the program.
 SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
 {
     SunReach res;
     res.lit = false;
-    res.hit_proxy = false;
     res.hit_moved = false;
     if (!isfinite(s.tmin) || !all(isfinite(r.origin)) || !all(isfinite(r.direction)))
     {
@@ -634,7 +632,6 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
         {
             if (leg == 2u)
             {
-                res.hit_proxy = true;
                 break;
             }
             float t = q.CommittedRayT();
@@ -648,7 +645,6 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
                 continue;
             }
             bool is_class3 = (rec0 & 23u) == 3u;
-            res.hit_proxy = is_class3;
             if (!is_class3 && (sun_load_fast(v.records_slot, v.records_shift, rec + 8u) == v.world_frame_id))
             {
                 uint rec4 = sun_load_fast(v.records_slot, v.records_shift, rec + 4u);

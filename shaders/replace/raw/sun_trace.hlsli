@@ -32,9 +32,9 @@
 // - the word image (the pass table's +384, R16_UINT): packed final lighting words directly (0x0f00..0x0fff, count=15,
 //   sqrt-encoded visibility via sun_pack), so the downstream raw blurs can be skipped.
 // - the tile's info texel (the pass table's +352, R8, one per 8 x 8): 32 where every word of the block is lit, 128 where
-//   every one is dark, else 0; plus bit 1 (2u) when a ray hit a moving caster and bit 4 (16u) when a ray hit a class 3 /
-//   far proxy caster. Next frame's info dilate (b261b29557774953) spreads these bits so this shader can boost rays on
-//   moving and coarse-proxy shadow edges, while the classifier (9991e29feaa26e3e) reads 32/128 to choose tile rate.
+//   every one is dark, else 0; plus bit 1 (2u) when a ray hit a moving caster. Next frame's info dilate (b261b29557774953)
+//   spreads bit 1 so this shader can boost rays on moving shadow edges, while the classifier (9991e29feaa26e3e) reads 32/128
+//   to choose tile rate.
 // - not the radius map (+320): only the console's blur reads it, through the blur dilate (7f2808ba4a8ce8ad), and the raw
 //   blurs of this folder do not blur; the clear pass left 0 in it.
 //
@@ -117,11 +117,10 @@ void sun_block_of(SunView v, uint group, uint lane)
         return;
     }
 
-    // Read incoming dilated tile info once per 8 x 8 block (bit 1 = moving caster, bit 4 = coarse proxy caster).
+    // Read incoming dilated tile info once per 8 x 8 block (bit 1 = moving caster).
     RWTexture2D<float4> info = ResourceDescriptorHeap[v.info_slot];
     uint prev_info = WaveReadLaneFirst(asuint(info[block >> 3u].x));
     bool tile_moving = (prev_info & 2u) != 0u;
-    bool tile_proxy = (prev_info & 16u) != 0u;
 
 #if SUN_SPARSE
     uint k = sun_coin(pair, v.frame);
@@ -185,9 +184,7 @@ void sun_block_of(SunView v, uint group, uint lane)
     bool second = false;
     bool disagree = false;
     uint extra_rays = 0u;
-    bool proxy_active = tile_proxy;
     bool wave_hit_moved = false;
-    bool wave_hit_proxy = false;
     bool wave_movable = false;
 
     [loop] for (uint turn = 0u; turn < 2u; turn++)
@@ -202,24 +199,18 @@ void sun_block_of(SunView v, uint group, uint lane)
             SunPixel s = (SunPixel)0;
             bool away = true;
             bool movable = false;
-            float reject_disc = proxy_active ? max(v.max_disc, 0.0872f) : v.max_disc;
             if (mine)
             {
                 // The second pixel takes the first one's layer, as the game's program does.
-                away = sun_surface_fast(v, px, dp, flags, layer, reject_disc, s, movable);
+                away = sun_surface_fast(v, px, dp, flags, layer, s, movable);
             }
             if (turn == 0u)
             {
                 wave_movable = WaveActiveAnyTrue(mine && movable);
             }
-            // Unbiased proxy penumbra widening: uniform disc across all rays in proxy-flagged tiles (point sun on layer stays 0).
-            float disc_use = (proxy_active && !layer)
-                ? max(s.disc, min(max(s.disc * 6.0f, 0.055f), 0.0872f))
-                : s.disc;
 
             uint ray_count = (turn == 0u) ? 1u : (1u + extra_rays);
             bool hit_m = false;
-            bool hit_p = false;
             bool first_faces = false;
 
             // Single ray loop handles Turn 0 ray 0, Turn 0 extra rays (immediately while `s` is in registers),
@@ -233,7 +224,7 @@ void sun_block_of(SunView v, uint group, uint lane)
                 bool trace_me = false;
                 if (mine && !away)
                 {
-                    r = sun_aim(v, s, disc_use, r_slice, shift);
+                    r = sun_aim(v, s, r_slice, shift);
                     trace_me = layer || sun_faces(s, r);
                 }
                 if (r_idx == 0u)
@@ -255,27 +246,23 @@ void sun_block_of(SunView v, uint group, uint lane)
                     SunReach res = sun_reaches(v, s, r);
                     reached = res.lit;
                     hit_m = hit_m || res.hit_moved;
-                    hit_p = hit_p || res.hit_proxy;
                 }
                 vis += reached ? 1.0f : 0.0f;
 
                 if ((turn == 0u) && (r_idx == 0u))
                 {
-                    // Pass 0 wave vote: detect edge disagreement, moving casters, and proxy casters.
+                    // Pass 0 wave vote: detect edge disagreement and moving casters.
                     wave_hit_moved = WaveActiveAnyTrue(hit_m);
-                    wave_hit_proxy = WaveActiveAnyTrue(hit_p);
                     bool opened = WaveActiveAnyTrue(mine && !layer && first_faces && !swapped);
                     bool unlit = mine && !first_faces && (swapped || !opened);
                     disagree = WaveActiveAnyTrue(mine && reached) && WaveActiveAnyTrue(mine && (!reached || unlit));
                     bool moving_edge = disagree && (tile_moving || wave_hit_moved || wave_movable);
-                    bool proxy_edge = disagree && (tile_proxy || wave_hit_proxy);
-                    extra_rays = moving_edge ? 3u : (proxy_edge ? 1u : 0u);
+                    extra_rays = moving_edge ? 3u : 0u;
                     ray_count = 1u + extra_rays;
                 }
             }
 
             wave_hit_moved = wave_hit_moved || WaveActiveAnyTrue(hit_m);
-            wave_hit_proxy = wave_hit_proxy || WaveActiveAnyTrue(hit_p);
 
             if (mine)
             {
@@ -362,10 +349,9 @@ void sun_block_of(SunView v, uint group, uint lane)
         {
             break;
         }
-        proxy_active = tile_proxy || wave_hit_proxy;
     }
 
-    // The block's info texel, dilated next frame by b261b29557774953 (bits 1=moving, 4=proxy, 5=all-lit, 7=all-dark).
+    // The block's info texel, dilated next frame by b261b29557774953 (bits 1=moving, 5=all-lit, 7=all-dark).
     bool any = WaveActiveAnyTrue(surf0);
     bool dark = WaveActiveAnyTrue((surf0 && (vis0 < 1.0f)) || (surf1 && (vis1 < 1.0f)));
     bool light = WaveActiveAnyTrue((surf0 && (vis0 > 0.0f)) || (surf1 && (vis1 > 0.0f)));
@@ -373,7 +359,6 @@ void sun_block_of(SunView v, uint group, uint lane)
     {
         uint bits = (any && !dark) ? 32u : ((any && !light) ? 128u : 0u);
         if (wave_hit_moved) bits |= 2u;
-        if (wave_hit_proxy) bits |= 16u;
         info[block >> 3u] = asfloat(bits).xxxx;
     }
 }
