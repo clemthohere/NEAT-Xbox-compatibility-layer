@@ -61,6 +61,10 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("timecycle_quality", "high"),
     ("texture_quality", "ultra"),
     ("bvh_quality", "high"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("shadow_soft_shadows", "high"),
+    ("mirror_quality", "high"),
 ];
 
 pub fn default_values() -> Values {
@@ -404,7 +408,7 @@ mod tests {
     fn default_settings_validate_round_trip_and_seed_only_when_missing() {
         let temp = tempfile::tempdir().unwrap();
         let expected = default_values();
-        assert_eq!(expected.len(), 41);
+        assert_eq!(expected.len(), 45);
 
         let seeded = load_or_seed(temp.path()).unwrap();
         assert_eq!(seeded, expected);
