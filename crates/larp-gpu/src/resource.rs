@@ -1879,10 +1879,13 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 fn shore_candidate(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
-    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT};
-    let need = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    use windows::Win32::Graphics::{
+        Direct3D12::*,
+        Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT},
+    };
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && d.Format == DXGI_FORMAT_R11G11B10_FLOAT && (d.Flags & need) == need
+        && matches!(d.Format, DXGI_FORMAT_R11G11B10_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT)
+        && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
         && d.SampleDesc.Count == 1 && d.MipLevels == 1 && d.DepthOrArraySize == 1
         && d.Width <= 4096 && d.Height <= 2176
 }
@@ -1900,9 +1903,17 @@ fn shore_candidate_excludes_arrays_mips_and_other_formats() {
     assert!(shore_candidate(&d));
     assert!(shore_candidate(&D3D12_RESOURCE_DESC { Width: 1920, Height: 1088, ..d }));
     assert!(shore_candidate(&D3D12_RESOURCE_DESC { Width: 3840, Height: 2176, ..d }));
+    // UAV-only ScreenProbes (R11G11B10_FLOAT) and Reflections (R16G16B16A16_FLOAT) pooled textures.
+    assert!(shore_candidate(&D3D12_RESOURCE_DESC {
+        Width: 1920, Height: 1088, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d
+    }));
+    assert!(shore_candidate(&D3D12_RESOURCE_DESC {
+        Width: 1920, Height: 1088, Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d
+    }));
     assert!(!shore_candidate(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d }));
     assert!(!shore_candidate(&D3D12_RESOURCE_DESC { MipLevels: 2, ..d }));
-    assert!(!shore_candidate(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..d }));
+    assert!(!shore_candidate(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..d }));
     assert!(!shore_candidate(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..d }));
 }
 

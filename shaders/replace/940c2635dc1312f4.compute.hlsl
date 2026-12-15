@@ -336,7 +336,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (any(sssRGB > 0.0f))
             {
                 float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
-                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(1.0f - sssThick)));
+                float sssRem = saturate(1.0f - sssThick);
+                float d = lerp(p36.y, p36.z, (sssRem > 0.0f) ? exp2(p36.x * log2(sssRem)) : 0.0f);
                 float3 e = exp2((-0.48089835f * d) / max(9.99999975e-05f, sssRGB));
                 transTint = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
             }
@@ -710,7 +711,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float4 skyUVXform = asfloat(cbTile_d[139]);
         float3 envSkyTint = asfloat(envBuf.Load3(envBias + 1276u));
 
-        float hTerm  = exp2(skyExp * log2(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y))));
+        float skyH   = saturate(mad(worldPos.z, cbMain432.x, cbMain432.y));
+        float hTerm  = (skyH > 0.0f) ? exp2(skyExp * log2(skyH)) : 0.0f;
         float skyLod = skyLodMax * saturate(1.0f - hTerm);
         float2 skyUV = mad(skyUVXform.zw, worldPos.xy, skyUVXform.xy);
 
@@ -750,7 +752,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
     uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
     float agePow  = asfloat(cbMain_d[8].x);
-    float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
+    float ageT    = saturate(mad(-0.00392156886f, (float)ageByte, 1.0f));
+    float ageVal  = (ageT > 0.0f) ? exp2(agePow * log2(ageT)) : 0.0f;
 
     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
     uint  metaWord = select(noProbeFound, 128u, 0u) | ((uint)(7.0f * bentDotN) << 4u) | (uint)(15.0f * ageVal);

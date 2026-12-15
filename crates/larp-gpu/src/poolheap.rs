@@ -785,12 +785,11 @@ fn try_layout(
                 continue;
             }
             let (a, b) = (&ones[i], &ones[j]);
-            let conflict = if tiled {
-                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
-            } else {
-                is_shoreline_float_pair(&a.desc, &b.desc)
-                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
-            };
+            // Keep partially overlapping cross-format HDR float textures (R11G11B10_FLOAT,
+            // R16G16B16A16_FLOAT, R32G32B32A32_FLOAT) disjoint on BOTH tiled and placed
+            // heaps so full-res Ultra Reflections/ScreenProbes never inherit cross-format
+            // garbage in the 4K placed heap or after own_formats fallback on live switches.
+            let conflict = incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b));
             if !conflict {
                 continue;
             }
@@ -874,7 +873,7 @@ fn try_layout(
         let allow = |i: usize, j: usize| -> u64 {
             let (a, b) = (&ones[i], &ones[j]);
             let common = common[i][j];
-            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
+            if incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common) {
                 return 0;
             }
             allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
@@ -1461,6 +1460,7 @@ fn alias_overlap_limit() -> bool {
 
 /// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
 /// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
+#[cfg(test)]
 fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -1483,6 +1483,7 @@ fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> 
 /// samples it (ee153b918d4ef2c9). A packed-float render target aliases
 /// part of it on the console. On D3D12 those textures have opaque native
 /// layouts: even matching the guest page offsets left a blue fringe (#322).
+#[cfg(test)]
 fn incompatible_float_alias(
     (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
