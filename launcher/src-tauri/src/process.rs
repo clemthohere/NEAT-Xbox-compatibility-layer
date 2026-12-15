@@ -627,10 +627,16 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
         if kind == Kind::Play {
-            settings::save(&config.paths.data_dir, &changes)?;
+            let dir = config::data_dir(&config.paths.data_dir)?;
+            if !settings::path(&dir).exists() {
+                settings::save(&dir, &settings::default_values())?;
+            }
+            if !changes.is_empty() {
+                settings::save(&dir, &changes)?;
+            }
         }
+        let first = prepare_command(&config, &root, kind)?;
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
         let log = OpenOptions::new()
@@ -1188,7 +1194,13 @@ mod tests {
         fs::write(&mfg, b"dll").unwrap();
 
         let mut launch = config::LaunchOptions::default();
-        assert!(launch.use_mfg_unlocker);
+        assert!(!launch.use_mfg_unlocker);
+        assert_eq!(
+            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
+            None
+        );
+
+        launch.use_mfg_unlocker = true;
         assert_eq!(
             resolve_mfg_unlocker(&root, &game, &launch, false).unwrap(),
             None
@@ -1196,12 +1208,6 @@ mod tests {
         assert_eq!(
             resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
             Some(mfg.clone())
-        );
-
-        launch.use_mfg_unlocker = false;
-        assert_eq!(
-            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
-            None
         );
     }
 

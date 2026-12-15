@@ -272,8 +272,12 @@ function settingValue(key: string): string {
   return pendingSettingWrites[key] ?? values[key] ?? 'default'
 }
 
+function defaultTitleValue(key: string): string {
+  return boot.defaultSettings[key] ?? 'default'
+}
+
 function isTitleModified(key: string): boolean {
-  return settingValue(key) !== 'default'
+  return settingValue(key) !== defaultTitleValue(key)
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
@@ -3349,8 +3353,10 @@ async function resetActiveSettingsTab(): Promise<void> {
       }
       const def = definitions.get(key)
       if (def && !def.launchOnly) {
-        delete values[key]
-        pendingSettingWrites[key] = 'default'
+        const defVal = defaultTitleValue(key)
+        if (defVal === 'default') delete values[key]
+        else values[key] = defVal
+        pendingSettingWrites[key] = defVal
       } else if (key in boot.defaultLaunch) {
         Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
         launchChanged = true
@@ -4069,7 +4075,7 @@ function wireEvents(): void {
         const kind = button.dataset.revertKind
         const key = button.dataset.revertKey
         if (kind === 'setting') {
-          saveTitleSetting(key, 'default')
+          saveTitleSetting(key, defaultTitleValue(key))
           refreshSettingsViewPreservingFocus()
         } else if (key === 'mfgUnlocker') {
           await changePath('mfgUnlocker', '')

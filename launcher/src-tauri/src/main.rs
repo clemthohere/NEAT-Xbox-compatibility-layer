@@ -43,6 +43,7 @@ struct Bootstrap {
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
+    default_settings: Values,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
 }
@@ -59,6 +60,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
+        default_settings: settings::default_values(),
         definitions: settings::definitions(),
         notice,
     }
@@ -83,7 +85,7 @@ fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
 #[tauri::command]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::load_or_seed(&dir)))
 }
 
 #[tauri::command]

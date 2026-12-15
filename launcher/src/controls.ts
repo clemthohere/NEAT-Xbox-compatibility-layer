@@ -159,13 +159,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
-    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.',
+    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.',
     control: 'toggle',
   },
   {
     key: 'districtLogos',
     label: 'District Logos Every Entry',
-    description: 'Shows a district\'s logo each time you enter a different district, not only when you first discover it. Discovery and saves are unchanged. Off by default.',
+    description: 'Shows a district\'s logo each time you enter a different district, not only when you first discover it. Discovery and saves are unchanged. On by default.',
     control: 'toggle',
   },
   {

@@ -72,32 +72,32 @@ pub struct LaunchOptions {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
-            console: "series-s".into(),
+            console: "series-x".into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
             stream_budget: None,
             card_budget: None,
-            ultimate_edition: false,
-            vice_city_pack: false,
+            ultimate_edition: true,
+            vice_city_pack: true,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
+            subrender_workers: 8,
             lazy_pipelines: false,
             perf_overlay: false,
             ultrawide: false,
             allow_tearing: true,
             vsync: false,
             async_compute: true,
-            weather_fix: false,
-            district_logos: false,
+            weather_fix: true,
+            district_logos: true,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
-            use_mfg_unlocker: true,
+            use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
         }
     }
@@ -442,16 +442,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_recording_is_only_the_default_for_new_profiles() {
+    fn default_launch_options_match_get27_defaults_and_preserve_existing_profiles() {
         let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
-        assert_eq!(config.launch.subrender_workers, 0);
+        assert_eq!(config.launch.console, "series-x");
+        assert!(config.launch.ultimate_edition);
+        assert!(config.launch.vice_city_pack);
+        assert_eq!(config.launch.subrender_workers, 8);
         assert!(config.launch.async_compute);
+        assert!(config.launch.weather_fix);
+        assert!(config.launch.district_logos);
+        assert!(!config.launch.use_mfg_unlocker);
         for n in 0..=9 {
             config.launch.subrender_workers = n;
             assert_eq!(config.validate().is_ok(), matches!(n, 0 | 5..=8));
         }
-        let existing: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":8}}"#).unwrap();
-        assert_eq!(existing.launch.subrender_workers, 8);
+        let existing: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":0,"console":"series-s"}}"#).unwrap();
+        assert_eq!(existing.launch.subrender_workers, 0);
+        assert_eq!(existing.launch.console, "series-s");
     }
 
     #[test]

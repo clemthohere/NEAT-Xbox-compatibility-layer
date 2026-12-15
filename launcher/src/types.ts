@@ -75,6 +75,7 @@ export interface Bootstrap {
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
+  defaultSettings: Values
   definitions: Definition[]
   notice: string | null
 }
