@@ -726,7 +726,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 Ok("shader-replace is already clean.".into())
             } else {
                 Ok(format!(
-                    "Removed {removed} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."
+                    "Removed {removed} foreign file(s) from shader-replace. Run Prepare Shaders and Pipelines once if needed."
                 ))
             }
         }

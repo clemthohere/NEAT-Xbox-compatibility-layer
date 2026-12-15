@@ -29,7 +29,7 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::Play => "Play",
-            Self::Shaders => "Prepare Shaders",
+            Self::Shaders => "Prepare Shaders and Pipelines",
             Self::Profile => "NVIDIA Shader Profile",
         }
     }
@@ -963,7 +963,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
     }
     match hex {
         0xC000_0005 if kind == Kind::Shaders => {
-            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            "Shader preparation crashed (0xC0000005). Click Prepare Shaders and Pipelines again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
         }
         0xC000_0005 => {
             if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
@@ -1066,7 +1066,7 @@ mod tests {
     #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
         let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
-        assert!(message.contains("Prepare Shaders again"), "{message}");
+        assert!(message.contains("Prepare Shaders and Pipelines again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
     }
 

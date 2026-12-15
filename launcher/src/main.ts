@@ -655,7 +655,7 @@ function getPageTitleHtml(): string {
   if (tab === 'Setup') return 'PC Setup'
   if (tab !== 'Play') return esc(tab)
   if (process?.active && process.kind === 'play') return 'Game running'
-  if (process?.active && process.kind === 'shaders') return 'Preparing shaders'
+  if (process?.active && process.kind === 'shaders') return 'Preparing shaders and pipelines'
   if (!ready) return 'Set up Get27'
   return 'Ready to play'
 }
@@ -765,7 +765,7 @@ function updateLaunchButtons(): void {
     const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
     sub = `Running ${elapsed}${telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''}`
   } else if (isRunning) {
-    sub = process?.kind === 'shaders' ? 'Preparing shaders' : 'Applying NVIDIA profile'
+    sub = process?.kind === 'shaders' ? 'Preparing shaders and pipelines' : 'Applying NVIDIA profile'
   } else if (!ready) {
     sub = 'Finish setup first'
   }
@@ -1361,7 +1361,7 @@ function renderPlay(): string {
         <div class="shader-drawer-top">
           <div class="shader-drawer-title">
             <span class="dot live"></span>
-            <span>Preparing Shaders</span>
+            <span>Preparing Shaders and Pipelines</span>
             <span class="shader-drawer-msg" id="shader-msg">Starting…</span>
           </div>
           <div class="shader-drawer-right">
@@ -2722,7 +2722,7 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
   if (reset) {
     output.replaceChildren()
     if (!matching.length) {
-      output.innerHTML = `<div class="console-empty">No ${logFilter === 'all' ? '' : logFilter + ' '}output yet. Launch the game or prepare shaders to stream live logs.</div>`
+      output.innerHTML = `<div class="console-empty">No ${logFilter === 'all' ? '' : logFilter + ' '}output yet. Launch the game or prepare shaders and pipelines to stream live logs.</div>`
       return
     }
   } else {
@@ -4510,7 +4510,7 @@ function mountShell(): void {
             <span>based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation</span>
           </p>
           <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
-            ${icons.shaders}<span>Prepare Shaders</span>
+            ${icons.shaders}<span>Prepare Shaders and Pipelines</span>
           </button>
         </footer>
       </div>
