@@ -761,6 +761,14 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] of a console reflection denoiser container with Ray Reconstruction
+/// bypass/thinning rules ([`by_hash::with_rr_reflections`]) chained on top of the normal
+/// [`by_hash`] rules. Programs not in the RR reflection table translate identically to
+/// [`translate`].
+pub fn translate_rr_reflections(container: &[u8]) -> Result<HostShader, ShaderError> {
+    by_hash::with_rr_reflections(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

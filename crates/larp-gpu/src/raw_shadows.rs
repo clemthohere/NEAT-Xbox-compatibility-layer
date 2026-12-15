@@ -59,11 +59,13 @@ impl Mode {
     }
 
     /// Whether `group` goes raw in this mode while Ray Reconstruction upscales.
+    /// Applies to the shadow groups (`Sun`, `Lamps`); `Reflections` is controlled independently
+    /// by `LARP_RAW_REFLECTIONS` ([`raw_reflections`]) and `Gi` by `LARP_RAW_GI` ([`raw_gi`]).
     pub(crate) fn covers(self, group: Group) -> bool {
-        match self {
-            Mode::Off => false,
-            Mode::Sun => group == Group::Sun,
-            Mode::Both => true,
+        match group {
+            Group::Sun => matches!(self, Mode::Sun | Mode::Both),
+            Group::Lamps => self == Mode::Both,
+            Group::Reflections | Group::Gi => false,
         }
     }
 }
@@ -85,6 +87,50 @@ pub(crate) fn mode() -> Mode {
         };
         tracing::info!("raw shadows: {what}");
         mode
+    })
+}
+
+/// Parses `LARP_RAW_REFLECTIONS` (`0` or `off` disables; default on).
+fn raw_reflections_of(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some(v) if v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Whether opaque specular reflection denoisers (`sr_denoising`) run their RR-aware variants
+/// while DLSS Ray Reconstruction upscales (`LARP_RAW_REFLECTIONS`, default on; `0` or `off`
+/// disables).
+pub(crate) fn raw_reflections() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = raw_reflections_of(std::env::var("LARP_RAW_REFLECTIONS").ok().as_deref());
+        let what = if on {
+            "RR-aware sr_denoising active while Ray Reconstruction upscales, as before otherwise"
+        } else {
+            "off (LARP_RAW_REFLECTIONS), sr_denoising as before"
+        };
+        tracing::info!("raw reflections: {what}");
+        on
+    })
+}
+
+/// Parses `LARP_RAW_GI` (`0` or `off` disables; default on).
+fn raw_gi_of(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some(v) if v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Whether the post-FinalGather temporal GI resolve (`34fb51b8a0312e82`) runs its 0-history raw
+/// passthrough while DLSS Ray Reconstruction upscales (`LARP_RAW_GI`, default on; `0` or `off`
+/// disables).
+pub(crate) fn raw_gi() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = raw_gi_of(std::env::var("LARP_RAW_GI").ok().as_deref());
+        let what = if on {
+            "0-history RR-aware GI resolve active while Ray Reconstruction upscales, as before otherwise"
+        } else {
+            "off (LARP_RAW_GI), temporal GI resolve as before"
+        };
+        tracing::info!("raw gi: {what}");
+        on
     })
 }
 
@@ -188,11 +234,14 @@ pub(crate) fn main_near_tlas(current_frame: u64) -> Option<u64> {
     MAIN_NEAR_TLAS.fresh(current_frame)
 }
 
-/// The shadows that go raw, each made by a chain of programs of its own.
+/// The chains that switch PSOs while Ray Reconstruction upscales, each made by a chain of
+/// programs of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Group {
     Sun,
     Lamps,
+    Reflections,
+    Gi,
 }
 
 /// The sun's raw-compiled programs: three traces (at half, a quarter and an eighth of the rate),
@@ -238,15 +287,43 @@ const LAMPS_EXTRA: [(&str, Part); 5] = [
     ("16a299aaa23d8bfb", Part::SkipAfter),
 ];
 
-impl Group {
-    pub(crate) const ALL: [Group; 2] = [Group::Sun, Group::Lamps];
+/// Opaque specular reflection denoiser programs (`sr_denoising`) translated with
+/// [`larp_shader::emit::translate_rr_reflections`] (not `shader-replace/raw/`):
+/// spatial filters (`63381c32`, `ff6fdf23`), temporal resolve (`71883e40`), and bilateral blur
+/// (`dce085c0`).
+const REFLECTIONS: [(&str, Part); 4] = [
+    ("63381c3250b287fa", Part::Trace),
+    ("ff6fdf23ce0b9048", Part::Trace),
+    ("71883e40620a567a", Part::First),
+    ("dce085c07b9414b6", Part::Last),
+];
 
-    /// Its raw-compiled programs (compute), each with its place in the chain, in the order of
+/// Core opaque reflection denoiser bits required before switching `Group::Reflections` to RR PSOs:
+/// `63381c32` (bit 0), `71883e40` (bit 2), and `dce085c0` (bit 3). `ff6fdf23` (bit 1) is optional
+/// because some scenes never create it.
+const REFLECTIONS_REQUIRED: u8 = (1 << 0) | (1 << 2) | (1 << 3);
+
+/// Post-FinalGather temporal GI resolve (`34fb51b8a0312e82`): single-pass 0-history raw variant in
+/// `shader-replace/raw/` while DLSS Ray Reconstruction upscales (`LARP_RAW_GI`).
+const GI: [(&str, Part); 1] = [
+    ("34fb51b8a0312e82", Part::Single),
+];
+
+impl Group {
+    /// Groups whose raw versions live in `shader-replace/raw/` (`crate::shader_replace::raw_versions`).
+    pub(crate) const ALL: [Group; 3] = [Group::Sun, Group::Lamps, Group::Gi];
+
+    /// Every group tracked by [`Chains`] and [`Part::of`].
+    const EVERY: [Group; 4] = [Group::Sun, Group::Lamps, Group::Reflections, Group::Gi];
+
+    /// Its raw/RR-compiled programs (compute), each with its place in the chain, in the order of
     /// their bits in [`Run::made`].
     fn programs(self) -> &'static [(&'static str, Part)] {
         match self {
             Group::Sun => &SUN,
             Group::Lamps => &LAMPS,
+            Group::Reflections => &REFLECTIONS,
+            Group::Gi => &GI,
         }
     }
 
@@ -255,12 +332,19 @@ impl Group {
         match self {
             Group::Sun => &SUN_EXTRA,
             Group::Lamps => &LAMPS_EXTRA,
+            Group::Reflections | Group::Gi => &[],
         }
     }
 
     /// The hashes of its programs that have a raw version in `shader-replace/raw/`.
     pub(crate) fn hashes(self) -> impl Iterator<Item = &'static str> {
-        self.programs().iter().map(|&(hash, _)| hash)
+        let slice: &'static [(&'static str, Part)] = match self {
+            Group::Sun => &SUN,
+            Group::Lamps => &LAMPS,
+            Group::Reflections => &[],
+            Group::Gi => &GI,
+        };
+        slice.iter().map(|&(hash, _)| hash)
     }
 
     /// For the log.
@@ -268,6 +352,8 @@ impl Group {
         match self {
             Group::Sun => "sun shadows",
             Group::Lamps => "lamp shadows",
+            Group::Reflections => "reflections",
+            Group::Gi => "diffuse GI",
         }
     }
 
@@ -279,24 +365,30 @@ impl Group {
 /// The place of a program in its group's chain.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Part {
-    /// A trace with a raw version; begins a chain.
+    /// A trace or spatial filter with a raw/RR version; begins a chain.
     Trace,
     /// Packed lamp trace (`07c93bfb77fecebb`): disables post-pass skipping for its chain so
     /// packed helpers and `c0782359` still run (while `c0782359` may still use its raw PSO).
     Packed,
     /// A non-replaced helper pass between traces and blur, skipped in raw mode.
     Skip,
+    /// A mid-chain pass that is not skipped (`71883e40620a567a`), following a trace and using its
+    /// RR PSO when active.
+    First,
     /// The sun's blur along the rows (`c256ba4a5ae07ebe`): skipped in raw mode (retains raw PSO).
     SkipFirst,
     /// A final blur skipped in raw mode (`58eaf4a171102e0a`, `b1eb5db361c10621`), ending the
     /// chain (`Chain::Over`). Retains its raw PSO as fallback when post-pass skipping is off.
     SkipLast,
-    /// A final blur that is not skipped (`c07823591d4c66c0`), ending the chain and using its raw
-    /// passthrough PSO when raw.
+    /// A final blur that is not skipped (`c07823591d4c66c0`, `dce085c07b9414b6`), ending the
+    /// chain and using its raw/RR passthrough PSO when active.
     Last,
     /// A non-replaced cleanup pass right after the final blur (`16a299aaa23d8bfb`), skipped when
     /// the chain is raw with post-pass skipping active.
     SkipAfter,
+    /// A standalone 1-pass program (`34fb51b8a0312e82`) with a raw version: asks `decide` on every
+    /// dispatch and transitions straight to `Chain::Over`.
+    Single,
 }
 
 impl Part {
@@ -308,7 +400,7 @@ impl Part {
     /// The group and the part of compute program `hash`, and its bit in the group's [`Run::made`]
     /// (`0` for non-raw-compiled extras).
     fn of(hash: &str) -> Option<(Group, Part, u8)> {
-        Group::ALL.into_iter().find_map(|group| {
+        Group::EVERY.into_iter().find_map(|group| {
             if let Some(at) = group.programs().iter().position(|&(program, _)| program == hash) {
                 return Some((group, group.programs()[at].1, 1 << at));
             }
@@ -365,8 +457,8 @@ impl Run {
     }
 }
 
-/// The sun's, then the lamps' ([`Group`] as an index).
-static RUN: [Run; 2] = [Run::new(), Run::new()];
+/// The sun's, the lamps', the reflections', then diffuse GI's ([`Group`] as an index).
+static RUN: [Run; 4] = [Run::new(), Run::new(), Run::new(), Run::new()];
 const AS_BEFORE: u8 = 1;
 const RAW: u8 = 2;
 const RAW_PACKED: u8 = 3;
@@ -381,10 +473,16 @@ const RAW_PACKED: u8 = 3;
 /// waited for all six would then never go raw. That is safe because a program whose pipeline is not
 /// made cannot be bound, so no chain runs it; one made later in the run is made with its raw version,
 /// or that is refused and [`Run::refused`] holds the lamps as before from then on.
+///
+/// Reflections: wait for the three core opaque denoiser PSOs (`63381c32`, `71883e40`, `dce085c0`),
+/// without blocking on `ff6fdf23` (which some scenes never create).
+/// Diffuse GI: single pass (`34fb51b8a0312e82`), ready once its raw pipeline is made.
 fn ready(group: Group, made: u8) -> bool {
     match group {
         Group::Sun => made == all(Group::Sun),
         Group::Lamps => true,
+        Group::Reflections => (made & REFLECTIONS_REQUIRED) == REFLECTIONS_REQUIRED,
+        Group::Gi => made == all(Group::Gi),
     }
 }
 
@@ -406,18 +504,51 @@ impl Program {
     }
 
     /// What a host pipeline of compute program `hash` keeps for the choice: nothing for any other
-    /// program, for a group `LARP_RAW_SHADOWS` leaves as before, or for one whose raw versions are not
-    /// all in the replacements' folder (`crate::shader_replace::raw_ready`). `host` is the interface
-    /// it was made with, `replaced` whether with its replacement; `make` makes a pipeline like it with
-    /// other code.
+    /// program, for a group its env var leaves as before, or for a shadow group whose raw versions
+    /// are not all in the replacements' folder (`crate::shader_replace::raw_ready`). `host` is the
+    /// interface it was made with, `replaced` whether with its replacement, `lean` whether its base
+    /// translation disabled binding promotion, `container` the original console shader container;
+    /// `make` makes a pipeline like it with other code.
     pub(crate) fn of(
         hash: &str,
         replaced: bool,
+        lean: bool,
+        container: &[u8],
         host: &HostShader,
         make: impl FnOnce(&[u8]) -> windows::core::Result<ID3D12PipelineState>,
     ) -> Option<Box<Program>> {
         let (group, part, bit) = Part::of(hash)?;
-        if !mode().covers(group) || !crate::shader_replace::raw_ready(group) {
+        if group == Group::Reflections {
+            if !raw_reflections() {
+                return None;
+            }
+            let built = if replaced {
+                Err("a shader replacement runs in place of the translation".to_owned())
+            } else {
+                let translated = if lean {
+                    larp_shader::emit::with_promote_cbvs_disabled(|| {
+                        larp_shader::emit::translate_rr_reflections(container)
+                    })
+                } else {
+                    larp_shader::emit::translate_rr_reflections(container)
+                };
+                match translated {
+                    Ok(rr_shader) if crate::pipeline::spec::same_interface(host, &rr_shader) => {
+                        make(&rr_shader.dxil).map(Some).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => {
+                        Err("RR reflection variant interface differs from base translation".to_owned())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            return Some(Self::finish(group, part, bit, hash, built));
+        }
+        let enabled = match group {
+            Group::Gi => raw_gi(),
+            _ => mode().covers(group),
+        };
+        if !enabled || !crate::shader_replace::raw_ready(group) {
             return None;
         }
         // Skippable-only passes and the packed-mode sentinel have no raw `.dxil` and need no
@@ -433,6 +564,16 @@ impl Program {
             Err("the translation runs in place of the replacement".to_owned())
         };
         let built = code.and_then(|code| code.map(|code| make(code).map_err(|e| e.to_string())).transpose());
+        Some(Self::finish(group, part, bit, hash, built))
+    }
+
+    fn finish(
+        group: Group,
+        part: Part,
+        bit: u8,
+        hash: &str,
+        built: Result<Option<ID3D12PipelineState>, String>,
+    ) -> Box<Program> {
         let run = group.run();
         let raw = match built {
             Ok(raw) => {
@@ -449,12 +590,12 @@ impl Program {
             let unk = pso.cast::<IUnknown>().ok();
             (pso, unk)
         });
-        Some(Box::new(Program { group, part, raw }))
+        Box::new(Program { group, part, raw })
     }
 }
 
-/// How the shadows a list makes now go: the chain of each group ([`Chain`]), apart, as the game may
-/// run the sun's programs and the lamps' in one list.
+/// How the raw/RR chains a list makes now go: the chain of each group ([`Chain`]), apart, as the
+/// game may run the sun's, the lamps', and the reflections' programs in one list.
 ///
 /// Can a frame mix the two ways? Each chain goes one way. The chains of one frame, in one list or in
 /// several that threads record side by side, differ only where [`crate::rr::cleans`] changes while the
@@ -470,9 +611,20 @@ impl Program {
 pub(crate) struct Chains {
     sun: Chain,
     lamps: Chain,
+    reflections: Chain,
+    gi: Chain,
 }
 
 impl Chains {
+    fn chain_mut(&mut self, group: Group) -> &mut Chain {
+        match group {
+            Group::Sun => &mut self.sun,
+            Group::Lamps => &mut self.lamps,
+            Group::Reflections => &mut self.reflections,
+            Group::Gi => &mut self.gi,
+        }
+    }
+
     /// Whether `program`'s dispatch should be skipped entirely (before binding and indirect-arg
     /// clamping) because its group's chain is currently raw with post-pass skipping active.
     ///
@@ -488,10 +640,7 @@ impl Chains {
         part: Part,
         last: impl FnOnce(Group) -> (bool, bool),
     ) -> bool {
-        let chain = match group {
-            Group::Sun => &mut self.sun,
-            Group::Lamps => &mut self.lamps,
-        };
+        let chain = self.chain_mut(group);
         let (next, skipped) = chain.try_skip(part, || last(group));
         *chain = next;
         skipped
@@ -524,10 +673,7 @@ impl Chains {
         decide: impl FnOnce(Group) -> bool,
         last: impl FnOnce(Group) -> (bool, bool),
     ) -> bool {
-        let chain = match group {
-            Group::Sun => &mut self.sun,
-            Group::Lamps => &mut self.lamps,
-        };
+        let chain = self.chain_mut(group);
         let (next, raw) = chain.step(part, || decide(group), || last(group));
         *chain = next;
         raw
@@ -583,6 +729,7 @@ impl Chain {
         last: impl FnOnce() -> (bool, bool),
     ) -> (Chain, bool) {
         let (raw, skip_post) = match (self, part) {
+            (_, Part::Single) => (decide(), false),
             (Chain::Runs { raw, .. }, Part::Packed) => (raw, false),
             (_, Part::Packed) => (decide(), false),
             (Chain::Runs { raw, skip_post }, _) => (raw, skip_post),
@@ -590,11 +737,11 @@ impl Chain {
                 (raw, skip_post)
             }
             (_, Part::Trace) => (decide(), true),
-            (_, Part::Skip | Part::SkipFirst | Part::SkipLast | Part::Last | Part::SkipAfter) => {
+            (_, Part::Skip | Part::First | Part::SkipFirst | Part::SkipLast | Part::Last | Part::SkipAfter) => {
                 last()
             }
         };
-        let next = if matches!(part, Part::Last | Part::SkipLast | Part::SkipAfter) {
+        let next = if matches!(part, Part::Last | Part::SkipLast | Part::SkipAfter | Part::Single) {
             Chain::Over { raw, skip_post }
         } else {
             Chain::Runs { raw, skip_post }
@@ -637,7 +784,7 @@ fn decide(group: Group, skip_post: bool) -> bool {
 mod tests {
     use super::{
         Chain, Chains, Group, MainNearTlas, Mode, Part, Run, all, is_main_near_tlas_provider,
-        ready, sun_leaf_shadows_of,
+        raw_gi_of, raw_reflections_of, ready, sun_leaf_shadows_of,
     };
 
     /// What a dispatch does under `draw.rs`'s `skip()` -> `bind()/pipeline()` flow.
@@ -674,7 +821,7 @@ mod tests {
 
     #[test]
     fn the_programs_have_their_groups_parts_and_a_bit_each() {
-        use Part::{Last, Packed, Skip, SkipAfter, SkipFirst, SkipLast, Trace};
+        use Part::{Last, Packed, Single, Skip, SkipAfter, SkipFirst, SkipLast, Trace};
         let sun = ["ffd9788ba9fec033", "693d1d787d4a22eb", "7ec122fc9eedf367", "c256ba4a5ae07ebe", "58eaf4a171102e0a"];
         let lamps = [
             "96ccb14ef981fd85",
@@ -684,6 +831,7 @@ mod tests {
             "b1eb5db361c10621",
             "c07823591d4c66c0",
         ];
+        let gi = ["34fb51b8a0312e82"];
         let of = |hashes: &[&str], group: Group| {
             let found: Vec<_> = hashes.iter().map(|hash| Part::of(hash).expect("one of the group's")).collect();
             assert!(found.iter().all(|&(g, _, _)| g == group), "{group:?}");
@@ -694,7 +842,8 @@ mod tests {
         };
         assert_eq!(of(&sun, Group::Sun), [Trace, Trace, Trace, SkipFirst, SkipLast]);
         assert_eq!(of(&lamps, Group::Lamps), [Trace, Trace, Trace, Trace, SkipLast, Last]);
-        assert_eq!((all(Group::Sun), all(Group::Lamps)), (0x1f, 0x3f));
+        assert_eq!(of(&gi, Group::Gi), [Single]);
+        assert_eq!((all(Group::Sun), all(Group::Lamps), all(Group::Gi)), (0x1f, 0x3f, 0x01));
 
         // Non-raw-compiled extras: bit 0, not in Group::hashes().
         let extras = [
@@ -706,6 +855,7 @@ mod tests {
             ("16a299aaa23d8bfb", Group::Lamps, SkipAfter),
         ];
         let all_raw: Vec<_> = Group::ALL.into_iter().flat_map(Group::hashes).collect();
+        assert_eq!(all_raw.len(), 12);
         for (hash, group, part) in extras {
             assert_eq!(Part::of(hash), Some((group, part, 0)), "{hash}");
             assert!(!all_raw.contains(&hash), "{hash} must not be in Group::hashes()");
@@ -883,10 +1033,218 @@ mod tests {
         ] {
             assert_eq!(Mode::of(value), mode, "{value:?}");
         }
-        let covered = |mode: Mode| Group::ALL.map(|group| mode.covers(group));
+        let covered = |mode: Mode| [Group::Sun, Group::Lamps].map(|group| mode.covers(group));
         assert_eq!(covered(Mode::Off), [false, false]);
         assert_eq!(covered(Mode::Sun), [true, false]);
         assert_eq!(covered(Mode::Both), [true, true]);
+        for mode in [Mode::Off, Mode::Sun, Mode::Both] {
+            assert!(!mode.covers(Group::Reflections));
+            assert!(!mode.covers(Group::Gi));
+        }
+    }
+
+    #[test]
+    fn larp_raw_gi_parses_env_values() {
+        for (value, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("1"), true),
+            (Some("on"), true),
+            (Some("true"), true),
+            (Some("0"), false),
+            (Some(" 0 "), false),
+            (Some("off"), false),
+            (Some("OFF"), false),
+            (Some(" Off "), false),
+        ] {
+            assert_eq!(raw_gi_of(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn gi_single_pass_ready_rules_and_four_way_independent_chains() {
+        use Action::{Run as ActRun, Skipped};
+        use Part::{First, Last, Single, Skip, SkipFirst, SkipLast, Trace};
+
+        assert_eq!(Part::of("34fb51b8a0312e82"), Some((Group::Gi, Single, 1)));
+        assert!(Group::ALL.contains(&Group::Gi));
+        assert_eq!(Group::hashes(Group::Gi).collect::<Vec<_>>(), ["34fb51b8a0312e82"]);
+
+        assert!(!ready(Group::Gi, 0x00));
+        assert!(ready(Group::Gi, 0x01));
+
+        let gi_run = Run::new();
+        assert!(!gi_run.allowed(Group::Gi));
+        gi_run.record_build(1 << 0, true);
+        assert!(gi_run.allowed(Group::Gi));
+        gi_run.record_build(1 << 0, false);
+        assert!(!gi_run.allowed(Group::Gi));
+
+        // Part::Single asks decide() on every dispatch and is never skipped.
+        assert_eq!(
+            run_dispatch(&[Single, Single, Single], &[true, false, true], (false, false)),
+            [ActRun(true), ActRun(false), ActRun(true)]
+        );
+
+        // Independent chaining across all four groups (Sun, Lamps, Reflections, Gi).
+        let mut chains = Chains::default();
+        let mut asked = Vec::new();
+        let mut dispatch = |group, part| {
+            if chains.try_skip(group, part, |_| panic!("every post-pass follows a trace")) {
+                return Skipped;
+            }
+            let raw = chains.step(
+                group,
+                part,
+                |g| {
+                    asked.push(g);
+                    matches!(g, Group::Sun | Group::Gi)
+                },
+                |_| panic!("every post-pass follows a trace"),
+            );
+            ActRun(raw)
+        };
+        let went = [
+            dispatch(Group::Sun, Trace),
+            dispatch(Group::Lamps, Trace),
+            dispatch(Group::Reflections, Trace),
+            dispatch(Group::Gi, Single),
+            dispatch(Group::Sun, Skip),
+            dispatch(Group::Lamps, SkipLast),
+            dispatch(Group::Reflections, First),
+            dispatch(Group::Sun, SkipFirst),
+            dispatch(Group::Reflections, Last),
+            dispatch(Group::Gi, Single),
+            dispatch(Group::Sun, SkipLast),
+        ];
+        assert_eq!(
+            went,
+            [
+                ActRun(true),
+                ActRun(false),
+                ActRun(false),
+                ActRun(true),
+                Skipped,
+                ActRun(false),
+                ActRun(false),
+                Skipped,
+                ActRun(false),
+                ActRun(true),
+                Skipped,
+            ]
+        );
+        assert_eq!(asked, [Group::Sun, Group::Lamps, Group::Reflections, Group::Gi, Group::Gi]);
+    }
+
+    #[test]
+    fn larp_raw_reflections_parses_env_values() {
+        for (value, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("1"), true),
+            (Some("on"), true),
+            (Some("true"), true),
+            (Some("0"), false),
+            (Some(" 0 "), false),
+            (Some("off"), false),
+            (Some("OFF"), false),
+            (Some(" Off "), false),
+        ] {
+            assert_eq!(raw_reflections_of(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn reflection_programs_ready_rules_and_independent_chains() {
+        use Action::{Run as ActRun, Skipped};
+        use Part::{First, Last, Skip, SkipFirst, SkipLast, Trace};
+
+        let refl = [
+            ("63381c3250b287fa", Trace, 1u8 << 0),
+            ("ff6fdf23ce0b9048", Trace, 1u8 << 1),
+            ("71883e40620a567a", First, 1u8 << 2),
+            ("dce085c07b9414b6", Last, 1u8 << 3),
+        ];
+        for (hash, part, bit) in refl {
+            assert_eq!(Part::of(hash), Some((Group::Reflections, part, bit)), "{hash}");
+        }
+        // Reflections come from larp-shader, never shader-replace/raw/.
+        assert_eq!(Group::hashes(Group::Reflections).count(), 0);
+        assert!(!Group::ALL.contains(&Group::Reflections));
+
+        // Ready requires core trio (bits 0, 2, 3 = 0x0d); optional ff6fdf23 (bit 1) does not block.
+        assert!(ready(Group::Reflections, 0x0d));
+        assert!(ready(Group::Reflections, 0x0f));
+        for made in [0x00, 0x01, 0x03, 0x05, 0x07, 0x09, 0x0b, 0x0c, 0x0e] {
+            assert!(!ready(Group::Reflections, made), "{made:#x}");
+        }
+        let run = Run::new();
+        run.record_build(1 << 0, true);
+        run.record_build(1 << 2, true);
+        assert!(!run.allowed(Group::Reflections));
+        run.record_build(1 << 3, true);
+        assert!(run.allowed(Group::Reflections));
+        run.record_build(1 << 1, false);
+        assert!(!run.allowed(Group::Reflections));
+
+        // Reflection passes are never skipped (so observe_rr_dispatch always runs) and share one decision.
+        let frame = [Trace, Trace, First, Last];
+        assert_eq!(run_dispatch(&frame, &[true], (false, false)), [ActRun(true); 4]);
+        assert_eq!(run_dispatch(&frame, &[false], (true, true)), [ActRun(false); 4]);
+        // Two frames back-to-back: RR on then off.
+        let two = [Trace, First, Last, Last, Trace, First, Last];
+        assert_eq!(
+            run_dispatch(&two, &[true, false], (false, false)),
+            [ActRun(true), ActRun(true), ActRun(true), ActRun(true), ActRun(false), ActRun(false), ActRun(false)]
+        );
+        // Split command list starting at temporal resolve follows last chain state.
+        assert_eq!(run_dispatch(&[First, Last], &[], (true, true)), [ActRun(true); 2]);
+        assert_eq!(run_dispatch(&[First, Last], &[], (false, false)), [ActRun(false); 2]);
+
+        // Independent chaining alongside Sun and Lamps.
+        let mut chains = Chains::default();
+        let mut asked = Vec::new();
+        let mut dispatch = |group, part| {
+            if chains.try_skip(group, part, |_| panic!("every post-pass follows a trace")) {
+                return Skipped;
+            }
+            let raw = chains.step(
+                group,
+                part,
+                |g| {
+                    asked.push(g);
+                    g == Group::Reflections
+                },
+                |_| panic!("every post-pass follows a trace"),
+            );
+            ActRun(raw)
+        };
+        let went = [
+            dispatch(Group::Sun, Trace),
+            dispatch(Group::Reflections, Trace),
+            dispatch(Group::Lamps, Trace),
+            dispatch(Group::Sun, Skip),
+            dispatch(Group::Reflections, First),
+            dispatch(Group::Lamps, SkipLast),
+            dispatch(Group::Sun, SkipFirst),
+            dispatch(Group::Reflections, Last),
+            dispatch(Group::Sun, SkipLast),
+        ];
+        assert_eq!(
+            went,
+            [
+                ActRun(false),
+                ActRun(true),
+                ActRun(false),
+                ActRun(false),
+                ActRun(true),
+                ActRun(false),
+                ActRun(false),
+                ActRun(true),
+                ActRun(false),
+            ]
+        );
+        assert_eq!(asked, [Group::Sun, Group::Reflections, Group::Lamps]);
     }
 
     #[test]

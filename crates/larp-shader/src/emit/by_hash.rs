@@ -149,6 +149,37 @@ fn water_tap_rules(
 
 const S_NOP: u32 = 0xBF80_0000;
 
+/// A stretch of a reflection denoiser program's GFX10 code replaced when Ray Reconstruction
+/// upscales (`super::translate_rr_reflections`), applied on top of [`CODE`].
+struct RrCode {
+    code: Code,
+    /// Original GFX10 words expected at `code.from..code.to` before patching.
+    was: &'static [u32],
+}
+
+/// Ray Reconstruction reflection-denoiser bypass/thinning rules.
+const RR_REFLECTIONS: &[RrCode] = include!("by_hash/rr_reflections.rs");
+
+thread_local! {
+    /// When true, [`replace_code`] chains [`RR_REFLECTIONS`] rules on top of the normal
+    /// code rules (`super::translate_rr_reflections`).
+    static RR_REFLECTIONS_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`RR_REFLECTIONS`] code rules enabled on this thread, restoring the previous
+/// setting even if `f` unwinds.
+pub(super) fn with_rr_reflections<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&RR_REFLECTIONS_ACTIVE, true, f)
+}
+
+fn rr_reflection_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static RrCode> {
+    RR_REFLECTIONS.iter().filter(move |r| {
+        r.code.len == len
+            && r.code.fnv == fnv
+            && (r.code.every_host || super::host_uses_wave32())
+    })
+}
+
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
@@ -177,14 +208,37 @@ fn code_rules_with(
 
 /// Apply the active rules to the program's GFX10 code as stored.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+    let len = code.len();
+    let fnv = code_key(code);
+    let rules: Vec<&Code> = code_rules_for(len, fnv).collect();
     apply_code_rules(code, rules);
+    if RR_REFLECTIONS_ACTIVE.get() {
+        apply_rr_reflection_rules(code, len, fnv);
+    }
 }
 
 fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
+fn apply_rr_reflection_rules(code: &mut [u8], len: usize, fnv: u64) {
+    for rule in rr_reflection_rules(len, fnv) {
+        let r = &rule.code;
+        assert_eq!(r.to - r.from, 4 * rule.was.len());
+        for (at, &expected) in (r.from..r.to).step_by(4).zip(rule.was) {
+            let actual = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+            assert_eq!(
+                actual, expected,
+                "RR reflection patch at {at:#x} (len={len}, fnv={fnv:#018x}) expected {expected:#010x}, found {actual:#010x}"
+            );
+        }
+        let words = r.words.iter().copied().chain(std::iter::repeat(S_NOP));
+        for (at, word) in (r.from..r.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
     }

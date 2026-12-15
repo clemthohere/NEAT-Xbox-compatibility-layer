@@ -5319,19 +5319,17 @@ impl State {
         // its root constants hold now (`crate::pipeline::spec`), which are
         // the ones the stage loop below sends. It shares the pipeline's root
         // signature and everything bound by it: only the code differs.
-        let variant = if compute && crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off {
+        // A raw shadow or RR-aware reflection denoiser pipeline (`crate::raw_shadows`), chosen
+        // before generic `LARP_SHADER_SPECIALIZE` variants so RR PSOs always take precedence when
+        // Ray Reconstruction is active.
+        let raw = p.raw_shadows.as_deref().and_then(|program| self.raw_chains.pipeline(program));
+        let variant = if raw.is_none()
+            && compute
+            && crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
+        {
             crate::pipeline::spec::Spec::choose(p, |slot, dword| {
                 self.user_value(true, slot, RootType::Constants, dword)
             })
-        } else {
-            None
-        };
-        // A program of the sun's or the lamps' shadows in its raw version where its group's chain
-        // goes raw (`crate::raw_shadows`). Like a variant, that differs from the pipeline in its code
-        // alone. Only query when no `spec` variant matched so a specialized variant does not advance
-        // raw shadow chains.
-        let raw = if variant.is_none() {
-            p.raw_shadows.as_deref().and_then(|program| self.raw_chains.pipeline(program))
         } else {
             None
         };
@@ -7776,7 +7774,7 @@ impl State {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.stages.iter().any(|s| matches!(s.shader.hash.as_str(), "63381c3250b287fa" | "ff6fdf23ce0b9048"))
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);

@@ -39,9 +39,9 @@
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
 //!
-//! The folder's folder `raw` holds the raw versions of the sun's and the
-//! lamps' shadow programs (`crate::raw_shadows`), which run in place of
-//! their replacements while DLSS Ray Reconstruction upscales
+//! The folder's folder `raw` holds the raw versions of the sun's, the
+//! lamps', and the diffuse GI programs (`crate::raw_shadows`), which run in
+//! place of their replacements while DLSS Ray Reconstruction upscales
 //! ([`raw_versions`]).
 
 use std::collections::HashMap;
@@ -866,7 +866,12 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         "shader replacements: folder read"
     );
     let mode = crate::raw_shadows::mode();
-    let (raw_groups, raw) = raw_versions(dir, bundled, &files, |group| mode.covers(group));
+    let _ = crate::raw_shadows::raw_reflections();
+    let gi = crate::raw_shadows::raw_gi();
+    let (raw_groups, raw) = raw_versions(dir, bundled, &files, |group| match group {
+        Group::Gi => gi,
+        _ => mode.covers(group),
+    });
     Ok(Replacements { files, shadow_od: OnceLock::new(), raw, raw_groups })
 }
 
@@ -2202,25 +2207,32 @@ mod tests {
             });
             (groups, codes)
         };
-        let both = |sun: Option<u8>, lamps: Option<u8>| [vec![sun; 5], vec![lamps; 6]];
-        assert_eq!(read(&|_| true), (Group::ALL.to_vec(), both(Some(2), Some(2))));
+        let all = |sun: Option<u8>, lamps: Option<u8>, gi: Option<u8>| [vec![sun; 5], vec![lamps; 6], vec![gi; 1]];
+        assert_eq!(read(&|_| true), (Group::ALL.to_vec(), all(Some(2), Some(2), Some(2))));
         // Only the groups asked for.
-        assert_eq!(read(&|group| group == Group::Sun), (vec![Group::Sun], both(Some(2), None)));
-        assert_eq!(read(&|_| false), (vec![], both(None, None)));
+        assert_eq!(read(&|group| group == Group::Sun), (vec![Group::Sun], all(Some(2), None, None)));
+        assert_eq!(read(&|group| group == Group::Gi), (vec![Group::Gi], all(None, None, Some(2))));
+        assert_eq!(read(&|_| false), (vec![], all(None, None, None)));
         // A raw version the same as its replacement serves both ways: left out, the group whole.
         put("raw", hashes(Group::Lamps)[4], 1);
-        let (groups, [sun, lamps]) = read(&|_| true);
+        let (groups, [sun, lamps, gi]) = read(&|_| true);
         assert_eq!(groups, Group::ALL);
-        assert_eq!((sun, lamps), (vec![Some(2); 5], vec![Some(2), Some(2), Some(2), Some(2), None, Some(2)]));
-        // One raw version missing: none of its group's, the other group as it was.
+        assert_eq!(
+            (sun, lamps, gi),
+            (vec![Some(2); 5], vec![Some(2), Some(2), Some(2), Some(2), None, Some(2)], vec![Some(2)])
+        );
+        // One raw version missing: none of its group's, the other groups as they were.
         std::fs::remove_file(path("raw", hashes(Group::Lamps)[5])).unwrap();
-        assert_eq!(read(&|_| true), (vec![Group::Sun], both(Some(2), None)));
+        assert_eq!(read(&|_| true), (vec![Group::Sun, Group::Gi], all(Some(2), None, Some(2))));
         // One that is no program: the same.
         std::fs::write(path("raw", hashes(Group::Lamps)[5]), b"not a program").unwrap();
-        assert_eq!(read(&|_| true), (vec![Group::Sun], both(Some(2), None)));
+        assert_eq!(read(&|_| true), (vec![Group::Sun, Group::Gi], all(Some(2), None, Some(2))));
         // One whose replacement is missing: nothing to stand in for, none of its group's.
         std::fs::remove_file(path("", hashes(Group::Sun)[3])).unwrap();
-        assert_eq!(read(&|_| true), (vec![], both(None, None)));
+        assert_eq!(read(&|_| true), (vec![Group::Gi], all(None, None, Some(2))));
+        // Removing GI's replacement drops Group::Gi too.
+        std::fs::remove_file(path("", hashes(Group::Gi)[0])).unwrap();
+        assert_eq!(read(&|_| true), (vec![], all(None, None, None)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

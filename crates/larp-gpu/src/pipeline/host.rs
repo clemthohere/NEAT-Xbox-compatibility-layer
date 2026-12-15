@@ -1665,32 +1665,39 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
-            // A second pipeline for a raw-compiled program of the sun's or the lamps' shadows
+            // A second pipeline for a raw-compiled shadow program or RR-aware reflection denoiser
             // (`crate::raw_shadows`), or a tag for a non-replaced post-pass skipped in raw mode.
             let raw_shadows = bound.first().and_then(|stage| {
                 let t = stage.translated();
-                crate::raw_shadows::Program::of(&stage.shader.hash, t.replaced, &t.host, |bytes| {
-                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        // SAFETY: a borrowed pointer the description never releases.
-                        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                        ..Default::default()
-                    };
-                    let name = super::blobs::name("compute", &root_blob, &[bytes], "");
-                    // SAFETY: the description points at live data; the cached blob outlives the call.
-                    let pso = match super::blobs::pipeline(&name, "compute", |attempt| unsafe {
-                        let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
-                        attempt.create(PipelineDesc::Compute(&host.device, &desc))
-                    }) {
-                        Ok(pso) => pso,
-                        Err(e) => {
-                            host.log_messages();
-                            return Err(e);
-                        }
-                    };
-                    crate::host::name(&pso, || format!("{shaders:?}, raw"));
-                    Ok(pso)
-                })
+                crate::raw_shadows::Program::of(
+                    &stage.shader.hash,
+                    t.replaced,
+                    stage.lean,
+                    &stage.shader.container,
+                    &t.host,
+                    |bytes| {
+                        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            // SAFETY: a borrowed pointer the description never releases.
+                            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                            ..Default::default()
+                        };
+                        let name = super::blobs::name("compute", &root_blob, &[bytes], "");
+                        // SAFETY: the description points at live data; the cached blob outlives the call.
+                        let pso = match super::blobs::pipeline(&name, "compute", |attempt| unsafe {
+                            let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
+                            attempt.create(PipelineDesc::Compute(&host.device, &desc))
+                        }) {
+                            Ok(pso) => pso,
+                            Err(e) => {
+                                host.log_messages();
+                                return Err(e);
+                            }
+                        };
+                        crate::host::name(&pso, || format!("{shaders:?}, raw"));
+                        Ok(pso)
+                    },
+                )
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();

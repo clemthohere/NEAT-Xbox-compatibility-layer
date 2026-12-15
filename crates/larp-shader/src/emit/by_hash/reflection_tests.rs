@@ -853,3 +853,96 @@ fn a_group_filters_its_tile() {
         }
     }
 }
+
+const BILATERAL: u64 = 0x6721_298c_9635_0f88; // dce085c07b9414b6
+
+#[test]
+fn rr_reflection_rules_decode_cleanly_and_do_not_overlap_code() {
+    use super::{RR_REFLECTIONS, rr_reflection_rules};
+    // Verify expected rule counts per shader and exact decoded mnemonics.
+    assert_eq!(rr_reflection_rules(2304, BILATERAL).count(), 1);
+    assert_eq!(rr_reflection_rules(8512, OPAQUE).count(), 5);
+    assert_eq!(rr_reflection_rules(5504, STD).count(), 1);
+    assert_eq!(rr_reflection_rules(14336, FULL).count(), 1);
+    assert_eq!(RR_REFLECTIONS.len(), 8);
+
+    for &(len, fnv) in &[(2304, BILATERAL), (8512, OPAQUE), (5504, STD), (14336, FULL)] {
+        let mut occupied = vec![false; len];
+        for r in code_rules_for(len, fnv) {
+            occupied[r.from..r.to].fill(true);
+        }
+        for rr in rr_reflection_rules(len, fnv) {
+            let r = &rr.code;
+            assert!(r.every_host);
+            assert_eq!((r.from % 4, r.to % 4), (0, 0));
+            assert_eq!(r.to - r.from, 4 * r.words.len());
+            assert_eq!(rr.was.len(), r.words.len());
+            assert!(!occupied[r.from..r.to].contains(&true), "overlap at {:#x}", r.from);
+            occupied[r.from..r.to].fill(true);
+            // Every non-literal replacement instruction must decode cleanly as GFX10.
+            // (0x1c74 in OPAQUE is the second word / f32 literal of the instruction at 0x1c70.)
+            if !(fnv == OPAQUE && r.from == 0x1c74) {
+                assert!(!text(r.words).is_empty());
+                assert!(!text(rr.was).is_empty());
+            }
+        }
+    }
+
+    // Spot-check exact decoded replacement instructions for every RR rule.
+    let rr_text = |len, fnv, from| {
+        let r = rr_reflection_rules(len, fnv).find(|r| r.code.from == from).unwrap();
+        text(r.code.words)
+    };
+    assert_eq!(rr_text(2304, BILATERAL, 0x0110), ["v_mov_b32 v2, 4"]);
+    assert_eq!(rr_text(8512, OPAQUE, 0x0260), ["s_sub_i32 s90, s46, 1"]);
+    assert_eq!(rr_text(8512, OPAQUE, 0x1bb8), ["s_min_i32 s12, s4, 4"]);
+    assert_eq!(
+        rr_text(8512, OPAQUE, 0x1c84),
+        ["v_cvt_f32_u32 v7, s90", "v_mul_legacy_f32 v7, v21, v7"]
+    );
+    assert_eq!(rr_text(8512, OPAQUE, 0x1f98), ["v_mov_b32 v1, 0"]);
+    assert_eq!(
+        rr_text(5504, STD, 0x06e8),
+        ["v_cvt_f32_u32 v41, s90", "v_add_f32 v41, v41, v41"]
+    );
+    assert_eq!(
+        rr_text(14336, FULL, 0x264c),
+        ["v_cvt_f32_u32 v18, s90", "v_add_f32 v18, v18, v18"]
+    );
+    // And verify the literal replacement in OPAQUE (0.98f -> 0.65f).
+    let lit = rr_reflection_rules(8512, OPAQUE).find(|r| r.code.from == 0x1c74).unwrap();
+    assert_eq!(lit.was, &[0.98f32.to_bits()]);
+    assert_eq!(lit.code.words, &[0.65f32.to_bits()]);
+}
+
+#[test]
+fn with_rr_reflections_restores_flag_on_unwind_and_leaves_normal_cache_key_unchanged() {
+    use super::{RR_REFLECTIONS_ACTIVE, with_rr_reflections};
+    assert!(!RR_REFLECTIONS_ACTIVE.get());
+    let before: Vec<_> = [(2304, BILATERAL), (8512, OPAQUE), (5504, STD), (14336, FULL)]
+        .into_iter()
+        .map(|(len, fnv)| {
+            let mut f = Feed(blake3::Hasher::new());
+            let any = feed_code(&mut f, len, fnv);
+            (any, f.0.finalize())
+        })
+        .collect();
+
+    let res = std::panic::catch_unwind(|| {
+        with_rr_reflections(|| {
+            assert!(RR_REFLECTIONS_ACTIVE.get());
+            // Even while active, normal `feed_code` (used by shader cache `rules_for`) is unchanged.
+            for ((len, fnv), expected) in [(2304, BILATERAL), (8512, OPAQUE), (5504, STD), (14336, FULL)]
+                .into_iter()
+                .zip(&before)
+            {
+                let mut f = Feed(blake3::Hasher::new());
+                let any = feed_code(&mut f, len, fnv);
+                assert_eq!((any, f.0.finalize()), *expected);
+            }
+            panic!("simulated translation panic");
+        })
+    });
+    assert!(res.is_err());
+    assert!(!RR_REFLECTIONS_ACTIVE.get());
+}
