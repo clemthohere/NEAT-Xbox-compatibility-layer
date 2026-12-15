@@ -89,6 +89,11 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 }
 
 #[tauri::command]
+fn load_console_defaults(data_dir: PathBuf) -> Reply<Values> {
+    reply(config::data_dir(&data_dir).map(|dir| settings::load_console_defaults(&dir)))
+}
+
+#[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
@@ -398,6 +403,7 @@ fn main() {
             check_path,
             save_config,
             load_settings,
+            load_console_defaults,
             save_settings,
             load_bindings,
             save_bindings,
