@@ -39,7 +39,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
     id: 'ember',
     backendPreset: 'ember',
     name: 'Graphite',
-    tagline: 'Neutral graphite',
+    tagline: 'Graphite & lens-coating emerald',
     scheme: 'dark',
     tokens: {
       bg: '#0f1012',
@@ -51,9 +51,9 @@ export const PALETTE_PRESETS: PalettePreset[] = [
       fg: '#ededef',
       'fg-muted': '#a1a4ab',
       'fg-subtle': '#6d7079',
-      accent: '#ededef',
-      'accent-fg': '#0f1012',
-      ok: '#4fc48b',
+      accent: '#5ed4a5',
+      'accent-fg': '#0b110e',
+      ok: '#5ed4a5',
       warn: '#e3b65b',
       danger: '#ef6f68',
     },
@@ -271,5 +271,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* Get27 Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* NEAT Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }

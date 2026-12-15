@@ -1,35 +1,36 @@
 /* ============================================================================
- * Backdrop scenes: the launcher's key art, drawn in code (no image files, no
- * third-party art). Every colour comes from the theme tokens, so each palette,
- * light ones included, gets its own version.
+ * Backdrop scenes: NEAT's procedural optical key art, drawn in code (no image
+ * files, no third-party art). Every colour comes from the 14 theme tokens, so
+ * light and dark palettes alike get a native version.
  *
- *   contours  slow topographic lines (the default)
- *   pines     a conifer forest at night: five ridges of trees, mist, a moon,
- *             fireflies; the ridges shift a little with the pointer
- *   off       the plain page colour
+ *   rays       optical ray fan refracting across a glass arc into a clean
+ *              focal convergence (the default)
+ *   wavefront  sparse stochastic samples on the left resolving across a
+ *              diagonal wavefront into noise-free optical contours
+ *   off        the plain page colour
  *
- * Motion stops while the game runs, while the window is hidden and when the
- * system asks for reduced motion, so the launcher costs nothing next to the
- * game.
+ * Motion stops while the game runs, while the window is hidden, and when the
+ * system asks for reduced motion, so the launcher costs nothing next to play.
  * ============================================================================ */
 
-export type SceneId = 'pines' | 'contours' | 'off'
+export type SceneId = 'rays' | 'wavefront' | 'off'
 
 export const SCENES: { id: SceneId; label: string }[] = [
-  { id: 'contours', label: 'Contours' },
-  { id: 'pines', label: 'Pines' },
+  { id: 'rays', label: 'Rays' },
+  { id: 'wavefront', label: 'Wavefront' },
   { id: 'off', label: 'Off' },
 ]
 
-const SCENE_KEY = 'get27.scene'
+const SCENE_KEY = 'neat.scene'
+const LEGACY_SCENE_KEY = 'get27.scene'
 const W = 1600
 const H = 1000
 
 let host: HTMLElement | null = null
-let current: SceneId = 'contours'
+let current: SceneId = 'rays'
 let pointerFrame = 0
 
-/** Seeded random numbers, so the forest is the same on every start. */
+/** Seeded PRNG so procedural geometry stays identical on every launch. */
 function rng(seed: number): () => number {
   let s = seed >>> 0
   return () => {
@@ -43,181 +44,184 @@ function rng(seed: number): () => number {
 
 const f1 = (n: number): string => n.toFixed(1)
 
-/** One conifer: a zig-zag outline of tiers narrowing to the tip. */
-function pine(x: number, base: number, h: number, w: number, r: () => number): string {
-  const tiers = 5 + Math.floor(r() * 3)
-  const left: string[] = []
-  const right: string[] = []
-  const trunk = Math.max(1.2, w * 0.08)
-  left.push(`${f1(x - trunk)},${f1(base + 4)}`)
-  for (let i = 0; i < tiers; i++) {
-    const t = i / tiers
-    const y = base - h * 0.08 - h * 0.86 * t
-    const outer = w * (1 - t) * (0.86 + r() * 0.28)
-    const inner = outer * 0.42
-    const step = (h * 0.86) / tiers
-    left.push(`${f1(x - outer)},${f1(y)}`, `${f1(x - inner)},${f1(y - step * 0.42)}`)
-    right.unshift(`${f1(x + inner)},${f1(y - step * 0.42)}`, `${f1(x + outer * (0.9 + r() * 0.2))},${f1(y)}`)
+let raysCache = ''
+
+function raysSvg(): string {
+  if (raysCache) return raysCache
+
+  // Incident raw rays from an off-canvas sun/emitter at upper right toward a
+  // curved optical lens element, refracting cleanly into a calm focal point.
+  const srcX = 1660
+  const srcY = -80
+  const focusX = 1140
+  const focusY = 365
+  const lensCx = 1360
+  const lensCy = 260
+  const lensR = 390
+
+  const incident: string[] = []
+  const refracted: string[] = []
+  const causticArcs: string[] = []
+
+  const rayCount = 22
+  for (let i = 0; i < rayCount; i++) {
+    const t = i / (rayCount - 1)
+    // Sample points along the curved lens interface (upper-right arc).
+    const angle = 2.08 + t * 1.18
+    const hitX = lensCx + Math.cos(angle) * lensR
+    const hitY = lensCy + Math.sin(angle) * lensR
+    const isMajor = i % 4 === 2
+    const cls = isMajor ? 'ray-line is-major' : 'ray-line'
+
+    // Incoming raw trace segment (emitter -> lens element)
+    const inDx = hitX - srcX
+    const inDy = hitY - srcY
+    const startX = srcX + inDx * 0.12
+    const startY = srcY + inDy * 0.12
+    incident.push(`<line x1="${f1(startX)}" y1="${f1(startY)}" x2="${f1(hitX)}" y2="${f1(hitY)}" class="${cls}"/>`)
+
+    // Refracted reconstructed ray passing through focus and extending softly
+    const outDx = focusX - hitX
+    const outDy = focusY - hitY
+    const endX = hitX + outDx * 3.1
+    const endY = hitY + outDy * 3.1
+    refracted.push(
+      `<line x1="${f1(hitX)}" y1="${f1(hitY)}" x2="${f1(endX)}" y2="${f1(endY)}" class="${isMajor ? 'ray-refracted is-major' : 'ray-refracted'}"/>`,
+    )
   }
-  return `M${left.join('L')}L${f1(x)},${f1(base - h)}L${right.join('L')}L${f1(x + trunk)},${f1(base + 4)}Z`
-}
 
-interface Ridge {
-  base: number
-  wave: number
-  count: number
-  hMin: number
-  hMax: number
-  /** Leave the middle open so the moon and the title have air. */
-  clearing: number
-}
-
-function ridgePath(ridge: Ridge, seed: number): string {
-  const r = rng(seed)
-  const phase = r() * Math.PI * 2
-  const ground = (x: number): number =>
-    ridge.base + Math.sin(x / 260 + phase) * ridge.wave + Math.sin(x / 97 + phase * 2) * ridge.wave * 0.35
-  let d = `M0,${H}`
-  for (let x = 0; x <= W; x += 40) d += `L${x},${f1(ground(x))}`
-  d += `L${W},${H}Z`
-  for (let i = 0; i < ridge.count; i++) {
-    const x = (i + r() * 0.9) * (W / ridge.count)
-    const mid = Math.abs(x - W * 0.46) / (W * 0.5)
-    const scale = ridge.clearing > 0 ? Math.min(1, 1 - ridge.clearing + mid * 1.25) : 1
-    if (scale <= 0.12) continue
-    const h = (ridge.hMin + r() * (ridge.hMax - ridge.hMin)) * scale
-    d += pine(x, ground(x), h, h * (0.2 + r() * 0.07), r)
+  // Concentric calibration rings centered on the focal point
+  const ringRadii = [44, 110, 200, 320, 470, 650]
+  for (let i = 0; i < ringRadii.length; i++) {
+    const rad = ringRadii[i]
+    causticArcs.push(
+      `<circle cx="${focusX}" cy="${focusY}" r="${rad}" class="${i === 1 || i === 3 ? 'optic-ring is-major' : 'optic-ring'}"/>`,
+    )
   }
-  return d
-}
 
-const RIDGES: Ridge[] = [
-  { base: 610, wave: 22, count: 150, hMin: 26, hMax: 62, clearing: 0 },
-  { base: 660, wave: 26, count: 104, hMin: 46, hMax: 104, clearing: 0 },
-  { base: 730, wave: 30, count: 64, hMin: 90, hMax: 180, clearing: 0.2 },
-  { base: 820, wave: 34, count: 30, hMin: 170, hMax: 320, clearing: 0.55 },
-  { base: 930, wave: 26, count: 12, hMin: 360, hMax: 640, clearing: 0.95 },
-]
+  // Subtle calibration tick marks along the refractive lens arc
+  const ticks: string[] = []
+  for (let i = 0; i <= 36; i++) {
+    const t = i / 36
+    const a = 1.92 + t * 1.48
+    const inner = lensR - (i % 6 === 0 ? 12 : 5)
+    const outer = lensR + 4
+    const x1 = lensCx + Math.cos(a) * inner
+    const y1 = lensCy + Math.sin(a) * inner
+    const x2 = lensCx + Math.cos(a) * outer
+    const y2 = lensCy + Math.sin(a) * outer
+    ticks.push(`<line x1="${f1(x1)}" y1="${f1(y1)}" x2="${f1(x2)}" y2="${f1(y2)}" class="${i % 6 === 0 ? 'optic-tick is-major' : 'optic-tick'}"/>`)
+  }
 
-let pinesCache = ''
+  const arcStartA = 1.9
+  const arcEndA = 3.42
+  const ax1 = lensCx + Math.cos(arcStartA) * lensR
+  const ay1 = lensCy + Math.sin(arcStartA) * lensR
+  const ax2 = lensCx + Math.cos(arcEndA) * lensR
+  const ay2 = lensCy + Math.sin(arcEndA) * lensR
 
-function pinesSvg(): string {
-  if (pinesCache) return pinesCache
-  const r = rng(27)
-  const stars = Array.from({ length: 90 }, (_, i) => {
-    const x = r() * W
-    const y = r() * 520
-    const size = r() < 0.12 ? 1.6 : 0.6 + r() * 0.7
-    const twinkle = i % 7 === 0 ? ' class="twinkle" style="animation-delay:-' + f1(r() * 6) + 's"' : ''
-    return `<circle cx="${f1(x)}" cy="${f1(y)}" r="${f1(size)}" opacity="${(0.25 + r() * 0.6).toFixed(2)}"${twinkle}/>`
-  }).join('')
-  const ridges = RIDGES.map(
-    (ridge, i) => `
-      <g class="ridge ridge-${i}" style="--depth:${i}">
-        <path d="${ridgePath(ridge, 101 + i * 37)}"/>
-      </g>
-      ${i < RIDGES.length - 1 ? `<rect class="mist mist-${i}" x="-200" y="${ridge.base - 70}" width="${W + 400}" height="190" fill="url(#scene-mist)"/>` : ''}`,
-  ).join('')
-  const flies = Array.from({ length: 22 }, () => {
-    const x = 60 + r() * (W - 120)
-    const y = 700 + r() * 250
-    return `<circle class="firefly" cx="${f1(x)}" cy="${f1(y)}" r="${f1(1.6 + r() * 1.8)}" style="animation-delay:-${f1(r() * 9)}s;animation-duration:${f1(6 + r() * 6)}s"/>`
-  }).join('')
-
-  pinesCache = `
-    <svg class="scene-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
-      <defs>
-        <linearGradient id="scene-sky" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" class="sky-top"/>
-          <stop offset="0.55" class="sky-mid"/>
-          <stop offset="0.72" class="sky-low"/>
-        </linearGradient>
-        <radialGradient id="scene-glow" cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0" class="glow-in"/>
-          <stop offset="1" class="glow-out"/>
-        </radialGradient>
-        <radialGradient id="scene-moon" cx="0.42" cy="0.38" r="0.62">
-          <stop offset="0" class="moon-in"/>
-          <stop offset="1" class="moon-out"/>
-        </radialGradient>
-        <linearGradient id="scene-aurora" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" class="aurora-edge"/>
-          <stop offset="0.55" class="aurora-core"/>
-          <stop offset="1" class="aurora-edge"/>
-        </linearGradient>
-        <filter id="scene-soft" x="-20%" y="-40%" width="140%" height="180%">
-          <feGaussianBlur stdDeviation="22"/>
-        </filter>
-        <linearGradient id="scene-mist" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" class="mist-edge"/>
-          <stop offset="0.5" class="mist-core"/>
-          <stop offset="1" class="mist-edge"/>
-        </linearGradient>
-      </defs>
-      <rect width="${W}" height="${H}" fill="url(#scene-sky)"/>
-      <g class="stars">${stars}</g>
-      <g class="aurora" filter="url(#scene-soft)">
-        <path d="M-80,250 C220,120 420,330 700,190 S1180,40 1420,170 L1440,330 C1180,210 960,380 700,330 S240,300 -60,420 Z" fill="url(#scene-aurora)"/>
-        <path class="aurora-2" d="M300,120 C520,40 760,170 980,90 S1350,10 1700,120 L1700,220 C1380,130 1120,250 940,200 S540,150 300,230 Z" fill="url(#scene-aurora)"/>
-      </g>
-      <g class="moon-group">
-        <circle cx="760" cy="330" r="340" fill="url(#scene-glow)"/>
-        <circle cx="760" cy="330" r="150" fill="url(#scene-glow)"/>
-        <circle cx="760" cy="330" r="58" fill="url(#scene-moon)"/>
-      </g>
-      ${ridges}
-      <g class="fireflies">${flies}</g>
-    </svg>`
-  return pinesCache
-}
-
-let contoursCache = ''
-
-function contoursSvg(): string {
-  if (contoursCache) return contoursCache
-  const r = rng(2027)
-  const centers = [
-    { x: 1180, y: 300, rings: 22 },
-    { x: 260, y: 880, rings: 18 },
-    { x: 1500, y: 980, rings: 12 },
-  ]
-  const paths = centers
-    .map((c, ci) => {
-      const waves = Array.from({ length: 4 }, (_, k) => ({ k: k + 2, a: 0.04 + r() * 0.07, p: r() * Math.PI * 2 }))
-      const rings = Array.from({ length: c.rings }, (_, i) => {
-        const base = 30 + i * 34
-        let d = ''
-        for (let s = 0; s <= 96; s++) {
-          const t = (s / 96) * Math.PI * 2
-          let rad = base
-          for (const w of waves) rad += base * w.a * Math.sin(w.k * t + w.p + i * 0.09)
-          d += `${s === 0 ? 'M' : 'L'}${f1(c.x + Math.cos(t) * rad)},${f1(c.y + Math.sin(t) * rad * 0.82)}`
-        }
-        return `<path d="${d}Z" class="${i % 5 === 4 ? 'major' : ''}"/>`
-      }).join('')
-      return `<g class="contour-set contour-${ci}">${rings}</g>`
-    })
-    .join('')
-  contoursCache = `
+  raysCache = `
     <svg class="scene-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <defs>
-        <radialGradient id="scene-glow" cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0" class="glow-in"/>
-          <stop offset="1" class="glow-out"/>
+        <radialGradient id="neat-focal-glow" cx="0.5" cy="0.5" r="0.5">
+          <stop offset="0" class="optic-glow-core"/>
+          <stop offset="0.45" class="optic-glow-mid"/>
+          <stop offset="1" class="optic-glow-edge"/>
         </radialGradient>
+        <linearGradient id="neat-beam-fade" x1="1" y1="0" x2="0" y2="1">
+          <stop offset="0" class="optic-beam-in"/>
+          <stop offset="0.55" class="optic-beam-mid"/>
+          <stop offset="1" class="optic-beam-out"/>
+        </linearGradient>
       </defs>
-      <circle cx="1180" cy="300" r="520" fill="url(#scene-glow)"/>
-      <g class="contours">${paths}</g>
+      <g class="optic-layer optic-depth-1" style="--depth:1">
+        <circle cx="${focusX}" cy="${focusY}" r="520" fill="url(#neat-focal-glow)" class="optic-bloom"/>
+        <g class="optic-rings">${causticArcs.join('')}</g>
+      </g>
+      <g class="optic-layer optic-depth-2" style="--depth:2">
+        <g class="optic-incident">${incident.join('')}</g>
+        <g class="optic-refracted" stroke="url(#neat-beam-fade)">${refracted.join('')}</g>
+      </g>
+      <g class="optic-layer optic-depth-3" style="--depth:3">
+        <path d="M${f1(ax1)},${f1(ay1)} A${lensR},${lensR} 0 0,1 ${f1(ax2)},${f1(ay2)}" class="optic-lens-arc"/>
+        <g class="optic-ticks">${ticks.join('')}</g>
+        <circle cx="${focusX}" cy="${focusY}" r="3.5" class="optic-focus-core"/>
+        <circle cx="${focusX}" cy="${focusY}" r="12" class="optic-focus-halo"/>
+      </g>
     </svg>`
-  return contoursCache
+  return raysCache
+}
+
+let wavefrontCache = ''
+
+function wavefrontSvg(): string {
+  if (wavefrontCache) return wavefrontCache
+
+  const r = rng(2027)
+  // Diagonal reconstruction boundary: raw stochastic samples on upper-left,
+  // smooth reconstructed optical curves on lower-right.
+  const dots: string[] = []
+  for (let i = 0; i < 240; i++) {
+    const x = r() * W
+    const y = r() * H
+    // Diagonal split: x * 0.55 + y < 860 is the raw-sample region
+    const dist = 880 - (x * 0.52 + y)
+    if (dist < -40) continue
+    const edgeFade = Math.max(0.08, Math.min(0.65, dist / 420))
+    const rad = r() < 0.14 ? 1.7 : 0.9 + r() * 0.6
+    dots.push(`<circle cx="${f1(x)}" cy="${f1(y)}" r="${f1(rad)}" opacity="${edgeFade.toFixed(2)}"/>`)
+  }
+
+  // Smooth reconstructed curves on the right side
+  const curves: string[] = []
+  const centers = [
+    { x: 1220, y: 310, rings: 18 },
+    { x: 1460, y: 840, rings: 12 },
+  ]
+  centers.forEach((c, ci) => {
+    const waves = Array.from({ length: 3 }, (_, k) => ({ k: k + 2, a: 0.03 + r() * 0.05, p: r() * Math.PI * 2 }))
+    const rings = Array.from({ length: c.rings }, (_, i) => {
+      const base = 36 + i * 36
+      let d = ''
+      for (let s = 0; s <= 96; s++) {
+        const t = (s / 96) * Math.PI * 2
+        let rad = base
+        for (const w of waves) rad += base * w.a * Math.sin(w.k * t + w.p + i * 0.08)
+        d += `${s === 0 ? 'M' : 'L'}${f1(c.x + Math.cos(t) * rad)},${f1(c.y + Math.sin(t) * rad * 0.84)}`
+      }
+      return `<path d="${d}Z" class="${i % 5 === 4 ? 'major' : ''}"/>`
+    }).join('')
+    curves.push(`<g class="contour-set contour-${ci}">${rings}</g>`)
+  })
+
+  wavefrontCache = `
+    <svg class="scene-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <defs>
+        <radialGradient id="neat-wf-glow" cx="0.5" cy="0.5" r="0.5">
+          <stop offset="0" class="optic-glow-core"/>
+          <stop offset="1" class="optic-glow-edge"/>
+        </radialGradient>
+        <clipPath id="neat-wf-clean">
+          <polygon points="1600,0 1600,1000 0,1000 0,880 1600,48"/>
+        </clipPath>
+      </defs>
+      <circle cx="1220" cy="310" r="500" fill="url(#neat-wf-glow)" class="optic-bloom"/>
+      <g class="wavefront-samples">${dots.join('')}</g>
+      <g class="contours" clip-path="url(#neat-wf-clean)">${curves.join('')}</g>
+      <line x1="0" y1="880" x2="1600" y2="48" class="wavefront-sweep"/>
+    </svg>`
+  return wavefrontCache
 }
 
 export function readScene(): SceneId {
   try {
     const value = localStorage.getItem(SCENE_KEY)
-    return SCENES.some(s => s.id === value) ? (value as SceneId) : 'contours'
+    if (value && SCENES.some(s => s.id === value)) return value as SceneId
+    const legacy = localStorage.getItem(LEGACY_SCENE_KEY)
+    if (legacy === 'off') return 'off'
+    return 'rays'
   } catch {
-    return 'contours'
+    return 'rays'
   }
 }
 
@@ -234,10 +238,10 @@ export function setScene(id: SceneId): void {
 function draw(): void {
   if (!host) return
   host.dataset.scene = current
-  host.innerHTML = current === 'pines' ? pinesSvg() : current === 'contours' ? contoursSvg() : ''
+  host.innerHTML = current === 'rays' ? raysSvg() : current === 'wavefront' ? wavefrontSvg() : ''
 }
 
-/** Moves the ridges a few pixels with the pointer, at most once a frame. */
+/** Shifts optical layers subtly with the pointer, at most once a frame. */
 function onPointer(event: PointerEvent): void {
   if (!host || pointerFrame || host.classList.contains('is-still')) return
   const x = event.clientX / window.innerWidth - 0.5

@@ -268,7 +268,7 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
-    // The launcher's default ("ember", shown as Forest): forest green on black.
+    // NEAT default ("ember", shown as Graphite): matte graphite with lens-coating emerald accent.
     const EMBER: Self = Self {
         bg: [0x0f, 0x10, 0x12],
         bg_elevated: [0x15, 0x16, 0x1a],
@@ -279,8 +279,8 @@ impl OverlayPalette {
         fg: [0xed, 0xed, 0xef],
         fg_muted: [0xa1, 0xa4, 0xab],
         fg_subtle: [0x6d, 0x70, 0x79],
-        accent: [0xed, 0xed, 0xef],
-        ok: [0x4f, 0xc4, 0x8b],
+        accent: [0x5e, 0xd4, 0xa5],
+        ok: [0x5e, 0xd4, 0xa5],
         warn: [0xe3, 0xb6, 0x5b],
         danger: [0xef, 0x6f, 0x68],
     };

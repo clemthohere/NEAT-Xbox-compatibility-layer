@@ -19,7 +19,7 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'Get27 Core (whiskey.exe)',
+    label: 'NEAT Core (whiskey.exe)',
     shortLabel: 'whiskey.exe',
     ext: 'exe',
     help: 'Path to whiskey.exe',
@@ -159,7 +159,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'closeOnLaunch',
     label: 'Close Launcher on Play',
-    description: 'Closes Get27 once the game starts to free WebView RAM. Turn off to keep the Console and live stats open while playing.',
+    description: 'Closes NEAT once the game starts to free WebView RAM. Turn off to keep the Console and live stats open while playing.',
     control: 'toggle',
   },
   {

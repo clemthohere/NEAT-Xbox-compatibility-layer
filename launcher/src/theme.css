@@ -1,5 +1,5 @@
 /* ============================================================================
- * Get27 Launcher — Design Token System
+ * NEAT Launcher — Design Token System
  * ----------------------------------------------------------------------------
  * Edit any block below (or use the in-app Palette Studio) to re-skin the
  * entire desktop launcher. Every surface, border, ink, control, and status
@@ -34,9 +34,9 @@
   --fg: #ededef;
   --fg-muted: #a1a4ab;
   --fg-subtle: #6d7079;
-  --accent: #ededef;
-  --accent-fg: #0f1012;
-  --ok: #4fc48b;
+  --accent: #5ed4a5;
+  --accent-fg: #0b110e;
+  --ok: #5ed4a5;
   --warn: #e3b65b;
   --danger: #ef6f68;
 }

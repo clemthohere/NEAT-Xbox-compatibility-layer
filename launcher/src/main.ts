@@ -630,9 +630,9 @@ function observeRuntime(text: string): void {
 function resetLiveMetrics(kind: ProcessKind): void {
   Object.assign(runtime, { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
-  if (kind === 'shaders') {
+  if (kind === 'shaders' || kind === 'pipelines') {
     shaderStats = {
-      phase: 'shaders',
+      phase: kind,
       translated: null,
       total: null,
       cached: null,
@@ -641,6 +641,17 @@ function resetLiveMetrics(kind: ProcessKind): void {
     }
     shaderPipelineSum = 0
   }
+}
+
+function formatWorkersSummary(p: ProcessStatus | undefined, compact = false): string {
+  if (!p || p.workers == null) return ''
+  const w = p.workers
+  const throttled = p.workersMax != null && w < p.workersMax
+  if (compact) return `${w}w`
+  const base = throttled
+    ? `${w} / ${p.workersMax} workers`
+    : `${w} ${w === 1 ? 'worker' : 'workers'}`
+  return p.workersNote ? `${base} · ${p.workersNote}` : base
 }
 
 function ingestLogMetrics(line: LogLine): void {
@@ -660,7 +671,7 @@ function ingestLogMetrics(line: LogLine): void {
     }
   }
 
-  if (process?.active && process.kind === 'shaders') {
+  if (process?.active && (process.kind === 'shaders' || process.kind === 'pipelines')) {
     let changed = false
     const pipeProg = text.match(/PROGRESS\s+(\d+)\/(\d+)\s+pipelines/i)
     if (pipeProg) {
@@ -671,9 +682,14 @@ function ingestLogMetrics(line: LogLine): void {
     } else {
       const prog = text.match(/PROGRESS\s+(\d+)\/(\d+)/i)
       if (prog) {
-        shaderStats.phase = 'shaders'
-        shaderStats.translated = Number.parseInt(prog[1], 10)
-        shaderStats.total = Number.parseInt(prog[2], 10)
+        shaderStats.phase = process.kind === 'pipelines' ? 'pipelines' : 'shaders'
+        if (shaderStats.phase === 'pipelines') {
+          shaderStats.pipelines = Number.parseInt(prog[1], 10)
+          shaderStats.pipelineTotal = Number.parseInt(prog[2], 10)
+        } else {
+          shaderStats.translated = Number.parseInt(prog[1], 10)
+          shaderStats.total = Number.parseInt(prog[2], 10)
+        }
         changed = true
       }
     }
@@ -720,8 +736,9 @@ function getPageTitleHtml(): string {
   if (tab === 'Setup') return 'PC Setup'
   if (tab !== 'Play') return esc(tab)
   if (process?.active && process.kind === 'play') return 'Game running'
-  if (process?.active && process.kind === 'shaders') return 'Preparing shaders and pipelines'
-  if (!ready) return 'Set up Get27'
+  if (process?.active && process.kind === 'shaders') return 'Preparing shaders'
+  if (process?.active && process.kind === 'pipelines') return 'Compiling pipelines'
+  if (!ready) return 'Set up NEAT'
   return 'Ready to play'
 }
 
@@ -730,7 +747,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? 'Changes save automatically and apply on your next launch.'
-        : 'Two steps: point Get27 at the game and at whiskey.exe. Everything else is set up for you.'
+        : 'Two steps: point NEAT at the game and at whiskey.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
@@ -757,12 +774,14 @@ function updateTopbarLiveChip(): void {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
         label.textContent = `Running ${elapsed}${fpsPart}`
-      } else if (process.kind === 'shaders') {
+      } else if (process.kind === 'shaders' || process.kind === 'pipelines') {
         const pct =
           process.done != null && process.total != null && process.total > 0
             ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
-        label.textContent = `${shaderStats.phase === 'pipelines' ? 'Pipelines' : 'Shaders'}${pct}`
+        const wk = formatWorkersSummary(process, true)
+        const wkPart = wk ? ` · ${wk}` : ''
+        label.textContent = `${process.kind === 'pipelines' ? 'Pipelines' : 'Shaders'}${pct}${wkPart}`
       } else {
         label.textContent = 'NV Profile…'
       }
@@ -833,7 +852,12 @@ function updateLaunchButtons(): void {
     const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
     sub = `Running ${elapsed}${telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''}`
   } else if (isRunning) {
-    sub = process?.kind === 'shaders' ? 'Preparing shaders and pipelines' : 'Applying NVIDIA profile'
+    sub =
+      process?.kind === 'shaders'
+        ? 'Preparing shaders'
+        : process?.kind === 'pipelines'
+          ? 'Compiling pipelines'
+          : 'Applying NVIDIA profile'
   } else if (!ready) {
     sub = 'Finish setup first'
   }
@@ -883,12 +907,14 @@ function updateChrome(): void {
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         statusText.textContent = `Running · ${elapsed}`
-      } else if (process.kind === 'shaders') {
+      } else if (process.kind === 'shaders' || process.kind === 'pipelines') {
         const pct =
           process.done != null && process.total != null && process.total > 0
             ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
-        statusText.textContent = `${shaderStats.phase === 'pipelines' ? 'Pipelines' : 'Shaders'}${pct}`
+        const wk = formatWorkersSummary(process, true)
+        const wkPart = wk ? ` · ${wk}` : ''
+        statusText.textContent = `${process.kind === 'pipelines' ? 'Pipelines' : 'Shaders'}${pct}${wkPart}`
       } else {
         statusText.textContent = 'NV Profile…'
       }
@@ -1103,31 +1129,38 @@ function updateHeroLiveReadout(): void {
 function updateShaderDrawer(): void {
   const drawer = el('shader-drawer')
   if (!drawer) return
-  const show = !!process?.active && process.kind === 'shaders'
+  const show = !!process?.active && (process.kind === 'shaders' || process.kind === 'pipelines')
   drawer.hidden = !show
   if (!show || !process) return
 
+  const titleEl = el('shader-drawer-heading')
   const msgEl = el('shader-msg')
+  const workersBadge = el('shader-workers')
   const pctEl = el('shader-pct')
   const track = el('shader-track')
   const fill = el('shader-fill')
+  const cLabel1 = el('shader-c-label-1')
+  const cLabel2 = el('shader-c-label-2')
   const cTrans = el('shader-c-translated')
   const cCached = el('shader-c-cached')
-  const cPipes = el('shader-c-pipelines')
+  const cWorkers = el('shader-c-workers')
   const cElapsed = el('shader-c-elapsed')
   const cancelBtn = el<HTMLButtonElement>('shader-cancel')
 
-  const inPipelines = shaderStats.phase === 'pipelines'
+  const inPipelines = process.kind === 'pipelines'
   const done = inPipelines ? (process.done ?? shaderStats.pipelines) : (process.done ?? shaderStats.translated)
   const total = inPipelines ? (process.total ?? shaderStats.pipelineTotal) : (process.total ?? shaderStats.total)
   const hasDeterminate = done != null && total != null && total > 0
   const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
 
+  if (titleEl) {
+    titleEl.textContent = inPipelines ? 'Compiling Pipelines' : 'Preparing Shaders'
+  }
   if (msgEl) {
     if (inPipelines) {
       msgEl.textContent = hasDeterminate
-        ? `Compiling pipelines · ${done.toLocaleString()} / ${total.toLocaleString()}`
-        : 'Compiling pipelines…'
+        ? `Offline pipeline compile · ${done.toLocaleString()} / ${total.toLocaleString()}`
+        : 'Loading recorded pipelines (game closed)…'
     } else if (hasDeterminate) {
       msgEl.textContent = `Translating shaders · ${done.toLocaleString()} / ${total.toLocaleString()}`
     } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
@@ -1138,24 +1171,35 @@ function updateShaderDrawer(): void {
   }
   if (cancelBtn) cancelBtn.disabled = stopping
 
+  const workersText = formatWorkersSummary(process)
+  if (workersBadge) {
+    workersBadge.hidden = !workersText
+    workersBadge.textContent = workersText
+    workersBadge.classList.toggle('is-throttled', Boolean(process.workersNote))
+  }
+
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   if (track && fill) {
     track.classList.toggle('indeterminate', !hasDeterminate)
     fill.style.width = pct != null ? `${pct}%` : '34%'
   }
 
+  if (cLabel1) cLabel1.textContent = inPipelines ? 'Pipelines' : 'Translated'
+  if (cLabel2) cLabel2.textContent = inPipelines ? 'Mode' : 'Cached'
+
   if (cTrans) {
-    const tDone = inPipelines ? shaderStats.translated : done
-    const tTotal = inPipelines ? shaderStats.total : total
     cTrans.textContent =
-      tDone != null && tTotal != null ? `${tDone.toLocaleString()} / ${tTotal.toLocaleString()}` : tDone != null ? tDone.toLocaleString() : '—'
+      done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'
   }
-  if (cCached) cCached.textContent = shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'
-  if (cPipes) {
-    const pDone = inPipelines ? done : shaderStats.pipelines
-    const pTotal = inPipelines ? total : shaderStats.pipelineTotal
-    cPipes.textContent =
-      pDone != null && pTotal != null ? `${pDone.toLocaleString()} / ${pTotal.toLocaleString()}` : pDone != null ? pDone.toLocaleString() : '—'
+  if (cCached) {
+    cCached.textContent = inPipelines
+      ? 'Offline (no game)'
+      : shaderStats.cached != null
+        ? shaderStats.cached.toLocaleString()
+        : '—'
+  }
+  if (cWorkers) {
+    cWorkers.textContent = workersText || '—'
   }
   if (cElapsed) {
     cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
@@ -1317,9 +1361,91 @@ function renderQuickGraphicsInner(): string {
     ${renderRequiredRuntimesBanner()}`
 }
 
+function renderSignalPathInner(): string {
+  const up = settingValue('upscaler')
+  const rr = settingValue('ray_reconstruction')
+  const fg = settingValue('frame_generation')
+  const gen = settingValue('frame_generator')
+  const gi = settingValue('global_illumination_quality')
+  const giRange = config.launch.giUltraRange || 'medium'
+
+  const usesDlss = up === 'dlss' || (up === 'default' && isNvidiaGpu())
+  const nativeRr = usesDlss && rr === 'on'
+
+  const fgActive = fg !== 'default' && fg !== 'off'
+  const fgStage = fgActive
+    ? gen === 'xess'
+      ? `XeSS FG ${fg === '2x' || fg === '3x' || fg === '4x' ? '2×' : esc(fg)}`
+      : `DLSS FG ${esc(fg.replace('x', '×'))}`
+    : 'Direct Present'
+
+  const upscalerStage = nativeRr
+    ? 'DLSS Ray Reconstruction'
+    : usesDlss
+      ? 'DLSS Super Resolution'
+      : up === 'xess'
+        ? 'Intel XeSS'
+        : 'Native Resolution'
+
+  const giPill =
+    gi === 'ultra'
+      ? giRange === 'wide'
+        ? 'Ultra GI Wide'
+        : giRange === 'max'
+          ? 'Ultra GI Max'
+          : 'Ultra GI'
+      : 'Oct16 RT Normals'
+
+  if (nativeRr) {
+    return `
+      <div class="signal-main">
+        <span class="signal-state"><span class="dot ok"></span>Native RR Path</span>
+        <span class="signal-chain">
+          <span class="signal-node is-accent">Raw Sun + Lamp Rays</span>
+          <span class="signal-arrow" aria-hidden="true">→</span>
+          <span class="signal-node">DLSS Ray Reconstruction</span>
+          <span class="signal-arrow" aria-hidden="true">→</span>
+          <span class="signal-node">${fgStage}</span>
+        </span>
+      </div>
+      <div class="signal-meta">
+        <span class="signal-pill is-accent">−12 passes/frame</span>
+        <span class="signal-pill">Leaf Alpha 0xD5</span>
+        <span class="signal-pill">${esc(giPill)}</span>
+      </div>`
+  }
+
+  return `
+    <div class="signal-main">
+      <span class="signal-state"><span class="dot"></span>Filtered Path</span>
+      <span class="signal-chain">
+        <span class="signal-node">4-spp Anti-Grain Shadows</span>
+        <span class="signal-arrow" aria-hidden="true">→</span>
+        <span class="signal-node">${upscalerStage}</span>
+        <span class="signal-arrow" aria-hidden="true">→</span>
+        <span class="signal-node">${fgStage}</span>
+      </span>
+    </div>
+    <div class="signal-meta">
+      <span class="signal-pill">${esc(giPill)}</span>
+      <span class="signal-pill">Enable DLSS + RR for raw path</span>
+    </div>`
+}
+
+function updateSignalPath(): void {
+  const bar = el('signal-bar')
+  if (!bar) return
+  const up = settingValue('upscaler')
+  const usesDlss = up === 'dlss' || (up === 'default' && isNvidiaGpu())
+  const nativeRr = usesDlss && settingValue('ray_reconstruction') === 'on'
+  bar.classList.toggle('is-raw', nativeRr)
+  bar.innerHTML = renderSignalPathInner()
+}
+
 function updateQuickGraphics(): void {
   const host = el('quick-graphics-body')
   if (host) host.innerHTML = renderQuickGraphicsInner()
+  updateSignalPath()
   updateChrome()
 }
 
@@ -1372,7 +1498,7 @@ function renderPlay(): string {
   if (!ready) {
     return `
       <div class="home is-setup">
-        <section class="overview" aria-label="Get27">
+        <section class="overview" aria-label="NEAT">
           <div class="overview-copy">
             <h1 class="hero-title" id="hero-title">${getPageTitleHtml()}</h1>
             <p class="hero-meta" id="hero-meta">${esc(getTopbarSubtitle())}</p>
@@ -1400,6 +1526,9 @@ function renderPlay(): string {
           <button type="button" class="hero-play" data-action="topbar-launch" disabled></button>
         </div>
       </section>
+      <section class="signal-bar glass${(settingValue('upscaler') === 'dlss' || (settingValue('upscaler') === 'default' && isNvidiaGpu())) && settingValue('ray_reconstruction') === 'on' ? ' is-raw' : ''}" id="signal-bar" aria-label="Active render signal path">
+        ${renderSignalPathInner()}
+      </section>
       <section class="live-panel glass" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
           <span class="live-stat-label">Frame rate</span>
@@ -1415,25 +1544,26 @@ function renderPlay(): string {
         </div>
         <div class="live-runtime" id="telemetry-runtime"></div>
       </section>
-      <div class="shader-drawer glass" id="shader-drawer" aria-label="Shader preparation" hidden>
+      <div class="shader-drawer glass" id="shader-drawer" aria-label="Shader and pipeline preparation" hidden>
         <div class="shader-drawer-top">
           <div class="shader-drawer-title">
             <span class="dot live"></span>
-            <span>Preparing Shaders and Pipelines</span>
+            <span id="shader-drawer-heading">Preparing Shaders</span>
             <span class="shader-drawer-msg" id="shader-msg">Starting…</span>
           </div>
           <div class="shader-drawer-right">
+            <span class="shader-workers-badge" id="shader-workers" hidden></span>
             <span class="shader-pct" id="shader-pct">…</span>
             <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">Cancel</button>
           </div>
         </div>
-        <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="Shader preparation progress">
+        <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="Preparation progress">
           <div class="progress-fill" id="shader-fill"></div>
         </div>
         <dl class="shader-counters">
-          <div class="shader-counter"><dt>Translated</dt><dd id="shader-c-translated">—</dd></div>
-          <div class="shader-counter"><dt>Cached</dt><dd id="shader-c-cached">—</dd></div>
-          <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">—</dd></div>
+          <div class="shader-counter"><dt id="shader-c-label-1">Translated</dt><dd id="shader-c-translated">—</dd></div>
+          <div class="shader-counter"><dt id="shader-c-label-2">Cached</dt><dd id="shader-c-cached">—</dd></div>
+          <div class="shader-counter"><dt>Workers</dt><dd id="shader-c-workers">—</dd></div>
           <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
         </dl>
       </div>
@@ -1709,7 +1839,7 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            <strong>NVIDIA only:</strong> Get27 supports NVIDIA GeForce RTX GPUs. DLSS needs one; Intel XeSS also runs on other GPUs.
+            <strong>NVIDIA only:</strong> NEAT supports NVIDIA GeForce RTX GPUs. DLSS needs one; Intel XeSS also runs on other GPUs.
           </p>
         </div>
       </div>`
@@ -1722,7 +1852,7 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Get27 RTX Default:</strong> NVIDIA DLSS Performance + Ray Reconstruction + Intel XeSS 2× Frame Generation + Reflex. Switch Frame Generator to DLSS (with optional MFG-Unlocker) for Streamline 2×–4×.
+          <strong>NEAT RTX Default:</strong> NVIDIA DLSS Performance + Ray Reconstruction + Intel XeSS 2× Frame Generation + Reflex. Switch Frame Generator to DLSS (with optional MFG-Unlocker) for Streamline 2×–4×.
         </p>
       </div>
       <div class="callout-actions">
@@ -1731,7 +1861,7 @@ function renderUpscalingCallout(): string {
             ? `<button type="button" class="btn sm primary" data-action="install-required-runtimes">${icons.download}<span>Install Missing (${missingReq.length})</span></button>`
             : ''
         }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Get27 RTX Default</button>
+        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply NEAT RTX Default</button>
       </div>
     </div>`
 }
@@ -1994,7 +2124,7 @@ function renderAppearanceSection(): string {
               <label for="auto-update" class="setting-label">Automatic updates</label>
             </div>
             <p class="setting-desc">${boot.updatesEnabled
-              ? 'Install verified updates and restart Get27 on startup. Leave off to review updates first.'
+              ? 'Install verified updates and restart NEAT on startup. Leave off to review updates first.'
               : 'Updates are unavailable in this local build.'}</p>
           </div>
           <div class="setting-control-cell">
@@ -2027,7 +2157,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Color Theme</span>
             </div>
-            <p class="setting-desc">Applies to the Get27 launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Graphite is the default.</p>
+            <p class="setting-desc">Applies to the NEAT launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Graphite with lens-coating emerald is the default.</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -2443,7 +2573,7 @@ function renderFilteredSettingsView(): string {
 
   if (!sections) {
     if (onlyModified && !words.length) {
-      return `<div class="empty-state">All settings match Get27 defaults.</div>`
+      return `<div class="empty-state">All settings match NEAT defaults.</div>`
     }
     return `<div class="empty-state">No${onlyModified ? ' modified' : ''} settings match “${esc(search.trim())}”.</div>`
   }
@@ -2603,7 +2733,7 @@ function renderSettings(): string {
             placeholder="Search all settings… (Ctrl+K)" autocomplete="off" spellcheck="false" aria-label="Search all settings">
           <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${search ? '' : ' hidden'}>${icons.close}</button>
         </div>
-        <button type="button" class="filter-pill" id="filter-modified-btn" data-action="toggle-modified-filter" aria-pressed="${onlyModified}" title="Show only settings changed from Get27 defaults">
+        <button type="button" class="filter-pill" id="filter-modified-btn" data-action="toggle-modified-filter" aria-pressed="${onlyModified}" title="Show only settings changed from NEAT defaults">
           <span>Modified</span><span class="filter-pill-count" id="settings-modified-count">${counts.total}</span>
         </button>
         <button type="button" class="btn sm ghost" data-action="reload-settings" title="Reload settings.ini from disk">
@@ -2948,7 +3078,7 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
     if (!matching.length) {
       const msg = logSearch.trim()
         ? `No log lines match “${esc(logSearch.trim())}”.`
-        : `No ${logFilter === 'all' ? '' : logFilter + ' '}output yet. Launch the game or prepare shaders and pipelines to stream live logs.`
+        : `No ${logFilter === 'all' ? '' : logFilter + ' '}output yet. Launch the game, prepare shaders, or compile pipelines to stream live logs.`
       output.innerHTML = `<div class="console-empty">${msg}</div>`
       return
     }
@@ -3314,6 +3444,9 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   if (kind === 'play' && !ready) return
   starting = true
   resetLiveMetrics(kind)
+  if ((kind === 'shaders' || kind === 'pipelines') && tab !== 'Play' && tab !== 'Console') {
+    selectTab('Play')
+  }
   updateChrome()
   setNotice()
 
@@ -3521,7 +3654,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 function applyBestPreset(): void {
   if (isNvidiaGpu()) {
     config.launch.useMfgUnlocker = false
-    void saveConfig('Get27 RTX Default').catch(() => undefined)
+    void saveConfig('NEAT RTX Default').catch(() => undefined)
     const preset: Values = {
       upscaler: 'dlss',
       upscaler_mode: 'performance',
@@ -3772,7 +3905,7 @@ function renderSaves(): string {
         <div class="runtimes-summary-top">
           <span class="card-title">Coming from LarpCity?</span>
         </div>
-        <div class="runtimes-dir is-text"><span class="runtimes-dir-text">Bring your story saves over. Your current Get27 saves are backed up first, never deleted.</span></div>
+        <div class="runtimes-dir is-text"><span class="runtimes-dir-text">Bring your story saves over. Your current NEAT saves are backed up first, never deleted.</span></div>
       </div>
       <div class="runtimes-top-actions">
         <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
@@ -4099,10 +4232,10 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `Get27 v${updateInfo.latestVersion} is available — click to install`
+      railBtn.title = `NEAT v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `Get27 v${version} — check for updates (GitHub)`
+      railBtn.title = `NEAT v${version} — check for updates (GitHub)`
     }
   }
 
@@ -4142,7 +4275,7 @@ function drawUpdateUi(): void {
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>Get27 v${esc(updateInfo.latestVersion)} is available</strong>
+          <strong>NEAT v${esc(updateInfo.latestVersion)} is available</strong>
           <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
@@ -4175,7 +4308,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
         await installUpdate()
       }
     } else if (manual) {
-      setNotice(`Get27 v${info.currentVersion} is up to date.`)
+      setNotice(`NEAT v${info.currentVersion} is up to date.`)
     }
   } catch (error) {
     if (manual) setNotice(error, true)
@@ -4710,12 +4843,15 @@ function mountShell(): void {
       <div class="scene-shade" aria-hidden="true"></div>
 
       <header class="appbar" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region aria-label="Get27">
-          <svg class="brand-mark" viewBox="0 0 32 34" aria-hidden="true">
-            <path d="M16 2L24 13H20L27 22H22L29 31H3L10 22H5L12 13H8Z" fill="var(--accent)"/>
-            <path d="M14.5 31H17.5V34H14.5Z" fill="currentColor"/>
+        <div class="brand" data-tauri-drag-region aria-label="NEAT">
+          <svg class="brand-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <path d="M14 3.25A10.75 10.75 0 1 0 24.75 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0.88"/>
+            <path d="M24.2 3.8L14 14" stroke="var(--accent)" stroke-width="1.9" stroke-linecap="round"/>
+            <path d="M19.4 3.4L14 14" stroke="var(--accent)" stroke-width="1.15" stroke-linecap="round" opacity="0.52"/>
+            <path d="M24.6 8.6L14 14" stroke="var(--accent)" stroke-width="1.15" stroke-linecap="round" opacity="0.52"/>
+            <circle cx="14" cy="14" r="2.75" fill="var(--accent)"/>
           </svg>
-          <span class="brand-name" data-tauri-drag-region>Get<b>27</b></span>
+          <span class="brand-name" data-tauri-drag-region>NEAT</span>
         </div>
         <nav class="rail-nav appnav" role="tablist" aria-orientation="horizontal" aria-label="Primary views">
           ${TABS.map(
@@ -4754,7 +4890,7 @@ function mountShell(): void {
         </header>
         <main class="canvas" id="canvas">
           <div class="canvas-inner">
-            <div class="update-banner" id="update-banner" role="region" aria-label="Get27 update" hidden></div>
+            <div class="update-banner" id="update-banner" role="region" aria-label="NEAT update" hidden></div>
             <div class="notice" id="notice" role="status" hidden></div>
             <div id="pane" role="tabpanel"></div>
           </div>
@@ -4768,13 +4904,18 @@ function mountShell(): void {
               <span class="live-chip-label" id="topbar-live-label"></span>
             </span>
           </button>
-          <p class="foundation-credit" title="Get27 is based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation">
-            <button type="button" class="creator-tag" data-action="fork-github" title="Open Get27 on GitHub">Get27 on GitHub ↗</button>
+          <p class="foundation-credit" title="NEAT is based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation">
+            <button type="button" class="creator-tag" data-action="fork-github" title="Open NEAT on GitHub">NEAT on GitHub ↗</button>
             <span>based on Whiskey by frizzynero; credit goes to Skuza and Vodka for the foundation</span>
           </p>
-          <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
-            ${icons.shaders}<span>Prepare Shaders and Pipelines</span>
-          </button>
+          <div class="actionbar-tools">
+            <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
+              ${icons.shaders}<span>Prepare Shaders</span>
+            </button>
+            <button type="button" class="btn text" data-process="pipelines" title="Compile recorded pipelines with the game closed to free RAM for compile workers">
+              ${icons.runtimes}<span>Compile Pipelines</span>
+            </button>
+          </div>
         </footer>
       </div>
     </div>
@@ -4806,11 +4947,6 @@ async function main(): Promise<void> {
       const wasActive = !!process?.active
       process = payload
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
-      if (process.active && process.kind === 'shaders' && /^compiling pipelines/i.test(process.message)) {
-        shaderStats.phase = 'pipelines'
-        shaderStats.pipelines = process.done
-        shaderStats.pipelineTotal = process.total
-      }
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null
@@ -4831,7 +4967,8 @@ async function main(): Promise<void> {
         ingestLogMetrics(line)
         const looksShader =
           currentKind === 'shaders' ||
-          /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
+          currentKind === 'pipelines' ||
+          /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+|COMPILE_LIMIT )/i.test(line.text.trim())
         return {
           ...line,
           category: looksShader ? 'shaders' : 'game',

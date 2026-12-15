@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Get27",
+  "productName": "NEAT",
   "version": "0.1.2",
   "identifier": "app.whiskey.launcher",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "Get27",
+      "title": "NEAT",
       "decorations": false,
       "width": 1040,
       "height": 700,

@@ -1,6 +1,6 @@
 export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
-export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ProcessKind = 'play' | 'shaders' | 'pipelines' | 'profile'
 export type SettingsTab = 'graphics' | 'quality' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
@@ -115,6 +115,9 @@ export interface ProcessStatus {
   message: string
   done: number | null
   total: number | null
+  workers: number | null
+  workersMax: number | null
+  workersNote: string | null
   failed: boolean
 }
 

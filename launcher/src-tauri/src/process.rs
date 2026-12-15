@@ -22,6 +22,7 @@ use crate::{
 pub enum Kind {
     Play,
     Shaders,
+    Pipelines,
     Profile,
 }
 
@@ -29,7 +30,8 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::Play => "Play",
-            Self::Shaders => "Prepare Shaders and Pipelines",
+            Self::Shaders => "Prepare Shaders",
+            Self::Pipelines => "Compile Pipelines",
             Self::Profile => "NVIDIA Shader Profile",
         }
     }
@@ -43,6 +45,9 @@ struct Status {
     message: String,
     done: Option<u64>,
     total: Option<u64>,
+    workers: Option<u32>,
+    workers_max: Option<u32>,
+    workers_note: Option<String>,
     failed: bool,
 }
 
@@ -490,6 +495,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
+    if kind == Kind::Pipelines {
+        return Ok(child);
+    }
 
     child
         .arg("run")
@@ -509,6 +517,74 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+fn parse_kv_u32(line: &str, key: &str) -> Option<u32> {
+    let needle = format!("{key}=");
+    let pos = line.find(&needle)?;
+    let rest = &line[pos + needle.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn observe_workers(line: &str, status: &mut Status) -> bool {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("COMPILE_LIMIT ") {
+        let mut parts = rest.split_whitespace();
+        let reason = parts.next().unwrap_or("");
+        let count = parts.next().and_then(|n| n.parse::<u32>().ok());
+        match (reason, count) {
+            ("commit", Some(n)) => {
+                status.workers = Some(n);
+                status.workers_note = Some("commit limit".into());
+                return true;
+            }
+            ("ram", Some(n)) => {
+                status.workers = Some(n);
+                status.workers_note = Some("RAM limit".into());
+                return true;
+            }
+            ("none", _) => {
+                if status.workers_max.is_some() {
+                    status.workers = status.workers_max;
+                }
+                status.workers_note = None;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if trimmed.contains("host pipeline workers: started") {
+        let steady = parse_kv_u32(trimmed, "workers");
+        let held = parse_kv_u32(trimmed, "while_held");
+        if let Some(active) = held.or(steady) {
+            let max = steady.map_or(active, |s| s.max(active));
+            status.workers = Some(active);
+            status.workers_max = Some(max);
+            status.workers_note = None;
+            return true;
+        }
+    }
+    if trimmed.contains("host pipeline workers: low Windows memory headroom") {
+        if let Some(n) = parse_kv_u32(trimmed, "workers") {
+            status.workers = Some(n);
+            status.workers_note = Some("low memory".into());
+            return true;
+        }
+    }
+    if trimmed.starts_with("timing ") {
+        if let Some(n) = parse_kv_u32(trimmed, "workers") {
+            status.workers = Some(n);
+            status.workers_max = Some(n);
+            return true;
+        }
+    }
+    false
+}
+
+fn default_shader_workers() -> u32 {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    ((logical * 3) / 4).clamp(2, 24) as u32
 }
 
 fn progress(text: &str) -> Option<(u64, u64)> {
@@ -644,7 +720,7 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        if kind == Kind::Play {
+        if matches!(kind, Kind::Play | Kind::Pipelines) {
             let dir = config::data_dir(&config.paths.data_dir)?;
             if !settings::path(&dir).exists() {
                 settings::save(&dir, &settings::default_values())?;
@@ -660,6 +736,7 @@ impl Runner {
             .create(true)
             .append(true)
             .open(logs.join("launcher.log"))?;
+        let initial_workers = (kind == Kind::Shaders).then(default_shader_workers);
         let mut output = Output {
             app,
             log,
@@ -669,6 +746,9 @@ impl Runner {
                 message: String::new(),
                 done: None,
                 total: None,
+                workers: initial_workers,
+                workers_max: initial_workers,
+                workers_note: None,
                 failed: false,
             },
         };
@@ -761,6 +841,12 @@ impl Runner {
                     .arg(&config.paths.game_dir)
                     .arg("--pipelines");
             }
+            Kind::Pipelines => {
+                warn_foreign_shaders(config, root, output);
+                first
+                    .arg("prepare-pipelines")
+                    .arg(&config.paths.game_dir);
+            }
             Kind::Profile => {
                 first.arg("nvprofile");
             }
@@ -795,35 +881,14 @@ impl Runner {
             report.compatibility_mode = true;
             return Ok(RunOutcome::Finished(report));
         }
-        if kind == Kind::Shaders && report.exit.success() && !self.active.lock().unwrap().cancelled {
-            return self.pipelines(config, root, output, report).map(RunOutcome::Finished);
+        if kind == Kind::Pipelines
+            && !report.exit.success()
+            && report.unknown_prepare
+            && !self.active.lock().unwrap().cancelled
+        {
+            anyhow::bail!("This whiskey.exe does not support offline prepare-pipelines.");
         }
         Ok(RunOutcome::Finished(report))
-    }
-
-    /// After the shaders, the title's pipelines of earlier runs, compiled
-    /// with the game closed (`whiskey.exe prepare-pipelines`), under Play's
-    /// environment so that their blobs carry the names Play looks for. A
-    /// whiskey.exe without the command, or a setup Play would refuse, leaves
-    /// them to the next start.
-    fn pipelines(&self, config: &Config, root: &Path, output: &mut Output, shaders: RunReport) -> Result<RunReport> {
-        let mut command = match prepare_command(config, root, Kind::Play) {
-            Ok(command) => command,
-            Err(error) => {
-                output.note(format!("Pipelines not compiled ahead: {error:#}"));
-                return Ok(shaders);
-            }
-        };
-        command.arg("prepare-pipelines").arg(&config.paths.game_dir);
-        output.status.done = None;
-        output.status.total = None;
-        output.message("Compiling pipelines");
-        let report = self.execute(command, output)?;
-        if !report.exit.success() && report.unknown_prepare {
-            output.note("This whiskey.exe cannot compile pipelines ahead; they compile at the next start.");
-            return Ok(shaders);
-        }
-        Ok(report)
     }
 
     fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
@@ -839,9 +904,9 @@ impl Runner {
             output.message("Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
-        } else if !output.status.message.starts_with("Translating")
-            && !output.status.message.starts_with("Compiling")
-        {
+        } else if output.status.kind == Kind::Pipelines {
+            output.message("Compiling pipelines");
+        } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
         let (send, receive) = mpsc::channel();
@@ -872,6 +937,7 @@ impl Runner {
                 }
             }
             let mut update = None;
+            let mut workers_changed = false;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
                 if panic.is_none()
@@ -889,7 +955,10 @@ impl Runner {
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
                         || lower.contains("unknown subcommand"));
-                if output.status.kind == Kind::Shaders {
+                if matches!(output.status.kind, Kind::Shaders | Kind::Pipelines) {
+                    if observe_workers(&line.text, &mut output.status) {
+                        workers_changed = true;
+                    }
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
                         output.status.total = Some(total);
@@ -904,6 +973,8 @@ impl Runner {
             }
             if let Some(message) = update {
                 output.message(message);
+            } else if workers_changed {
+                let _ = output.app.emit("process-status", &output.status);
             }
             if exit.is_none() {
                 exit = self
@@ -1004,13 +1075,16 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
     }
     match hex {
         0xC000_0005 if kind == Kind::Shaders => {
-            "Shader preparation crashed (0xC0000005). Click Prepare Shaders and Pipelines again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+        }
+        0xC000_0005 if kind == Kind::Pipelines => {
+            "Pipeline compilation crashed (0xC0000005). Click Compile Pipelines again: finished blobs are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
         }
         0xC000_0005 => {
             if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if lower.contains("amdxc64.dll") {
-                "Crash (0xC0000005 in a non-NVIDIA shader compiler): Get27 supports NVIDIA GPUs only.".into()
+                "Crash (0xC0000005 in a non-NVIDIA shader compiler): NEAT supports NVIDIA GPUs only.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("larp-image-") {
@@ -1107,8 +1181,72 @@ mod tests {
     #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
         let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
-        assert!(message.contains("Prepare Shaders and Pipelines again"), "{message}");
+        assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
+        let pipe_msg = diagnose_exit_code(Kind::Pipelines, Some(0xC000_0005_u32 as i32), "");
+        assert!(pipe_msg.contains("Compile Pipelines again"), "{pipe_msg}");
+    }
+
+    #[test]
+    fn prepare_pipelines_uses_play_env_without_run_args() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("whiskey.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cmd = prepare_command(&config, root, Kind::Pipelines).unwrap();
+        assert_eq!(cmd.get_args().count(), 0, "Kind::Pipelines must not append Play run args");
+        let vars: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            vars.get(std::ffi::OsStr::new("LARP_RT")).copied().flatten(),
+            Some(std::ffi::OsStr::new("hardware"))
+        );
+        assert!(vars.contains_key(std::ffi::OsStr::new("LARP_DATA_DIR")));
+    }
+
+    #[test]
+    fn worker_status_parses_pipeline_and_compile_limit_lines() {
+        let mut status = Status {
+            kind: Kind::Pipelines,
+            active: true,
+            message: String::new(),
+            done: None,
+            total: None,
+            workers: None,
+            workers_max: None,
+            workers_note: None,
+            failed: false,
+        };
+        assert!(observe_workers(
+            "2026-12-15 INFO host pipeline workers: started workers=12 while_held=16 logical=24",
+            &mut status
+        ));
+        assert_eq!(status.workers, Some(16));
+        assert_eq!(status.workers_max, Some(16));
+        assert_eq!(status.workers_note, None);
+
+        assert!(observe_workers(
+            "2026-12-15 WARN host pipeline workers: low Windows memory headroom, throttling compiles avail_commit_mb=1500 workers=2",
+            &mut status
+        ));
+        assert_eq!(status.workers, Some(2));
+        assert_eq!(status.workers_note.as_deref(), Some("low memory"));
+
+        assert!(observe_workers("COMPILE_LIMIT ram 1", &mut status));
+        assert_eq!(status.workers, Some(1));
+        assert_eq!(status.workers_note.as_deref(), Some("RAM limit"));
+
+        assert!(observe_workers("COMPILE_LIMIT none 0", &mut status));
+        assert_eq!(status.workers, Some(16));
+        assert_eq!(status.workers_note, None);
     }
 
     #[test]

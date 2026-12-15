@@ -1,20 +1,20 @@
 /* ============================================================================
- * Get27 launcher shell.
+ * NEAT launcher shell.
  *
  * Loaded after style.css and layered over it. Every colour comes from the 14
  * theme tokens (theme.css / Palette Studio), so all presets, light ones
  * included, keep working. The rules this file follows:
- *   - Home is an overview: status and Play on top, the launch settings in a
- *     two-column panel below; a faint backdrop drawn in code (scene.ts) sits
- *     behind everything;
+ *   - Home is an overview: status and Play on top, the live render signal path
+ *     and launch settings below; a faint optical backdrop drawn in code
+ *     (scene.ts) sits behind everything;
  *   - one bar on top holds the mark, the views and the window buttons;
  *   - one typeface (Inter, variable), sentence case, three weights
- *     (400 text, 500 labels and controls, 600 titles); no tracked capitals;
- *   - flat surfaces separated by hairlines; no glows, gradients or sheens;
+ *     (400 text, 500 labels and controls, 600 titles), plus tabular mono for
+ *     live pipeline readouts;
+ *   - flat surfaces separated by hairlines; no heavy glows or gradients;
  *     the only shadow is a soft one under floating panels;
- *   - the accent marks the main action, on states and focus, nothing else;
- *     selected choices are neutral. The default theme is a neutral graphite
- *     whose accent is near-white.
+ *   - the accent (lens-coating emerald on matte graphite by default) marks the
+ *     main action, active optical paths, on states, and focus.
  * Sizes are for a 1040x700 window; main.ts zooms the whole page with the window.
  * ============================================================================ */
 
@@ -29,6 +29,7 @@
 :root {
   --font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-display: Inter, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
   --r: 6px;
   --r-in: 4px;
   --r-lg: 8px;
@@ -160,22 +161,22 @@ select:disabled {
   opacity: 0.35;
 }
 
-/* behind a page only the forest stays: no moon or aurora showing through text */
-.moon-group,
-.aurora {
+/* behind inner pages quiet the focal bloom so dense settings stay sharp */
+.optic-bloom,
+.optic-focus-halo {
   transition: opacity 0.6s var(--ease);
 }
 
-.app-frame:not([data-view="Play"]) .moon-group,
-.app-frame:not([data-view="Play"]) .aurora {
-  opacity: 0;
+.app-frame:not([data-view="Play"]) .optic-bloom,
+.app-frame:not([data-view="Play"]) .optic-focus-halo {
+  opacity: 0.25;
 }
 
 .scene-shade {
   background:
-    linear-gradient(to top, color-mix(in srgb, var(--bg) 85%, transparent) 0%, transparent 34%),
-    linear-gradient(to right, color-mix(in srgb, var(--bg) 50%, transparent) 0%, transparent 55%),
-    linear-gradient(to bottom, color-mix(in srgb, var(--bg) 70%, transparent) 0%, transparent 14%);
+    linear-gradient(to top, color-mix(in srgb, var(--bg) 82%, transparent) 0%, transparent 34%),
+    linear-gradient(to right, color-mix(in srgb, var(--bg) 56%, transparent) 0%, transparent 58%),
+    linear-gradient(to bottom, color-mix(in srgb, var(--bg) 68%, transparent) 0%, transparent 14%);
   transition: background 0.6s var(--ease);
 }
 
@@ -184,56 +185,113 @@ select:disabled {
     linear-gradient(to bottom, color-mix(in srgb, var(--bg) 55%, transparent), color-mix(in srgb, var(--bg) 93%, transparent) 38%);
 }
 
-.sky-top { stop-color: var(--bg); }
-.sky-mid { stop-color: color-mix(in oklab, var(--accent) 9%, var(--bg)); }
-.sky-low { stop-color: color-mix(in oklab, var(--accent) 30%, var(--bg)); }
-.glow-in { stop-color: color-mix(in oklab, var(--accent) 50%, #ffffff); stop-opacity: 0.2; }
-.glow-out { stop-color: var(--accent); stop-opacity: 0; }
-.moon-in { stop-color: color-mix(in oklab, #ffffff 94%, var(--accent)); }
-.moon-out { stop-color: color-mix(in oklab, #ffffff 70%, var(--accent)); }
-.aurora-edge { stop-color: var(--accent); stop-opacity: 0; }
-.aurora-core { stop-color: color-mix(in oklab, var(--accent) 85%, var(--fg)); stop-opacity: 0.2; }
-.aurora-2 { opacity: 0.7; }
-.mist-edge { stop-color: color-mix(in oklab, var(--accent) 30%, var(--fg)); stop-opacity: 0; }
-.mist-core { stop-color: color-mix(in oklab, var(--accent) 30%, var(--fg)); stop-opacity: 0.075; }
+/* optical ray-convergence scene */
+.optic-glow-core { stop-color: var(--accent); stop-opacity: 0.16; }
+.optic-glow-mid { stop-color: color-mix(in oklab, var(--accent) 55%, var(--fg)); stop-opacity: 0.05; }
+.optic-glow-edge { stop-color: var(--accent); stop-opacity: 0; }
+.optic-beam-in { stop-color: var(--accent); stop-opacity: 0.42; }
+.optic-beam-mid { stop-color: color-mix(in oklab, var(--accent) 70%, var(--fg)); stop-opacity: 0.18; }
+.optic-beam-out { stop-color: var(--fg); stop-opacity: 0; }
 
-.stars circle { fill: var(--fg); }
-
-.ridge {
-  transform: translate3d(calc(var(--px, 0) * var(--depth) * -7px), calc(var(--py, 0) * var(--depth) * -3px), 0);
+.optic-layer {
+  transform: translate3d(calc(var(--px, 0) * var(--depth) * -6px), calc(var(--py, 0) * var(--depth) * -3px), 0);
   transition: transform 1.2s var(--ease);
 }
 
-.ridge-0 path { fill: color-mix(in oklab, var(--accent) 21%, var(--bg)); }
-.ridge-1 path { fill: color-mix(in oklab, var(--accent) 14%, var(--bg)); }
-.ridge-2 path { fill: color-mix(in oklab, var(--accent) 8%, var(--bg)); }
-.ridge-3 path { fill: color-mix(in oklab, var(--accent) 3%, var(--bg)); }
-.ridge-4 path { fill: color-mix(in oklab, #000000 50%, var(--bg)); }
-
-.mist { animation: scene-drift 46s ease-in-out infinite alternate; }
-.mist-1 { animation-duration: 60s; animation-direction: alternate-reverse; }
-.mist-2 { animation-duration: 38s; }
-.mist-3 { animation-duration: 52s; animation-direction: alternate-reverse; }
-
-.twinkle { animation: scene-twinkle 5.5s ease-in-out infinite; }
-
-.firefly {
-  fill: var(--accent-hi);
-  opacity: 0;
-  animation: scene-firefly 9s ease-in-out infinite;
+.optic-bloom {
+  animation: neat-pulse 11s ease-in-out infinite alternate;
 }
 
-.contours path {
+.optic-rings circle {
   fill: none;
-  stroke: color-mix(in oklab, var(--accent) 40%, var(--bg));
+  stroke: color-mix(in oklab, var(--fg) 14%, var(--bg));
+  stroke-width: 1;
+  opacity: 0.45;
+}
+
+.optic-rings circle.is-major {
+  stroke: color-mix(in oklab, var(--accent) 34%, var(--bg));
+  stroke-dasharray: 4 6;
+  opacity: 0.55;
+}
+
+.optic-incident .ray-line {
+  stroke: color-mix(in oklab, var(--fg) 24%, var(--bg));
+  stroke-width: 0.85;
+  stroke-dasharray: 3 5;
+  opacity: 0.48;
+}
+
+.optic-incident .ray-line.is-major {
+  stroke: color-mix(in oklab, var(--accent) 46%, var(--bg));
+  stroke-width: 1.05;
+  opacity: 0.65;
+}
+
+.optic-refracted .ray-refracted {
+  stroke-width: 0.9;
+  opacity: 0.42;
+}
+
+.optic-refracted .ray-refracted.is-major {
+  stroke-width: 1.25;
+  opacity: 0.72;
+}
+
+.optic-lens-arc {
+  fill: none;
+  stroke: color-mix(in oklab, var(--accent) 62%, var(--fg));
+  stroke-width: 1.4;
+  opacity: 0.55;
+}
+
+.optic-tick {
+  stroke: color-mix(in oklab, var(--fg) 30%, var(--bg));
   stroke-width: 1;
   opacity: 0.4;
 }
 
-.contours path.major {
-  stroke: color-mix(in oklab, var(--accent) 60%, var(--bg));
+.optic-tick.is-major {
+  stroke: var(--accent);
   stroke-width: 1.25;
-  opacity: 0.5;
+  opacity: 0.68;
+}
+
+.optic-focus-core {
+  fill: var(--accent);
+  opacity: 0.85;
+}
+
+.optic-focus-halo {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1;
+  opacity: 0.42;
+  animation: neat-pulse 7s ease-in-out infinite alternate;
+}
+
+/* wavefront scene: stochastic samples resolving into optical contours */
+.wavefront-samples circle {
+  fill: color-mix(in oklab, var(--fg) 55%, var(--bg));
+}
+
+.wavefront-sweep {
+  stroke: color-mix(in oklab, var(--accent) 68%, var(--fg));
+  stroke-width: 1.25;
+  opacity: 0.52;
+}
+
+.contours path {
+  fill: none;
+  stroke: color-mix(in oklab, var(--accent) 42%, var(--bg));
+  stroke-width: 1;
+  opacity: 0.42;
+}
+
+.contours path.major {
+  stroke: color-mix(in oklab, var(--accent) 65%, var(--bg));
+  stroke-width: 1.25;
+  opacity: 0.56;
 }
 
 .contour-set {
@@ -243,28 +301,15 @@ select:disabled {
 }
 
 .contour-1 { animation-direction: reverse; animation-duration: 300s; }
-.contour-2 { animation-duration: 200s; }
 
 .scene.is-still *,
 .scene.is-hidden * {
   animation-play-state: paused !important;
 }
 
-@keyframes scene-drift {
-  from { transform: translateX(-140px); }
-  to { transform: translateX(140px); }
-}
-
-@keyframes scene-twinkle {
-  0%, 100% { opacity: 0.9; }
-  50% { opacity: 0.15; }
-}
-
-@keyframes scene-firefly {
-  0%, 100% { opacity: 0; transform: translate(0, 0); }
-  35% { opacity: 0.95; }
-  55% { opacity: 0.2; transform: translate(14px, -22px); }
-  75% { opacity: 0.8; transform: translate(-6px, -34px); }
+@keyframes neat-pulse {
+  from { opacity: 0.34; }
+  to { opacity: 0.78; }
 }
 
 @keyframes scene-turn {
@@ -299,14 +344,14 @@ select:disabled {
 }
 
 .brand-mark {
-  width: 17px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   pointer-events: none;
 }
 
 .brand-name {
-  font: 600 15px/1 var(--font-display);
-  letter-spacing: -0.02em;
+  font: 600 14.5px/1 var(--font-display);
+  letter-spacing: 0.08em;
 }
 
 .brand-name b {
@@ -636,6 +681,13 @@ select:disabled {
   color: var(--fg);
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+.actionbar-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .actionbar .btn.text {
@@ -1165,6 +1217,93 @@ select:disabled {
   backdrop-filter: blur(20px);
 }
 
+/* live optical render signal path */
+.signal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 18px;
+  padding: 11px 16px;
+}
+
+.signal-bar.is-raw {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.signal-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.signal-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding-right: 12px;
+  border-right: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.signal-chain {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
+.signal-node {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.signal-node.is-accent {
+  color: var(--accent);
+}
+
+.signal-arrow {
+  color: var(--fg-subtle);
+  user-select: none;
+}
+
+.signal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.signal-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-in);
+  background: var(--raise);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.signal-pill.is-accent {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent);
+}
+
 /* the launch settings */
 .loadout {
   min-width: 0;
@@ -1427,6 +1566,26 @@ select:disabled {
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--fg);
+}
+
+.shader-workers-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: var(--raise);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.shader-workers-badge.is-throttled {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
 }
 
 .shader-counters {
