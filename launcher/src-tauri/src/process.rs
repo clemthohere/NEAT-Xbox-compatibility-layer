@@ -250,6 +250,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
     "LARP_RT",
+    "LARP_GI_ULTRA_RANGE",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
@@ -470,6 +471,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
+    }
+    if launch.gi_ultra_range != "medium" {
+        child.env("LARP_GI_ULTRA_RANGE", &launch.gi_ultra_range);
     }
     if launch.district_logos {
         child.env("LARP_DISTRICT_LOGOS", "1");
@@ -1268,6 +1272,7 @@ mod tests {
         launch.resolution = "1920x1080".into();
         launch.dlss_preset = "k".into();
         launch.dlss_int8 = "m-int8".into();
+        launch.gi_ultra_range = "wide".into();
         launch.ultimate_edition = true;
         launch.allow_tearing = false;
         launch.ds_triggers = false;
@@ -1283,7 +1288,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_GI_ULTRA_RANGE"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {

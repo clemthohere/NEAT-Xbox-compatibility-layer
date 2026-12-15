@@ -129,6 +129,7 @@ On 6 + 6 alike, no single complex holds the 14 processors the console gives the 
 | `LARP_HEAP_DIRECT` | `0` copies the game's graphics heap on the copy queue, as in 0.1.1 | Written in place where the PC has GPU upload heaps |
 | `LARP_RAW_SHADOWS` | `0` or `off` keeps the shadows as before with Ray Reconstruction too; `sun` sends only the sun's raw | The sun's and the lamps' raw while Ray Reconstruction upscales |
 | `LARP_SUN_LEAF_SHADOWS` | `0` or `off` traces the game's coarse near shadow scene (`0xE5`) instead of the Main Near TLAS (`0xD5` + vertex-UV alpha test) | On (active when raw sun shadows run and the Main Near TLAS is live) |
+| `LARP_GI_ULTRA_RANGE` | `medium` (`0.75–1.0`), `wide` (`0.90–1.0`), `max` (`0.95–1.0`), or `<min>,<max>` (span ≥ `0.05`); also in launcher **Settings → Graphics** | `medium` (`0.75–1.0`, applies when `global_illumination_quality = ultra`) |
 
 For comparison, `LARP_CORES=fast` puts the threads where 0.1.1 does, and `LARP_SUBMIT_AHEAD=0` prepares submissions where 0.1.1 does.
 

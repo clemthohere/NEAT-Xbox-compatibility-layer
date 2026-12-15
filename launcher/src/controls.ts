@@ -188,6 +188,17 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
   {
+    key: 'giUltraRange',
+    label: 'Ultra GI Reflection Range',
+    description: 'Roughness range for RT reflections when Global Illumination Quality is set to Ultra (applies on next launch). Medium (0.75–1.0) is the safe default; Wide (0.90–1.0) and Max (0.95–1.0) keep RT reflections active on rougher surfaces.',
+    control: 'select',
+    choices: [
+      ['medium', 'Medium (0.75–1.0 · Default)'],
+      ['wide', 'Wide (0.90–1.0)'],
+      ['max', 'Max (0.95–1.0)'],
+    ],
+  },
+  {
     key: 'dlssPreset',
     label: 'DLSS Render Preset',
     description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
@@ -384,6 +395,7 @@ export const graphicsTabFields: string[] = [
   'vsync',
   'frame_rate',
   'texture_detail',
+  'giUltraRange',
   'gamma',
   'perfOverlay',
 ]

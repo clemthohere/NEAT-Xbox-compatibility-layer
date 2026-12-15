@@ -50,6 +50,7 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
+    pub gi_ultra_range: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
@@ -82,6 +83,7 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
+            gi_ultra_range: "medium".into(),
             mip_bias: None,
             subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
             lazy_pipelines: false,
@@ -268,6 +270,10 @@ impl Config {
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
+        );
+        ensure!(
+            matches!(options.gi_ultra_range.as_str(), "medium" | "wide" | "max"),
+            "Choose a supported Ultra GI reflection range"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
@@ -475,6 +481,22 @@ mod tests {
         assert_eq!(
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
+        );
+    }
+
+    #[test]
+    fn gi_ultra_range_defaults_to_medium_and_validates_modes() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
+        assert_eq!(config.launch.gi_ultra_range, "medium");
+        for mode in ["medium", "wide", "max"] {
+            config.launch.gi_ultra_range = mode.into();
+            config.validate().unwrap();
+        }
+        config.launch.gi_ultra_range = "unsupported".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Choose a supported Ultra GI reflection range"
         );
     }
 

@@ -38,8 +38,8 @@ pub fn run(
         let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
         let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
         let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
-        if table.is_some_and(gi_ultra::repair) {
-            tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
+        if let Some((min, max)) = table.and_then(gi_ultra::repair) {
+            tracing::info!(min, max, "reflections: restored finite Ultra GI ranges in the prepared image");
         } else {
             tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
         }
