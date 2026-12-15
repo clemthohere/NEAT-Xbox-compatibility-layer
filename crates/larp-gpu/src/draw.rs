@@ -5745,21 +5745,8 @@ impl State {
                 // SAFETY: an open list; `count` slots inside the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
             }
-            // For raw sun traces, substitute `scene0` (view 0) with the live Main Near TLAS when
-            // `LARP_SUN_LEAF_SHADOWS` is enabled and a fresh Main Near TLAS is live in `crate::rt`.
-            // Resolving once before sending user data keeps `ud[0].x` (`leaf_mode`) and the TLAS
-            // GPU VA bound to `t248` 100% consistent with zero race window.
-            let sun_leaf_scene0 = if raw_sun_trace
-                && stage.user_data.is_some_and(|(_, dwords)| dwords > 0)
-                && crate::raw_shadows::sun_leaf_shadows()
-            {
-                crate::raw_shadows::main_near_tlas(crate::frame::current()).and_then(|title_va| {
-                    crate::rt::try_live_structure(list, title_va, &stage.shader.hash, 0)
-                })
-            } else {
-                None
-            };
-            if sun_leaf_scene0.is_some() {
+            let leaf_mode = raw_sun_trace && crate::raw_shadows::sun_leaf_shadows();
+            if leaf_mode {
                 crate::raw_shadows::note_sun_leaf_active();
             }
             if let Some((param, dwords)) = stage.user_data {
@@ -5813,9 +5800,9 @@ impl State {
                 }
                 if raw_sun_trace && !values.is_empty() {
                     // `ud[0].x` is unused by all three sun trace shaders (`ffd9788b`, `693d1d78`,
-                    // `7ec122fc`); signal `leaf_mode` (1 = Main Near TLAS + 0xD5 + vertex-UV alpha,
-                    // 0 = original near shadow TLAS + 0xE5).
-                    values[0] = u32::from(sun_leaf_scene0.is_some());
+                    // `7ec122fc`); signal `leaf_mode` (1 = vertex-UV alpha test on near shadow
+                    // foliage, 0 = legacy solid class-3 triangles).
+                    values[0] = u32::from(leaf_mode);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values) };
@@ -5841,23 +5828,10 @@ impl State {
                         // Ours: the host top level of the structure view the shader's
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
-                        let (gpu, array) = if k == 0
-                            && let Some(resolved) = sun_leaf_scene0
-                        {
-                            resolved
-                        } else {
-                            let title = plan.structure_user[k as usize]
-                                .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                            let Some(resolved) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                                return false;
-                            };
-                            if let Some(title_va) = title
-                                && crate::raw_shadows::is_main_near_tlas_provider(&stage.shader.hash, k)
-                                && crate::rt::is_live_top_level(title_va)
-                            {
-                                crate::raw_shadows::note_main_near_tlas(title_va, crate::frame::current());
-                            }
-                            resolved
+                        let title = plan.structure_user[k as usize]
+                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                            return false;
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);

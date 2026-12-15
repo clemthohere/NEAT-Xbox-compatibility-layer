@@ -27,7 +27,7 @@
 //! `LARP_RAW_SHADOWS`: `0` or `off`, never raw; `sun`, only the sun's, the lamps' as before; anything
 //! else, or unset, both ([`Mode`]).
 
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Once, OnceLock};
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -93,99 +93,29 @@ fn sun_leaf_shadows_of(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), Some(v) if v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
-/// Whether raw sun traces substitute `scene0` with the Main Near TLAS to trace detailed
-/// alpha-tested foliage (`LARP_SUN_LEAF_SHADOWS`, default on; `0` or `off` disables).
+/// Whether raw sun traces run per-triangle vertex-UV alpha testing on non-opaque near shadow
+/// foliage (`LARP_SUN_LEAF_SHADOWS`, default on; `0` or `off` disables).
 pub(crate) fn sun_leaf_shadows() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = sun_leaf_shadows_of(std::env::var("LARP_SUN_LEAF_SHADOWS").ok().as_deref());
         if !on {
             tracing::info!(
-                "sun leaf shadows: off (LARP_SUN_LEAF_SHADOWS), tracing near shadow scene as before"
+                "sun leaf shadows: off (LARP_SUN_LEAF_SHADOWS), committing class-3 near shadow triangles solid as before"
             );
         }
         on
     })
 }
 
-/// Logs once when raw sun shadows first activate detailed foliage tracing via the Main Near TLAS.
+/// Logs once when raw sun shadows first activate vertex-UV alpha testing on near shadow foliage.
 pub(crate) fn note_sun_leaf_active() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         tracing::info!(
-            "sun shadows: tracing main near scene for detailed foliage (LARP_SUN_LEAF_SHADOWS)"
+            "sun shadows: vertex-UV alpha testing near shadow foliage (LARP_SUN_LEAF_SHADOWS)"
         );
     });
-}
-
-/// Whether `(hash, view)` is a known Main Near TLAS binding (camera-centered near BVH with bit-4
-/// detailed alpha-tested foliage):
-/// - `3592426e3e9142d8` (`Primary_GatherVBuffer_WithFar`): view 0 (table +0x80, dword 32)
-/// - `aeb93e0888250bd3` (`Primary_GatherVBuffer`): view 0 (table +0x80, dword 32)
-/// - `6d7fe7745ab9c6d8` (`RaytraceVBuffer_*_WithFar`): view 1 (table +0x80, dword 32)
-/// - `41d9434155880e8a` (`RaytraceVBuffer_RayBinning_ShaderBinning_Mixed`): view 0
-/// - `f22a76fcb967ee59` (`ScreenProbes_TraceRays_*_WithFar`): view 1 (table +0x60, dword 24)
-/// - `9ac4b1d124bf5473` (`ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning`): view 0 (table +0x60, dword 24)
-/// - `32ed072b9f845048` (`LaserLightShadowRaytracing`): view 0 (table +0x20, dword 8)
-pub(crate) fn is_main_near_tlas_provider(hash: &str, view: u32) -> bool {
-    matches!(
-        (hash, view),
-        ("3592426e3e9142d8", 0)
-            | ("aeb93e0888250bd3", 0)
-            | ("6d7fe7745ab9c6d8", 1)
-            | ("41d9434155880e8a", 0)
-            | ("f22a76fcb967ee59", 1)
-            | ("9ac4b1d124bf5473", 0)
-            | ("32ed072b9f845048", 0)
-    )
-}
-
-/// Maximum frame age before a recorded Main Near TLAS title VA is considered stale.
-const MAIN_NEAR_MAX_AGE_FRAMES: u64 = 2;
-
-/// Tracks the title VA of the Main Near TLAS and the frame it was last observed on.
-struct MainNearTlas {
-    state: Mutex<(u64, u64)>,
-}
-
-impl MainNearTlas {
-    const fn new() -> Self {
-        Self { state: Mutex::new((0, 0)) }
-    }
-
-    fn note(&self, title_va: u64, frame: u64) {
-        if title_va == 0 {
-            return;
-        }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0 == 0 || frame >= guard.1 {
-            *guard = (title_va, frame);
-        }
-    }
-
-    fn fresh(&self, current_frame: u64) -> Option<u64> {
-        let (va, recorded_frame) = *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if va == 0 {
-            return None;
-        }
-        if current_frame.saturating_sub(recorded_frame) <= MAIN_NEAR_MAX_AGE_FRAMES {
-            Some(va)
-        } else {
-            None
-        }
-    }
-}
-
-static MAIN_NEAR_TLAS: MainNearTlas = MainNearTlas::new();
-
-/// Records the live title VA of the Main Near TLAS observed on `frame`.
-pub(crate) fn note_main_near_tlas(title_va: u64, frame: u64) {
-    MAIN_NEAR_TLAS.note(title_va, frame);
-}
-
-/// Returns the Main Near TLAS title VA if it was observed within the last two frames.
-pub(crate) fn main_near_tlas(current_frame: u64) -> Option<u64> {
-    MAIN_NEAR_TLAS.fresh(current_frame)
 }
 
 /// The shadows that go raw, each made by a chain of programs of its own.
@@ -635,10 +565,7 @@ fn decide(group: Group, skip_post: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Chain, Chains, Group, MainNearTlas, Mode, Part, Run, all, is_main_near_tlas_provider,
-        ready, sun_leaf_shadows_of,
-    };
+    use super::{Chain, Chains, Group, Mode, Part, Run, all, ready, sun_leaf_shadows_of};
 
     /// What a dispatch does under `draw.rs`'s `skip()` -> `bind()/pipeline()` flow.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -905,53 +832,5 @@ mod tests {
         ] {
             assert_eq!(sun_leaf_shadows_of(value), expected, "{value:?}");
         }
-    }
-
-    #[test]
-    fn main_near_tlas_provider_matches_exact_views() {
-        assert!(is_main_near_tlas_provider("3592426e3e9142d8", 0));
-        assert!(!is_main_near_tlas_provider("3592426e3e9142d8", 1));
-        assert!(is_main_near_tlas_provider("aeb93e0888250bd3", 0));
-        assert!(!is_main_near_tlas_provider("aeb93e0888250bd3", 1));
-        assert!(is_main_near_tlas_provider("6d7fe7745ab9c6d8", 1));
-        assert!(!is_main_near_tlas_provider("6d7fe7745ab9c6d8", 0));
-        assert!(is_main_near_tlas_provider("41d9434155880e8a", 0));
-        assert!(!is_main_near_tlas_provider("41d9434155880e8a", 1));
-        assert!(is_main_near_tlas_provider("f22a76fcb967ee59", 1));
-        assert!(!is_main_near_tlas_provider("f22a76fcb967ee59", 0));
-        assert!(is_main_near_tlas_provider("9ac4b1d124bf5473", 0));
-        assert!(!is_main_near_tlas_provider("9ac4b1d124bf5473", 1));
-        assert!(is_main_near_tlas_provider("32ed072b9f845048", 0));
-        assert!(!is_main_near_tlas_provider("32ed072b9f845048", 1));
-        assert!(!is_main_near_tlas_provider("ffd9788ba9fec033", 0));
-    }
-
-    #[test]
-    fn main_near_tlas_tracks_freshness_and_ignores_stale_or_zero() {
-        let tracker = MainNearTlas::new();
-        assert_eq!(tracker.fresh(0), None);
-        assert_eq!(tracker.fresh(10), None);
-
-        // Zero VA is ignored.
-        tracker.note(0, 10);
-        assert_eq!(tracker.fresh(10), None);
-
-        // Fresh for 0, 1, and 2 frames after recording; stale at +3.
-        tracker.note(0x0f054_00000, 100);
-        assert_eq!(tracker.fresh(99), Some(0x0f054_00000));
-        assert_eq!(tracker.fresh(100), Some(0x0f054_00000));
-        assert_eq!(tracker.fresh(101), Some(0x0f054_00000));
-        assert_eq!(tracker.fresh(102), Some(0x0f054_00000));
-        assert_eq!(tracker.fresh(103), None);
-
-        // Older worker thread cannot clobber a newer frame's VA.
-        tracker.note(0x0e000_00000, 99);
-        assert_eq!(tracker.fresh(100), Some(0x0f054_00000));
-
-        // Same or newer frame updates the VA and refreshes the window.
-        tracker.note(0x0f055_00000, 103);
-        assert_eq!(tracker.fresh(103), Some(0x0f055_00000));
-        assert_eq!(tracker.fresh(105), Some(0x0f055_00000));
-        assert_eq!(tracker.fresh(106), None);
     }
 }

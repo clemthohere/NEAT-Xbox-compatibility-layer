@@ -143,9 +143,10 @@ struct SunView
     uint rows_slot;
     uint rows_shift;
 
-    // True when draw.rs substituted scene0 with the Main Near TLAS (`LARP_SUN_LEAF_SHADOWS`):
-    // trace scene0 with mask 0xD5 + per-triangle vertex-UV alpha test, and delay scene1's coarse
-    // bit-5 foliage proxies past the 40 m near sphere.
+    // True when `LARP_SUN_LEAF_SHADOWS` (default on) is enabled: run per-triangle vertex-UV
+    // alpha testing on non-opaque `(32u & rec4) == 0u` candidates in `scene0` (the game's
+    // original Near Shadow TLAS, mask 0xE5), instead of unconditionally committing class-3
+    // leaf triangles solid.
     bool leaf_mode;
 };
 
@@ -580,18 +581,18 @@ SunRay sun_aim(SunView v, SunPixel s, uint slice, uint2 shift)
 // Whether the sun can light the surface along this ray at all.
 bool sun_faces(SunPixel s, SunRay r) { return (s.back != 0.0f) || !(0.0f >= r.facing); }
 
-// Per-triangle barycentric vertex-UV alpha test for detailed foliage in the Main Near TLAS
+// Per-triangle barycentric vertex-UV alpha test for non-opaque foliage candidates in scene0
 // (matches trace_shadow_rays.hlsli:158-375; uses SUN_SAMPLER_FIBRE s2, the wrap linear sampler).
 bool sun_commits_vertex_uv(SunView v, uint rec, uint rec0, uint rec4, uint primitive, float2 bary)
 {
-    if ((rec0 & 0x3C000u) != 0u)
+    if ((rec0 & (0x3C000u | 0x1000u | 0x0800u | 0x0200u)) != 0u)
     {
         return false;
     }
     float alpha_ref = asfloat(sun_load_fast(v.records_slot, v.records_shift, rec + 84u));
     if (!(0.0f < alpha_ref))
     {
-        return true;
+        return (rec0 & 7u) == 3u;
     }
     uint2 r12_16 = sun_load2_fast(v.records_slot, v.records_shift, rec + 12u);
     uint idx_slot = (r12_16.x << 5u) >> 5u;
@@ -668,14 +669,13 @@ bool sun_commits_fast(SunView v, uint leg, uint record, uint instance, uint prim
 {
     uint rec = record * 116u;
     uint rec4 = sun_load_fast(v.records_slot, v.records_shift, rec + 4u);
-    if (v.leaf_mode && (leg < 2u))
-    {
-        uint rec0 = sun_load_fast(v.records_slot, v.records_shift, rec);
-        return sun_commits_vertex_uv(v, rec, rec0, rec4, primitive, bary);
-    }
     if ((32u & rec4) == 0u)
     {
         uint rec0 = sun_load_fast(v.records_slot, v.records_shift, rec);
+        if (v.leaf_mode && (leg < 2u))
+        {
+            return sun_commits_vertex_uv(v, rec, rec0, rec4, primitive, bary);
+        }
         return 3u == (7u & rec0);
     }
     uint inst = ((instance >> 10u) & 8191u) * 68u;
@@ -695,9 +695,8 @@ struct SunReach
 };
 
 // Whether the ray reaches the sun, plus hit metadata (moving blocker).
-// Near (leg 0), close back-face continuation (leg 1), far buildings/terrain (leg 2), and when
-// leaf_mode is active, far coarse foliage proxies past the 40 m near sphere (leg 3). One query
-// object and one loop for all legs, so there is one alpha test in the program.
+// Near (leg 0), close back-face continuation (leg 1), far (leg 2). One query object and one loop
+// for all legs, so there is one alpha test in the program.
 SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
 {
     SunReach res;
@@ -713,14 +712,13 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     [loop] while (true)
     {
-        if (leg >= 2u)
+        if (leg == 2u)
         {
-            uint far_mask = v.leaf_mode ? ((leg == 2u) ? 0x80u : 0x20u) : 0xA0u;
-            q.TraceRayInline(scene1, s.far_flags, far_mask, ray);
+            q.TraceRayInline(scene1, s.far_flags, 0xA0u, ray);
         }
         else
         {
-            q.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, v.leaf_mode ? 0xD5u : 0xE5u, ray);
+            q.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, ray);
         }
         while (q.Proceed())
         {
@@ -741,7 +739,7 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
         }
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            if (leg >= 2u)
+            if (leg == 2u)
             {
                 break;
             }
@@ -768,31 +766,10 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
             }
             break;
         }
-        if ((leg == 3u) || ((leg == 2u) && !v.leaf_mode))
+        if (leg == 2u)
         {
             res.lit = true;
             break;
-        }
-        if (leg == 2u)
-        {
-            // Delay scene1's coarse bit-5 foliage proxies past the 40 m camera-centered sphere so
-            // they do not fill in transparent leaf gaps already tested against Main Near TLAS.
-            float oo = dot(r.origin, r.origin);
-            float t_exit = 0.0f;
-            if (oo < 1600.0f)
-            {
-                float od = dot(r.origin, r.direction);
-                t_exit = sqrt(max(0.0f, od * od + (1600.0f - oo))) - od;
-            }
-            float proxy_tmin = max(ray.TMin, t_exit);
-            if (proxy_tmin >= 4096.0f)
-            {
-                res.lit = true;
-                break;
-            }
-            ray.TMin = proxy_tmin;
-            leg = 3u;
-            continue;
         }
         ray.Origin = r.origin;
         ray.TMin = min(max(s.tmin + ((0.20000000298023223876953125f * (1.0f / max(0.100000001490116119384765625f, abs(r.facing))) + s.bias) + s.far_step), 0.0f), 4096.0f);

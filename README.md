@@ -24,7 +24,7 @@ Legacy console path:
   Translated Trace (260–350 KB) ─▶ History ─▶ Dilate ─▶ Blur (×5–7) ─▶ DLSS RR (double-filtered)
 
 NEAT native RR path (default while RR upscales):
-  Compact Raw Trace (~23–27 KB) + Leaf Alpha (0xD5) ─▶ DLSS RR directly  (−12 passes/frame)
+  Compact Raw Trace (~23–27 KB) + Leaf Alpha (0xE5) ─▶ DLSS RR directly  (−12 passes/frame)
 ```
 
 Whenever Ray Reconstruction is not actively upscaling (`ray_reconstruction = off`, G-buffer-less loading/cutscene frames falling back to DLSS SR, FSR, or XeSS), NEAT switches live without a restart to its cleaned non-RR shadow path (bright-square lamp overflow fix, 4-spp moving-edge anti-grain, full-pixel plane-aware sun blur). Outside the ray-traced shadow improvements and opt-in Ultra GI reflection range (`LARP_GI_ULTRA_RANGE`), rendering is visually identical to upstream and every draw waits for its pipeline as before.
@@ -36,7 +36,7 @@ Whenever Ray Reconstruction is not actively upscaling (`ray_reconstruction = off
 | Subsystem | Upstream Whiskey / VODKA v0.7.4 | NEAT |
 | --- | --- | --- |
 | **DLSS Ray Reconstruction shadows** | 260–350 KB translated traces + temporal history + spatial blur/dilate | **~23–27 KB raw traces straight into RR (`−12 passes/frame`)** + live zero-restart fallback |
-| **Near foliage sun shadows** | Coarse proxy foliage hulls (`0xE5` near shadow TLAS) | **Real vertex-UV alpha-tested leaf shadows** via Main Near TLAS (`0xD5`) |
+| **Near foliage sun shadows** | Solid class-3 leaf triangles (`0xE5` near shadow TLAS) | **Real vertex-UV alpha-tested leaf shadows** on Near Shadow TLAS (`0xE5`) + Far TLAS (`0xA0`) |
 | **Non-RR moving shadows & lamps** | 1 spp on history drop, striped sun blur, 6-bit bright 8×8 lamp overflow squares | **4-spp moving-edge anti-grain**, full-pixel plane-aware sun blur, lamp overflow fixed |
 | **RT geometric normal pool (`u254`)** | 36 B/tri raw vertices (**512 MiB** default pool, 9-dword hit math) | **4 B/tri oct16x2 unit normals (64 MiB — 9× smaller**, 1-dword unpack, **−3,288 HLSL lines**) |
 | **RT front/back sorting (18 shaders)** | Non-opaque per-triangle shader callback walks | **Two opaque RTX hardware queries** + exact fallback (`facing_walk.hlsli`) |
@@ -53,7 +53,7 @@ Whenever Ray Reconstruction is not actively upscaling (`ray_reconstruction = off
 ### 1. Native DLSS Ray Reconstruction & Raw Shadows
 - **12 redundant post-passes skipped per frame** (5 sun + 7 unpacked lamp blur/dilate dispatches eliminated outright in `crates/larp-gpu/src/raw_shadows.rs`).
 - **Compact hand-written raw traces:** ~23 KB raw sun (`raw/sun_trace.hlsli`, `raw/sun_surface.hlsli`) and ~27 KB raw lamp (`raw/lamp_trace.hlsli`) compiled DXILs replace the 260–350 KB translated traces—hoisting wave-uniform bindings/constants into SGPRs, running adaptive checkerboard sampling, and applying 4-spp unbiased anti-grain on moving shadow edges.
-- **Real alpha-tested leaf sun shadows:** When the Main Near TLAS is live, raw sun traces substitute it for the coarse near shadow TLAS and run per-triangle vertex-UV alpha testing (mask `0xD5`), turning proxy foliage blobs into real leaf shadows (`LARP_SUN_LEAF_SHADOWS=0` reverts to `0xE5`).
+- **Real alpha-tested leaf sun shadows:** Raw sun traces run per-triangle vertex-UV alpha testing on non-opaque near shadow foliage in the game's Near Shadow TLAS (mask `0xE5`) alongside the Far TLAS (mask `0xA0`), turning solid leaf triangles into real leaf shadows (`LARP_SUN_LEAF_SHADOWS=0` reverts to legacy solid class-3 triangles).
 - **Zero-restart runtime switching:** Transitions cleanly on the next frame when toggling `ray_reconstruction` or during DLSS SR fallbacks (up to 2 frames for FSR/XeSS). Safe automatic fallback to standard shadows if `shader-replace/raw` is absent.
 
 ### 2. RTX Hardware RT & VRAM Engineering
@@ -124,7 +124,7 @@ All A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 8 cor
 | Variable | Values | Default |
 | --- | --- | --- |
 | `LARP_RAW_SHADOWS` | `0` / `off` disables raw RR shadows; `sun` sends raw sun only | Both sun & lamps raw while RR upscales |
-| `LARP_SUN_LEAF_SHADOWS` | `0` / `off` traces the coarse near shadow scene (`0xE5`) instead of Main Near TLAS (`0xD5` + vertex-UV alpha test) | On (when raw sun shadows & Main Near TLAS are live) |
+| `LARP_SUN_LEAF_SHADOWS` | `0` / `off` reverts near shadow foliage to legacy solid class-3 triangles instead of vertex-UV alpha testing on Near Shadow TLAS (`0xE5`) + Far TLAS (`0xA0`) | On (when raw sun shadows are active) |
 | `LARP_GI_ULTRA_RANGE` | `medium` (`0.75–1.0`), `wide` (`0.90–1.0`), `max` (`0.95–1.0`), or `<min>,<max>` (span ≥ `0.05`); also in launcher **Settings → Graphics** | `medium` (`0.75–1.0`, applies when `global_illumination_quality = ultra`) |
 | `LARP_CORES` | `split`, `fast` (upstream placement), `title`, `free` | `split` |
 | `LARP_PIPELINE_WORKERS` | Number of pipeline compile workers | Scaled by installed & free RAM (offline `prepare-pipelines` uses 512 MiB/worker with 2 GiB reserve, up to 24 workers) |
@@ -175,7 +175,7 @@ The `multithread` branch started from unmodified Whiskey 0.1.1, merged Whiskey 0
 - **Controls, hardening & v0.7.3 base:** `#1380` safe-drilling vs weightlifting fix + NPC dialogue prompts, workstation RTX DLSS 5 (`#2255`) + 25% scale, Alt+Enter DXGI fullscreen recovery, native 5K2K indirect final-gather split (`SPLIT = 6`), controller View+Menu F10 chord, `cardmem` RAM/commit telemetry, `abort_lost_return` crash logging, atomic `settings.ini`/`bindings.ini` antivirus retry, deterministic `prepare-shaders` skip breakdown, plus all v0.7.3 direct bindings, alias pooling, 2× AVX2 `fast-bcpack`, and `larp-shader` fixes (`c37bdc1`).
 
 #### NEAT changes by commit
-- **Native RR raw shadows & leaf alpha** (`3693847`, `2591f3f`, `56d9a1d`, `e65bf53`, `5dd5392`, `c1acf03`): 11 raw shadow shaders in `shaders/replace/raw` (5 sun, 6 lamp) compiled into `shader-replace/raw` under shared root signatures; `raw_shadows.rs` binds raw pipelines and skips 5 sun + 7 unpacked lamp post-passes per frame (`07c93bfb77fecebb` packed lamp mode keeps its chain and uses `c07823591d4c66c0`'s raw passthrough). Raw sun traces use Main Near TLAS + vertex-UV alpha test (`0xD5`) for real leaf shadows.
+- **Native RR raw shadows & leaf alpha** (`3693847`, `2591f3f`, `56d9a1d`, `e65bf53`, `5dd5392`, `c1acf03`): 11 raw shadow shaders in `shaders/replace/raw` (5 sun, 6 lamp) compiled into `shader-replace/raw` under shared root signatures; `raw_shadows.rs` binds raw pipelines and skips 5 sun + 7 unpacked lamp post-passes per frame (`07c93bfb77fecebb` packed lamp mode keeps its chain and uses `c07823591d4c66c0`'s raw passthrough). Raw sun traces run per-triangle vertex-UV alpha testing on non-opaque near shadow foliage in the Near Shadow TLAS (`0xE5`) alongside the Far TLAS (`0xA0`) for real leaf shadows.
 - **Packed RT normal pool (`u254`)** (`9e5ee1a`; `crates/larp-gpu/src/rt.rs`, `shaders/replace/rt_normal.hlsli`, six `RaytraceVBuffer_*` shaders): 4 B/tri signed 16-bit octahedral normals (`0x80008000` for degenerate triangles, `< 0.003°` error) in a 64 MiB default pool (~16M tris), unpacked in 1 dword load across 18 shader sites (`−3,288` HLSL lines, GPU-verified by `decode_and_positions_enforce_bounds_and_nan_sanitize_on_gpu`).
 - **RTX two-query `facing_walk` sorting** (`1805346`, `9a8858e`, `1d3b8cb`, `c0ec8d9`, `55eed13`; `shaders/replace/facing_walk.hlsli`): Replaces non-opaque walks across 18 RT shaders with two opaque hardware queries plus exact fallback for two-sided surfaces and boundary ties (zero-diff verified by dual-run build).
 - **Configurable Ultra GI reflection range** (`3935eb7`; `apps/larp/src/gi_ultra.rs`, `apps/larp/src/run.rs`): Replaces hardcoded `[1.0, 1.0]` / Medium `0.75–1.0` roughness cutoffs with `medium` (`0.75–1.0`), `wide` (`0.90–1.0`), `max` (`0.95–1.0`), or custom `<min>,<max>`.
