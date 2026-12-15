@@ -342,13 +342,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
-    let fsr_dir = resolve_runtime_dir(
-        root,
-        &paths.game_dir,
-        "fsr",
-        "amd_fidelityfx_loader_dx12.dll",
-    )
-    .unwrap_or_else(|| root.join("fsr"));
     let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
         .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
         .unwrap_or_else(|| root.join("xess"));
@@ -356,7 +349,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
     child
         .env("LARP_DLSS_PATH", dlss_dir)
-        .env("LARP_FSR_PATH", fsr_dir)
         .env("LARP_XESS_PATH", &xess_dir);
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
@@ -806,7 +798,9 @@ impl Runner {
             output.message("Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
-        } else if !output.status.message.starts_with("Translating") {
+        } else if !output.status.message.starts_with("Translating")
+            && !output.status.message.starts_with("Compiling")
+        {
             output.message("Preparing shaders");
         }
         let (send, receive) = mpsc::channel();
@@ -985,7 +979,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
+            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NV Profile in Settings -> Game & Paths (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
         }
         0xC000_0409 => {
             "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set whiskey.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -1040,7 +1034,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     }
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
+        "The GPU driver reset: run Apply NV Profile in Settings -> Game & Paths, use Series S on 8 GB cards, and close browsers and overlays."
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
         "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set whiskey.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {

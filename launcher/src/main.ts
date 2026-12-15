@@ -180,7 +180,14 @@ let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
-let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
+let shaderStats: ShaderStats = {
+  phase: 'shaders',
+  translated: null,
+  total: null,
+  cached: null,
+  pipelines: null,
+  pipelineTotal: null,
+}
 let shaderPipelineSum = 0
 
 /* ============================================================================
@@ -588,7 +595,14 @@ function resetLiveMetrics(kind: ProcessKind): void {
   Object.assign(runtime, { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   if (kind === 'shaders') {
-    shaderStats = { translated: null, total: null, cached: null, pipelines: null }
+    shaderStats = {
+      phase: 'shaders',
+      translated: null,
+      total: null,
+      cached: null,
+      pipelines: null,
+      pipelineTotal: null,
+    }
     shaderPipelineSum = 0
   }
 }
@@ -612,11 +626,20 @@ function ingestLogMetrics(line: LogLine): void {
 
   if (process?.active && process.kind === 'shaders') {
     let changed = false
-    const prog = text.match(/PROGRESS\s+(\d+)\/(\d+)/i)
-    if (prog) {
-      shaderStats.translated = Number.parseInt(prog[1], 10)
-      shaderStats.total = Number.parseInt(prog[2], 10)
+    const pipeProg = text.match(/PROGRESS\s+(\d+)\/(\d+)\s+pipelines/i)
+    if (pipeProg) {
+      shaderStats.phase = 'pipelines'
+      shaderStats.pipelines = Number.parseInt(pipeProg[1], 10)
+      shaderStats.pipelineTotal = Number.parseInt(pipeProg[2], 10)
       changed = true
+    } else {
+      const prog = text.match(/PROGRESS\s+(\d+)\/(\d+)/i)
+      if (prog) {
+        shaderStats.phase = 'shaders'
+        shaderStats.translated = Number.parseInt(prog[1], 10)
+        shaderStats.total = Number.parseInt(prog[2], 10)
+        changed = true
+      }
     }
     const progs = text.match(/programs\s+(\d+)\s+translated\s+of\s+(\d+)/i)
     if (progs) {
@@ -635,16 +658,18 @@ function ingestLogMetrics(line: LogLine): void {
         changed = true
       }
     }
-    const pipeKv = text.match(/pipelines[=:\s]+(\d+)/i)
-    if (pipeKv) {
-      shaderStats.pipelines = Number.parseInt(pipeKv[1], 10)
-      changed = true
-    } else {
-      const dxilPipe = text.match(/(\d+)\s+pipelines\b/i)
-      if (dxilPipe) {
-        shaderPipelineSum += Number.parseInt(dxilPipe[1], 10)
-        shaderStats.pipelines = shaderPipelineSum
+    if (!pipeProg) {
+      const pipeKv = text.match(/pipelines[=:\s]+(\d+)/i)
+      if (pipeKv) {
+        shaderStats.pipelines = Number.parseInt(pipeKv[1], 10)
         changed = true
+      } else {
+        const dxilPipe = text.match(/(\d+)\s+pipelines\b/i)
+        if (dxilPipe && shaderStats.phase === 'shaders') {
+          shaderPipelineSum += Number.parseInt(dxilPipe[1], 10)
+          shaderStats.pipelines = shaderPipelineSum
+          changed = true
+        }
       }
     }
     if (changed) updateShaderDrawer()
@@ -701,7 +726,7 @@ function updateTopbarLiveChip(): void {
           process.done != null && process.total != null && process.total > 0
             ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
-        label.textContent = `Shaders${pct}`
+        label.textContent = `${shaderStats.phase === 'pipelines' ? 'Pipelines' : 'Shaders'}${pct}`
       } else {
         label.textContent = 'NV Profile…'
       }
@@ -824,7 +849,7 @@ function updateChrome(): void {
           process.done != null && process.total != null && process.total > 0
             ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
-        statusText.textContent = `Shaders${pct}`
+        statusText.textContent = `${shaderStats.phase === 'pipelines' ? 'Pipelines' : 'Shaders'}${pct}`
       } else {
         statusText.textContent = 'NV Profile…'
       }
@@ -877,7 +902,9 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>(
+    '[data-action="install-dlss-fg"], [data-action="install-required-runtimes"]',
+  )) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
 }
@@ -1053,13 +1080,18 @@ function updateShaderDrawer(): void {
   const cElapsed = el('shader-c-elapsed')
   const cancelBtn = el<HTMLButtonElement>('shader-cancel')
 
-  const done = process.done ?? shaderStats.translated
-  const total = process.total ?? shaderStats.total
+  const inPipelines = shaderStats.phase === 'pipelines'
+  const done = inPipelines ? (process.done ?? shaderStats.pipelines) : (process.done ?? shaderStats.translated)
+  const total = inPipelines ? (process.total ?? shaderStats.pipelineTotal) : (process.total ?? shaderStats.total)
   const hasDeterminate = done != null && total != null && total > 0
   const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
 
   if (msgEl) {
-    if (hasDeterminate) {
+    if (inPipelines) {
+      msgEl.textContent = hasDeterminate
+        ? `Compiling pipelines · ${done.toLocaleString()} / ${total.toLocaleString()}`
+        : 'Compiling pipelines…'
+    } else if (hasDeterminate) {
       msgEl.textContent = `Translating shaders · ${done.toLocaleString()} / ${total.toLocaleString()}`
     } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
       msgEl.textContent = 'Scanning game shader archives (~1–2 min on first pass)…'
@@ -1076,11 +1108,18 @@ function updateShaderDrawer(): void {
   }
 
   if (cTrans) {
+    const tDone = inPipelines ? shaderStats.translated : done
+    const tTotal = inPipelines ? shaderStats.total : total
     cTrans.textContent =
-      done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'
+      tDone != null && tTotal != null ? `${tDone.toLocaleString()} / ${tTotal.toLocaleString()}` : tDone != null ? tDone.toLocaleString() : '—'
   }
   if (cCached) cCached.textContent = shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'
-  if (cPipes) cPipes.textContent = shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : '—'
+  if (cPipes) {
+    const pDone = inPipelines ? done : shaderStats.pipelines
+    const pTotal = inPipelines ? total : shaderStats.pipelineTotal
+    cPipes.textContent =
+      pDone != null && pTotal != null ? `${pDone.toLocaleString()} / ${pTotal.toLocaleString()}` : pDone != null ? pDone.toLocaleString() : '—'
+  }
   if (cElapsed) {
     cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
   }
@@ -1136,88 +1175,50 @@ function renderFirstRunSetup(): string {
     </section>`
 }
 
-function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
-  const stack = dlssFgStackState()
-  const fgVal = settingValue('frame_generation')
-  const fgActive = fgVal !== 'default' && fgVal !== 'off'
-  const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'xess'
-
-  if (!stack.checked) return ''
-
-  if (stack.streamlineReady && stack.mfgReady) {
-    const enabled = config.launch.useMfgUnlocker
-    return `
-      <div class="mfg-inline-bar">
-        <div class="mfg-inline-info">
-          <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
-          <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${
-              enabled
-                ? usingDlssFg
-                  ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
-                  : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
-                : 'Installed but turned off'
-            }</span>
-          </span>
-        </div>
-        <div class="mfg-inline-actions">
-          ${
-            !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
-              : ''
-          }
-          <label class="switch" title="Toggle built-in MFG-Unlocker">
-            <input type="checkbox" data-option="useMfgUnlocker"${enabled ? ' checked' : ''}>
-            <span class="switch-track"></span>
-          </label>
-        </div>
-      </div>`
-  }
-
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40).</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>Install &amp; Unlock</span>
-        </button>
-      </div>
-    </div>`
-}
-
-function renderXessBannerOnPlay(): string {
-  if (!runtimesChecked) return ''
+function requiredRuntimeIds(): string[] {
+  const ids: string[] = ['agility', 'sdl']
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const gen = settingValue('frame_generator')
-  const wantsXess = up === 'xess' || (fgActive && gen === 'xess')
-  if (!wantsXess) return ''
-  const missing = packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')
-  if (!missing) return ''
+  const usesDlss = up === 'dlss' || (up === 'default' && isNvidiaGpu())
+
+  if (usesDlss) ids.push('dlss')
+  if (usesDlss && settingValue('ray_reconstruction') === 'on') ids.push('dlss-rr')
+  if (usesDlss && config.launch.dlssInt8 !== 'off') ids.push('dlss-int8')
+  if (up === 'xess' || (fgActive && gen === 'xess')) ids.push('xess')
+  if (fgActive && gen !== 'xess') {
+    ids.push('streamline')
+    if (config.launch.useMfgUnlocker) ids.push('mfg')
+  }
+  return ids
+}
+
+function missingRequiredPackages(): Package[] {
+  if (!runtimesChecked || packages.length === 0) return []
+  const needed = new Set(requiredRuntimeIds())
+  return packages.filter(pkg => needed.has(pkg.id) && pkg.status !== 'Verified')
+}
+
+function renderRequiredRuntimesBanner(): string {
+  const missing = missingRequiredPackages()
+  if (missing.length === 0) return ''
   const unavailable = !config.paths.larpExe
   const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
+  const names = missing.map(p => p.title).join(', ')
+  const label = missing.length === 1 ? `Install ${missing[0].title.split(' ')[0]}` : `Install Missing (${missing.length})`
   return `
     <div class="mfg-inline-bar is-missing">
       <div class="mfg-inline-info">
         <span class="dot warn"></span>
         <span>
-          <strong>Intel XeSS 3.0.2 Runtime Required</strong>
-          <span class="mfg-inline-sub">Download verified Intel XeSS SR + Frame Gen + XeLL DLLs in one click.</span>
+          <strong>${missing.length === 1 ? 'Runtime Required for Active Settings' : `${missing.length} Runtimes Required for Active Settings`}</strong>
+          <span class="mfg-inline-sub">${esc(names)}</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-runtime="xess" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-          ${icons.download}<span>Install XeSS</span>
+        <button type="button" class="btn sm primary" data-action="install-required-runtimes" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
+          ${icons.download}<span>${esc(label)}</span>
         </button>
       </div>
     </div>`
@@ -1269,8 +1270,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
-    ${renderXessBannerOnPlay()}
-    ${renderMfgBannerOnPlay()}`
+    ${renderRequiredRuntimesBanner()}`
 }
 
 function updateQuickGraphics(): void {
@@ -1285,7 +1285,7 @@ function renderFactsBarInner(): string {
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameFolder = config.paths.gameDir ? 'Game folder' : 'Game folder not set'
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 9
+  const totalCount = packages.length || 8
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? 'Checking runtimes…'
@@ -1608,6 +1608,7 @@ function renderPathSettingRow(key: keyof Paths): string {
         <input class="input" id="path-${field.key}" data-path="${field.key}" spellcheck="false"
           value="${esc(val)}" placeholder="${esc(field.help)}" title="${esc(val)}">
         ${clearBtn}
+        ${val ? `<button type="button" class="btn sm ghost" data-open-path="${field.key}" title="Open in File Explorer"><span>Open</span></button>` : ''}
         <button type="button" class="btn sm" data-pick="${field.key}">${icons.folder}<span>Browse</span></button>
       </div>
     </div>`
@@ -1623,7 +1624,6 @@ function renderFieldByKey(key: string): string {
 
 function renderUpscalingCallout(): string {
   const nvidia = isNvidiaGpu()
-  const stack = dlssFgStackState()
 
   if (!nvidia) {
     return `
@@ -1637,22 +1637,23 @@ function renderUpscalingCallout(): string {
       </div>`
   }
 
-  const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
+  const missingReq = missingRequiredPackages().filter(p => ['dlss', 'dlss-rr', 'dlss-int8', 'xess', 'streamline', 'mfg'].includes(p.id))
+  const needsInstall = missingReq.length > 0
   return `
     <div class="callout" role="note">
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex.
+          <strong>Get27 RTX Default:</strong> NVIDIA DLSS Performance + Ray Reconstruction + Intel XeSS 2× Frame Generation + Reflex. Switch Frame Generator to DLSS (with optional MFG-Unlocker) for Streamline 2×–4×.
         </p>
       </div>
       <div class="callout-actions">
         ${
           needsInstall
-            ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install DLSS FG + MFG</span></button>`
+            ? `<button type="button" class="btn sm primary" data-action="install-required-runtimes">${icons.download}<span>Install Missing (${missingReq.length})</span></button>`
             : ''
         }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Get27 RTX Default</button>
       </div>
     </div>`
 }
@@ -3166,7 +3167,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
-    setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
+    setNotice(`Installed and verified ${ids.length} runtime${ids.length === 1 ? '' : 's'}.`)
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -3239,25 +3240,25 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   }
 }
 
-async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
+async function openRuntimeFolder(pkgId: string): Promise<void> {
   const root = larpRootDir()
   if (!root) return
   const pkg = packages.find(p => p.id === pkgId)
   const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}\\${pkg.folder}` : root
   try {
-    await open({
-      title: pkg ? `${pkg.title} — ${targetDir}` : `Runtime Directory — ${root}`,
-      directory: true,
-      multiple: false,
-      defaultPath: targetDir,
-    })
-  } catch {
-    await open({
-      title: `Runtime Directory — ${root}`,
-      directory: true,
-      multiple: false,
-      defaultPath: root,
-    })
+    await invoke<void>('open_folder', { path: targetDir })
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
+async function openConfiguredPath(key: keyof Paths): Promise<void> {
+  const target = config.paths[key]
+  if (!target) return
+  try {
+    await invoke<void>('open_folder', { path: target })
+  } catch (error) {
+    setNotice(error, true)
   }
 }
 
@@ -3297,19 +3298,21 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 
 function applyBestPreset(): void {
   if (isNvidiaGpu()) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
-    pendingSettingWrites.upscaler = 'dlss'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'dlss'
-    pendingSettingWrites.reflex = 'on'
-    values.upscaler = 'dlss'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'dlss'
-    values.reflex = 'on'
-    void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
+    config.launch.useMfgUnlocker = false
+    void saveConfig('Get27 RTX Default').catch(() => undefined)
+    const preset: Values = {
+      upscaler: 'dlss',
+      upscaler_mode: 'performance',
+      ray_reconstruction: 'on',
+      frame_generation: '2x',
+      frame_generator: 'xess',
+      reflex: 'on',
+    }
+    for (const [k, v] of Object.entries(preset)) {
+      pendingSettingWrites[k] = v
+      values[k] = v
+    }
+    void flushSettingWrites('DLSS Perf + RR + XeSS FG 2× + Reflex')
   }
   refreshSettingsViewPreservingFocus()
 }
@@ -3696,13 +3699,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-best-preset':
       applyBestPreset()
       break
+    case 'install-required-runtimes': {
+      const ids = missingRequiredPackages().map(p => p.id)
+      if (ids.length) await installRuntimeIds(ids)
+      break
+    }
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
-      if (isNvidiaGpu()) {
-        applyBestPreset()
-      }
       break
     }
     case 'reload-settings':
@@ -4060,7 +4065,9 @@ function wireEvents(): void {
       } else if (button.dataset.runtime) {
         await runRuntimeAction(button.dataset.runtime, button.dataset.package)
       } else if (button.dataset.openRuntimeFolder !== undefined) {
-        await openRuntimeFolderDialog(button.dataset.openRuntimeFolder)
+        await openRuntimeFolder(button.dataset.openRuntimeFolder)
+      } else if (button.dataset.openPath) {
+        await openConfiguredPath(button.dataset.openPath as keyof Paths)
       } else if (button.dataset.segKind && button.dataset.segKey && button.dataset.segValue !== undefined) {
         const kind = button.dataset.segKind
         const key = button.dataset.segKey
@@ -4192,29 +4199,6 @@ function wireEvents(): void {
       const key = target.dataset.swatchPicker
       const isCore = CORE_TOKEN_KEYS.includes(key as (typeof CORE_TOKEN_KEYS)[number])
       applyTokenColorChange(key, target.value, isCore)
-    } else if (target.dataset.kbBool && bindingsState) {
-      const key = target.dataset.kbBool as
-        | 'nativeAim'
-        | 'invertY'
-        | 'menuMouse'
-        | 'keyboardDriving'
-        | 'nativeActions'
-        | 'wheelWeaponSwitch'
-      bindingsState[key] = (target as HTMLInputElement).checked
-      void persistBindings('Saved')
-    } else if (target.dataset.kbNum && bindingsState) {
-      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
-      const parsed = Number.parseFloat(target.value)
-      if (Number.isFinite(parsed) && parsed > 0) {
-        bindingsState[key] =
-          key === 'aimSensitivity'
-            ? Math.min(0.05, Math.max(0.00005, parsed))
-            : Math.min(5, Math.max(0.005, parsed))
-        drawSettingsTabContent()
-        void persistBindings('Sensitivity saved')
-      } else {
-        target.value = String(bindingsState[key])
-      }
     } else if (target.dataset.swatchHex) {
       const key = target.dataset.swatchHex
       if (isValidHex(target.value)) {
@@ -4549,6 +4533,11 @@ async function main(): Promise<void> {
       const wasActive = !!process?.active
       process = payload
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
+      if (process.active && process.kind === 'shaders' && /^compiling pipelines/i.test(process.message)) {
+        shaderStats.phase = 'pipelines'
+        shaderStats.pipelines = process.done
+        shaderStats.pipelineTotal = process.total
+      }
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null

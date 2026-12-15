@@ -149,10 +149,12 @@ export interface PathCheckState {
 }
 
 export interface ShaderStats {
+  phase: 'shaders' | 'pipelines'
   translated: number | null
   total: number | null
   cached: number | null
   pipelines: number | null
+  pipelineTotal: number | null
 }
 
 export interface LiveTelemetry {
