@@ -35,7 +35,7 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("first_person", "off"),
     // [untested]
     ("desired_fps", "60"),
-    ("global_illumination_quality", "high"),
+    ("global_illumination_quality", "ultra"),
     ("lighting_quality", "high"),
     ("reflection_quality", "medium"),
     ("texture_streaming_quality", "ultra"),

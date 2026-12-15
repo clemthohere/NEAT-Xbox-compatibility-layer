@@ -91,7 +91,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
 ]
 
 const TITLE_CASE: Values = {
-  default: 'Auto',
+  default: 'Default',
   borderless: 'Borderless',
   windowed: 'Windowed',
   dlss: 'DLSS',
@@ -157,7 +157,7 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   dataDir: { state: 'missing', detail: 'Checking…' },
   cacheDir: { state: 'missing', detail: 'Checking…' },
   bindings: { state: 'optional', detail: 'Optional' },
-  shaderReplace: { state: 'optional', detail: 'Auto' },
+  shaderReplace: { state: 'optional', detail: 'Bundled' },
 }
 type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
@@ -278,6 +278,39 @@ function isBusyProcess(): boolean {
   return starting || !!process?.active
 }
 
+const CONCRETE_TITLE_DEFAULTS: Record<string, string> = {
+  display_mode: 'borderless',
+  hdr: 'off',
+  frame_rate: '30',
+  upscaler: 'dlss',
+  upscaler_mode: 'performance',
+  upscaler_sharpening: '0.2',
+  ray_reconstruction: 'off',
+  frame_generation: 'off',
+  frame_generator: 'dlss',
+  reflex: 'on',
+  texture_detail: 'full',
+  first_person: 'off',
+  depth_of_field: 'on',
+  vignette: 'on',
+  aim_vignette: 'on',
+  dark_edges: 'on',
+  heat_haze: 'on',
+  draw_scale: '100%',
+  crowd_density: '100%',
+  traffic_density: '100%',
+  panel_scale: '100%',
+  taa: '1',
+  motion_blur: 'on',
+  motion_blur_limit: '16',
+  motion_blur_scale: '1',
+  gamma: '15',
+}
+
+function effectiveTitleValue(key: string, val: string): string {
+  return val === 'default' ? (CONCRETE_TITLE_DEFAULTS[key] ?? 'default') : val
+}
+
 function settingValue(key: string): string {
   return pendingSettingWrites[key] ?? values[key] ?? 'default'
 }
@@ -287,7 +320,7 @@ function defaultTitleValue(key: string): string {
 }
 
 function isTitleModified(key: string): boolean {
-  return settingValue(key) !== defaultTitleValue(key)
+  return effectiveTitleValue(key, settingValue(key)) !== effectiveTitleValue(key, defaultTitleValue(key))
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
@@ -337,7 +370,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
+      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS.' }
     }
   }
   if (key === 'frame_generator') {
@@ -557,7 +590,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
+  const valLabel = nextValue === 'default' ? 'Default' : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
 
   if (debounceMs > 0) {
@@ -948,7 +981,7 @@ function formatSliderReadout(
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
-    if (val === 'default') return { text: 'Auto (0.2)', isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
+    if (val === 'default') return { text: '0.2', isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
     if (val === 'off') return { text: 'Off', isDefault: false, index: 0, min: 0, max: 10, pct: 0 }
     const idx = Math.max(0, steps.indexOf(val))
     const numeric = Number.parseFloat(val)
@@ -962,7 +995,7 @@ function formatSliderReadout(
     }
   }
   if (val === 'default') {
-    return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
+    return { text: '15 · 2.40γ', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
   }
   const num = Number.parseInt(val, 10)
   const clamped = Number.isFinite(num) ? Math.min(30, Math.max(0, num)) : 15
@@ -982,7 +1015,7 @@ function renderResolutionSelectHtml(id: string): string {
   const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
   const opts: [string, string][] = [
-    ['default', 'Auto (Desktop)'],
+    ['default', 'Desktop'],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -1014,11 +1047,9 @@ function dropNativeOnSeriesS(): void {
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
-  const current = settingValue('upscaler_mode')
-  const opts: [string, string][] = [
-    ['default', 'Auto'],
-    ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
-  ]
+  const raw = settingValue('upscaler_mode')
+  const current = raw === 'default' ? 'performance' : raw
+  const opts: [string, string][] = choices.map(c => [c, formatChoiceLabel(c)] as [string, string])
   return `
     <div class="select-wrap">
       <select id="${id}" class="select-native" data-setting="upscaler_mode"${disabled ? ' disabled' : ''}>
@@ -1451,33 +1482,52 @@ function renderTitleSettingRow(def: Definition): string {
     const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
+    const offMatches = def.defaultDetail === 'off' ? ['default', 'off'] : undefined
+    const onMatches = def.defaultDetail === 'on' ? ['default', 'on'] : undefined
     controlHtml = renderSegmentedHtml(
       'setting',
       def.key,
       current,
       [
-        { value: 'default', label: 'Auto' },
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' },
+        { value: 'off', label: 'Off', matches: offMatches },
+        { value: 'on', label: 'On', matches: onMatches },
       ],
       dim.disabled,
     )
   } else {
     cellClass += ' wide'
-    const defaultLabel = isRes
-      ? 'Auto (Desktop)'
-      : def.defaultDetail
-        ? `Auto (${formatChoiceLabel(def.defaultDetail)})`
-        : 'Auto'
-    const opts: [string, string][] = [
-      ['default', defaultLabel],
-      ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
-    ]
+    const knownConcreteDefaults: Record<string, string> = {
+      upscaler_mode: 'performance',
+      draw_scale: '100%',
+      crowd_density: '100%',
+      traffic_density: '100%',
+      panel_scale: '100%',
+      motion_blur_limit: '16',
+      motion_blur_scale: '1',
+    }
+    const choices = choicesFor(def.key, def.choices)
+    const concrete = !isRes ? knownConcreteDefaults[def.key] : undefined
+    const selectedVal = concrete && current === 'default' ? concrete : current
+    const opts: [string, string][] = concrete
+      ? choices.map(choice => [choice, formatChoiceLabel(choice)] as [string, string])
+      : [
+          [
+            'default',
+            isRes
+              ? 'Desktop'
+              : def.defaultDetail === 'game'
+                ? 'Game default'
+                : def.defaultDetail
+                  ? formatChoiceLabel(def.defaultDetail)
+                  : 'Console default',
+          ],
+          ...choices.map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
+        ]
     const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" ${attr}${dim.disabled ? ' disabled' : ''}>
-          ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${opts.map(([v, l]) => `<option value="${esc(v)}"${selectedVal === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -1510,7 +1560,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
   let extraAction = ''
   if (field.key === 'asyncCompute' && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
-    desc = 'Inactive with the selected worker count. Select Auto or 5 in Subrender Workers to enable game async compute.'
+    desc = 'Inactive with the selected worker count. Select Dynamic or 5 in Subrender Workers to enable game async compute.'
   }
 
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
@@ -1543,7 +1593,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         </div>
         <div class="path-input-group">
           <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
-            value="${esc(strVal)}" placeholder="Auto · uses built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
+            value="${esc(strVal)}" placeholder="Built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
           ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="Clear override" aria-label="Clear override">${icons.close}</button>` : ''}
           <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>Browse</span></button>
         </div>
@@ -3145,7 +3195,7 @@ async function refreshReady(): Promise<void> {
     const res = results[i]
     if (res.status === 'fulfilled') {
       if (field.optional && !raw) {
-        pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? 'Auto' : 'Optional' }
+        pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? 'Bundled' : 'Optional' }
       } else {
         pathStates[key] = { state: 'ok', detail: field.optional ? 'Active' : 'Ready' }
       }
@@ -3443,7 +3493,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Dynamic (5 / 8)' : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }

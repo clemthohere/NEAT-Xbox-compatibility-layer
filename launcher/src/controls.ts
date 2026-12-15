@@ -177,7 +177,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
+    description: 'Use a dedicated compute queue when the game submits async work. Choose Dynamic or 5 recording workers to allow it.',
     control: 'toggle',
   },
   {
@@ -189,9 +189,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Auto keeps 5 recording workers with async compute and requests up to 8 when it is off. Manual choices above 5 disable game async compute.',
+    description: 'Dynamic keeps 5 recording workers with async compute and requests up to 8 when it is off. Fixed choices above 5 disable game async compute.',
     control: 'select',
-    choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
+    choices: [['0', 'Dynamic (5 / 8)'], ...pairChoices('5', '6', '7', '8')],
   },
   {
     key: 'giUltraRange',
@@ -231,7 +231,7 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Texture Mip Bias',
     description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
     control: 'decimal',
-    placeholder: 'Auto',
+    placeholder: 'Default',
   },
   {
     key: 'streamBudget',
@@ -310,14 +310,14 @@ export const sprintModeOptions: SegmentedOption[] = [
 ]
 
 export const promptStyleOptions: SegmentedOption[] = [
-  { value: 'auto', label: 'Auto (PC)' },
+  { value: 'auto', label: 'Follow Input' },
   { value: 'keys', label: 'PC Keys' },
   { value: 'xbox', label: 'Xbox' },
   { value: 'playstation', label: 'PlayStation' },
 ]
 
 export const autoCenterOptions: SegmentedOption[] = [
-  { value: 'auto', label: 'Auto (1.5s)' },
+  { value: 'auto', label: 'Delay (1.5s)' },
   { value: 'off', label: 'Off' },
   { value: 'on', label: 'Stock' },
 ]
@@ -464,7 +464,7 @@ export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
   resolution: 'Output display resolution.',
-  frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
+  frame_rate: 'Target frame-rate cap. Pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with NVIDIA DLSS or Intel XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
@@ -483,7 +483,7 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'How far objects and grass are drawn. Below 100% cuts CPU draw calls in the city; changes apply live.',
   crowd_density: 'How many pedestrians spawn. Lower cuts CPU AI and draw load; changes apply live.',
   traffic_density: 'How many road and parked vehicles spawn. Lower cuts CPU simulation and draw load; changes apply live.',
-  gamma: 'Display brightness curve. Auto matches the console default (2.40).',
+  gamma: 'Display brightness curve. Console default is 15 (2.40γ).',
 }
 
 export interface SegmentedOption {
@@ -504,16 +504,14 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On' },
   ],
   frame_rate: [
-    { value: 'default', label: 'Auto' },
     { value: '20', label: '20' },
-    { value: '30', label: '30' },
+    { value: '30', label: '30', matches: ['default', '30'] },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
   ],
   upscaler: [
-    { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
-    { value: 'dlss', label: 'DLSS' },
+    { value: 'dlss', label: 'DLSS', matches: ['default', 'dlss'] },
     { value: 'xess', label: 'XeSS' },
   ],
   ray_reconstruction: [
@@ -521,37 +519,33 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On' },
   ],
   frame_generation: [
-    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
   ],
   frame_generator: [
-    { value: 'default', label: 'Auto' },
-    { value: 'dlss', label: 'DLSS' },
+    { value: 'dlss', label: 'DLSS', matches: ['default', 'dlss'] },
     { value: 'xess', label: 'XeSS' },
   ],
   reflex: [
-    { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
+    { value: 'on', label: 'On', matches: ['default', 'on'] },
     { value: 'boost', label: 'Boost' },
   ],
   texture_detail: [
-    { value: 'default', label: 'Full', matches: ['default', 'full'] },
+    { value: 'full', label: 'Full', matches: ['default', 'full'] },
     { value: '1 level down', label: '−1 Level' },
     { value: '2 levels down', label: '−2 Levels' },
   ],
   taa: [
-    { value: 'default', label: 'Auto' },
     { value: '0', label: 'Off (0)' },
-    { value: '1', label: '1' },
+    { value: '1', label: '1', matches: ['default', '1'] },
     { value: '2', label: '2' },
   ],
   motion_blur: [
-    { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
+    { value: 'on', label: 'On', matches: ['default', 'on'] },
   ],
 }
 
