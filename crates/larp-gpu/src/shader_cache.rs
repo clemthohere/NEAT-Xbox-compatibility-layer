@@ -16,9 +16,11 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
@@ -26,6 +28,178 @@ use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: ShaderCache = ShaderCache::new();
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static TRACKED_KEYS: Mutex<Option<HashSet<[u8; 32]>>> = Mutex::new(None);
+
+/// Begin recording live shader cache keys for a full `prepare-shaders` pass
+/// so stale generations can be pruned once preparation finishes cleanly.
+pub fn begin_prepare_tracking() {
+    *TRACKED_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashSet::new());
+    TRACKING.store(true, Ordering::Release);
+}
+
+fn track_key(key: &CacheKey) {
+    if !TRACKING.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(set) = TRACKED_KEYS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.insert(*key.as_bytes());
+    }
+}
+
+/// Remove shader cache entries written in obsolete formats (anything whose
+/// 4-byte header does not match [`MAGIC`]) and orphaned `.tmp-*` files older
+/// than 60 seconds. Safe to run before seeding cache usage.
+pub fn prune_obsolete_format() -> (u64, u64) {
+    let Some(cache) = CACHE.disk.get() else { return (0, 0) };
+    let reclaimed = prune_obsolete_in(cache.root());
+    crate::cache_space::record_reclaimed(reclaimed.1);
+    reclaimed
+}
+
+/// Finish a tracked `prepare-shaders` pass and, when `should_prune` is true,
+/// remove entries in the shader cache that are not part of the active build's
+/// live key set.
+pub fn finish_prepare_prune(should_prune: bool) -> (u64, u64) {
+    TRACKING.store(false, Ordering::Release);
+    let keep = TRACKED_KEYS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if !should_prune {
+        return (0, 0);
+    }
+    let Some(keep) = keep.filter(|k| !k.is_empty()) else { return (0, 0) };
+    let Some(cache) = CACHE.disk.get() else { return (0, 0) };
+    let reclaimed = prune_unreferenced_in(cache.root(), &keep);
+    crate::cache_space::record_reclaimed(reclaimed.1);
+    reclaimed
+}
+
+fn parse_hex_bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+fn is_stale_tmp(name: &str, meta: &std::fs::Metadata) -> bool {
+    name.starts_with(".tmp-")
+        && meta
+            .modified()
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age >= Duration::from_secs(60))
+}
+
+fn hex_buckets(root: &Path) -> Vec<(u8, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let [prefix] = parse_hex_bytes::<1>(entry.file_name().to_str()?)?;
+            Some((prefix, entry.path()))
+        })
+        .collect()
+}
+
+fn prune_obsolete_in(root: &Path) -> (u64, u64) {
+    use std::io::Read;
+    use std::sync::atomic::AtomicUsize;
+
+    let buckets = hex_buckets(root);
+    let next = AtomicUsize::new(0);
+    let files = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+    let scan = || {
+        let mut hdr = [0u8; 4];
+        while let Some((_, dir)) = buckets.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let path = entry.path();
+                if is_stale_tmp(name, &meta) {
+                    if std::fs::remove_file(&path).is_ok() {
+                        files.fetch_add(1, Ordering::Relaxed);
+                        bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if parse_hex_bytes::<31>(name).is_none() {
+                    continue;
+                }
+                let obsolete = match std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut hdr)) {
+                    Ok(()) => &hdr != MAGIC,
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => true,
+                    Err(_) => false,
+                };
+                if obsolete && std::fs::remove_file(&path).is_ok() {
+                    files.fetch_add(1, Ordering::Relaxed);
+                    bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..buckets.len().min(8) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, scan);
+        }
+        scan();
+    });
+    (files.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed))
+}
+
+fn prune_unreferenced_in(root: &Path, keep: &HashSet<[u8; 32]>) -> (u64, u64) {
+    use std::sync::atomic::AtomicUsize;
+
+    let buckets = hex_buckets(root);
+    let next = AtomicUsize::new(0);
+    let files = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+    let scan = || {
+        while let Some((prefix, dir)) = buckets.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(suffix) = parse_hex_bytes::<31>(name) else { continue };
+                let mut key = [0u8; 32];
+                key[0] = *prefix;
+                key[1..].copy_from_slice(&suffix);
+                if !keep.contains(&key) && std::fs::remove_file(entry.path()).is_ok() {
+                    files.fetch_add(1, Ordering::Relaxed);
+                    bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..buckets.len().min(8) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, scan);
+        }
+        scan();
+    });
+    (files.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed))
+}
 
 struct ShaderCache {
     disk: OnceLock<Cache>,
@@ -129,11 +303,26 @@ pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
 /// cache key as `larp run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
     let hex = blake3::hash(container).to_hex();
-    if replacement_abi(container, &hex[..16], None) {
+    let unpromoted = replacement_abi(container, &hex[..16], None);
+    let result = if unpromoted {
         host_shader_unpromoted(container)
     } else {
         host_shader(container)
+    };
+    if TRACKING.load(Ordering::Acquire)
+        && let Ok(shader) = &result
+    {
+        let strips = postfx_strips(container);
+        // Preserve sibling variants (fallback unpromoted + quad-masked pixel)
+        // for the current build when post-prep pruning sweeps stale builds.
+        let sibling = if unpromoted { Variant::Base } else { Variant::BaseUnpromoted };
+        track_key(&translation_key(container, sibling, strips));
+        if shader.stage == HwStage::Ps {
+            track_key(&translation_key(container, Variant::Quad, strips));
+            track_key(&translation_key(container, Variant::QuadUnpromoted, strips));
+        }
     }
+    result
 }
 
 /// Replacement code expects the original unpromoted bindings. A stripped
@@ -654,6 +843,7 @@ impl ShaderCache {
             return translate(container);
         };
         let key = key();
+        track_key(&key);
         let path = cache.path_for(&key);
         if let Some(shader) = read_shader(&path, &key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -1470,5 +1660,39 @@ mod tests {
         assert_eq!(load(false).err().as_deref(), Some("bad shader"));
         assert_eq!(std::fs::read(&root).unwrap(), b"unchanged");
         std::fs::remove_file(root).unwrap();
+    }
+
+    #[test]
+    fn prune_obsolete_and_unreferenced_reclaim_stale_entries_only() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("whiskey-shader-prune-{}-{nonce}", std::process::id()));
+        let cache = Cache::open(&root).unwrap();
+
+        let live_key = cache_key("shader.dxil", &[1; 32], true, false, &[0; 32], b"live");
+        let stale_v6 = cache_key("shader.dxil", &[2; 32], true, false, &[0; 32], b"stale-v6");
+        let old_v5 = cache_key("shader.dxil", &[3; 32], true, false, &[0; 32], b"old-v5");
+
+        cache.store(&live_key, &encode(&live_key, &promoted_shader())).unwrap();
+        cache.store(&stale_v6, &encode(&stale_v6, &promoted_shader())).unwrap();
+        cache.store(&old_v5, b"VSH5legacy-payload").unwrap();
+        let unrelated = root.join("readme.txt");
+        std::fs::write(&unrelated, b"keep-me").unwrap();
+
+        let (obs_n, obs_b) = prune_obsolete_in(&root);
+        assert_eq!(obs_n, 1);
+        assert_eq!(obs_b, b"VSH5legacy-payload".len() as u64);
+        assert!(!cache.path_for(&old_v5).exists());
+        assert!(cache.path_for(&live_key).exists());
+        assert!(cache.path_for(&stale_v6).exists());
+
+        let keep = HashSet::from([*live_key.as_bytes()]);
+        let (stale_n, stale_b) = prune_unreferenced_in(&root, &keep);
+        assert_eq!(stale_n, 1);
+        assert!(stale_b > 0);
+        assert!(cache.path_for(&live_key).exists());
+        assert!(!cache.path_for(&stale_v6).exists());
+        assert!(unrelated.exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

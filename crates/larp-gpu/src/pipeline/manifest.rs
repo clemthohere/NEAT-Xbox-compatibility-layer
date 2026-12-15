@@ -35,7 +35,7 @@
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
 //! warns of an entry whose name differs. Any other value warns and is on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -46,8 +46,9 @@ use std::sync::{Mutex, Once, OnceLock};
 use larp_shader::emit::Strips;
 
 const FILE_PREFIX: &str = "warm-manifest-v2-";
-/// Keep a few configurations across upgrades without accumulating a file per executable forever.
-const KEEP_MANIFESTS: usize = 8;
+/// Keep current + 2 recent configurations across upgrades so old builds' blobs
+/// can be reclaimed promptly instead of accumulating 8 generations forever.
+const KEEP_MANIFESTS: usize = 3;
 const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -173,8 +174,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
-    // Store entitlements, the DirectStorage cap and queue/thread layout.
+    // Store entitlements, the DirectStorage/disk cache caps and queue/thread layout.
     "LARP_OWNED",
+    "LARP_CACHE_MAX_GB",
+    "LARP_D3D_IMPLICIT_CACHE",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_DSTORAGE_PRIORITY",
     "LARP_INFLATE_CACHE_MB",
@@ -624,6 +627,73 @@ fn trim_manifests(current: &Path) {
     }
 }
 
+/// Offline pre-clean: remove legacy v1 manifests (`warm-manifest-v1*.bin`)
+/// and orphaned `warm-manifest-*.tmp` files older than 60 seconds.
+pub(crate) fn pre_clean_legacy(dir: &Path) -> (u64, u64) {
+    use std::time::{Duration, SystemTime};
+    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let legacy_v1 = name.starts_with("warm-manifest-v1") && name.ends_with(".bin");
+        let stale_tmp = name.starts_with("warm-manifest-")
+            && name.ends_with(".tmp")
+            && meta
+                .modified()
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age >= Duration::from_secs(60));
+        if (legacy_v1 || stale_tmp) && std::fs::remove_file(entry.path()).is_ok() {
+            files += 1;
+            bytes += meta.len();
+        }
+    }
+    (files, bytes)
+}
+
+/// All 16-byte blob names referenced by the retained `warm-manifest-v2-*.bin`
+/// files in `dir`. Trims excess manifests first when the current manifest is
+/// loaded. Returns `None` if a kept manifest cannot be read/verified so the
+/// caller fails safe and skips blob pruning.
+pub(crate) fn kept_blob_names(dir: &Path) -> Option<HashSet<[u8; 16]>> {
+    if let Some(loaded) = MANIFEST.get()
+        && loaded.path.parent() == Some(dir)
+    {
+        trim_manifests(&loaded.path);
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return None };
+    let mut keep = HashSet::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(hex) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(FILE_PREFIX))
+            .and_then(|s| s.strip_suffix(".bin"))
+        else {
+            continue;
+        };
+        let Ok(hash) = blake3::Hash::from_hex(hex) else { continue };
+        let identity = *hash.as_bytes();
+        let path = entry.path();
+        if path != manifest_path(dir, &identity) {
+            continue;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let decoded = decode(&bytes, &identity)?;
+        keep.extend(decoded.into_values());
+    }
+    Some(keep)
+}
+
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
 fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
@@ -953,7 +1023,7 @@ mod tests {
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
-            "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
+            "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_CACHE_MAX_GB", "LARP_D3D_IMPLICIT_CACHE", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_TITLE_PRIORITY_MAX", "LARP_AUDIO_LOGICAL_CAP", "LARP_AUDIO_TIMING",

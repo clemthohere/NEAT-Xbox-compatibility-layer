@@ -439,6 +439,20 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    let (obs_files, obs_bytes) = larp_gpu::shader_cache::prune_obsolete_format();
+    let _ = larp_gpu::cache_space::seed_usage(&cfg.cache_dir);
+    check_cache_space()?;
+    let full_scan = paths.iter().all(|p| p.is_dir());
+    if full_scan {
+        larp_gpu::shader_cache::begin_prepare_tracking();
+    }
+    struct StopTracking;
+    impl Drop for StopTracking {
+        fn drop(&mut self) {
+            let _ = larp_gpu::shader_cache::finish_prepare_prune(false);
+        }
+    }
+    let _stop_tracking = full_scan.then_some(StopTracking);
     let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?
         .map(|h| (h, host::stub_ps()));
     let mesh_support = device
@@ -490,6 +504,11 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             let mut stubs = VertexStubs::default();
             while let Some((bytes, hash)) = queue.take(&slots) {
                 let size = bytes.capacity();
+                if larp_gpu::cache_space::is_paused() {
+                    drop(bytes);
+                    queue.finish(size);
+                    break;
+                }
                 let before = Instant::now();
                 let mut shader = d3d12x::warm_container(&bytes);
                 let shader_time = before.elapsed();
@@ -534,6 +553,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         let counts = scan(
             &paths,
             |bytes, hash, on_wait| {
+                if larp_gpu::cache_space::is_paused() {
+                    check_cache_space()?;
+                }
                 let before = Instant::now();
                 queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
                 blocked += before.elapsed();
@@ -587,6 +609,18 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // A usable shader in this process is not a warm entry for the next
     // launch. Finish all work and preserve the summary before failing.
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
+    let space_paused = larp_gpu::cache_space::is_paused();
+    let (stale_files, stale_bytes) =
+        larp_gpu::shader_cache::finish_prepare_prune(full_scan && total > 0 && failures == 0 && !space_paused);
+    let pruned_files = obs_files + stale_files;
+    let pruned_bytes = obs_bytes + stale_bytes;
+    if pruned_files > 0 {
+        println!(
+            "pruned       {pruned_files} stale shaders ({:.1} MiB reclaimed)",
+            pruned_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    check_cache_space()?;
     check_cache_writes(failures)
 }
 
@@ -609,6 +643,9 @@ pub fn prepare_pipelines(paths: Vec<PathBuf>) -> Result<()> {
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     d3d12x::prepare_host_for_cache().map_err(anyhow::Error::msg)?;
+    let (pre_files, pre_bytes) = larp_gpu::pipeline::pre_clean_pipeline_cache();
+    let _ = larp_gpu::cache_space::seed_usage(&cfg.cache_dir);
+    check_cache_space()?;
     println!("cache_dir    {}", cache_dir.with_file_name("pipelines").display());
     let _ = std::io::stdout().flush();
     let start = Instant::now();
@@ -628,8 +665,30 @@ pub fn prepare_pipelines(paths: Vec<PathBuf>) -> Result<()> {
         made.passed_over,
         made.manifest_skipped,
     );
+    let pruned_files = pre_files + made.pruned_blobs;
+    let pruned_bytes = pre_bytes + made.pruned_bytes;
+    if pruned_files > 0 {
+        println!(
+            "pruned       {pruned_files} stale pipeline cache files ({:.1} MiB reclaimed)",
+            pruned_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    if made.space_paused {
+        check_cache_space()?;
+    }
     anyhow::ensure!(made.written, "Pipeline blobs were still being written after 10 minutes; the next start makes the rest.");
+    check_cache_space()?;
     check_cache_writes(larp_gpu::shader_cache::store_failures().saturating_sub(failures_before))
+}
+
+fn check_cache_space() -> Result<()> {
+    if let Some(reason) = larp_gpu::cache_space::pause_reason() {
+        anyhow::bail!(
+            "Cache storage limit paused writes: {}. Free disk space, raise LARP_CACHE_MAX_GB, or clear old caches, then retry.",
+            reason.describe()
+        );
+    }
+    Ok(())
 }
 
 fn check_cache_writes(failures: u64) -> Result<()> {

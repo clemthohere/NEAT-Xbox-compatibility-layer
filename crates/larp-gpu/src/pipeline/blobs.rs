@@ -47,12 +47,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -449,6 +449,152 @@ impl DiskIndex {
 }
 
 static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
+static PREPARE_TRACKING: AtomicBool = AtomicBool::new(false);
+static PREPARE_TOUCHED: Mutex<Option<HashSet<[u8; 16]>>> = Mutex::new(None);
+
+/// Begin recording blob names touched during offline `prepare-pipelines`
+/// (including compute blobs, which are not listed in the warm manifest).
+pub(crate) fn begin_prepare_tracking() {
+    *PREPARE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashSet::new());
+    PREPARE_TRACKING.store(true, Release);
+}
+
+fn track_touched(name: &str) {
+    if !PREPARE_TRACKING.load(Acquire) {
+        return;
+    }
+    if let Some(key) = parse_hex::<16>(name)
+        && let Some(set) = PREPARE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        set.insert(key);
+    }
+}
+
+/// Pre-clean legacy v1 manifests and orphaned `*.tmp` files (> 60s old) in
+/// the active pipeline blobs directory.
+pub(crate) fn pre_clean_stale() -> (u64, u64) {
+    let Some(dir) = entries() else { return (0, 0) };
+    let (mut files, mut bytes) = super::manifest::pre_clean_legacy(dir);
+    let (tmp_n, tmp_b) = clean_stale_tmps_in(dir);
+    files += tmp_n;
+    bytes += tmp_b;
+    crate::cache_space::record_reclaimed(bytes);
+    (files, bytes)
+}
+
+fn clean_stale_tmps_in(dir: &Path) -> (u64, u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
+    let buckets: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            if !e.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let _: [u8; 1] = parse_hex(e.file_name().to_str()?)?;
+            Some(e.path())
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let files = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+    let scan = || {
+        while let Some(bucket) = buckets.get(next.fetch_add(1, Relaxed)) {
+            let Ok(items) = std::fs::read_dir(bucket) else { continue };
+            for item in items.flatten() {
+                let Ok(meta) = item.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = item.file_name();
+                let stale = name.to_str().is_some_and(|n| n.ends_with(".tmp"))
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| SystemTime::now().duration_since(t).ok())
+                        .is_some_and(|age| age >= Duration::from_secs(60));
+                if stale && std::fs::remove_file(item.path()).is_ok() {
+                    files.fetch_add(1, Relaxed);
+                    bytes.fetch_add(meta.len(), Relaxed);
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..buckets.len().min(8) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, scan);
+        }
+        scan();
+    });
+    (files.load(Relaxed), bytes.load(Relaxed))
+}
+
+/// Finish offline `prepare-pipelines` tracking and prune orphaned blobs not
+/// referenced by any retained warm manifest or touched during this run.
+pub(crate) fn finish_prepare_prune(should_prune: bool) -> (u64, u64) {
+    PREPARE_TRACKING.store(false, Release);
+    let touched = PREPARE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if !should_prune {
+        return (0, 0);
+    }
+    let Some(dir) = entries() else { return (0, 0) };
+    let Some(mut keep) = super::manifest::kept_blob_names(dir) else { return (0, 0) };
+    if let Some(touched) = touched {
+        keep.extend(touched);
+    }
+    if keep.is_empty() {
+        return (0, 0);
+    }
+    let reclaimed = prune_unreferenced_in(dir, &keep, DISK_INDEX.get());
+    crate::cache_space::record_reclaimed(reclaimed.1);
+    reclaimed
+}
+
+fn prune_unreferenced_in(dir: &Path, keep: &HashSet<[u8; 16]>, index: Option<&DiskIndex>) -> (u64, u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
+    let buckets: Vec<(u8, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            if !e.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let [prefix] = parse_hex(e.file_name().to_str()?)?;
+            Some((prefix, e.path()))
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let files = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+    let scan = || {
+        while let Some((prefix, bucket)) = buckets.get(next.fetch_add(1, Relaxed)) {
+            let Ok(items) = std::fs::read_dir(bucket) else { continue };
+            for item in items.flatten() {
+                let Ok(meta) = item.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = item.file_name();
+                let Some(suffix) = name.to_str().and_then(parse_hex::<15>) else { continue };
+                let mut key = [0u8; 16];
+                key[0] = *prefix;
+                key[1..].copy_from_slice(&suffix);
+                if !keep.contains(&key) && std::fs::remove_file(item.path()).is_ok() {
+                    if let Some(idx) = index {
+                        idx.remove(&key);
+                    }
+                    files.fetch_add(1, Relaxed);
+                    bytes.fetch_add(meta.len(), Relaxed);
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..buckets.len().min(8) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, scan);
+        }
+        scan();
+    });
+    (files.load(Relaxed), bytes.load(Relaxed))
+}
 
 fn disk_index(dir: &Path) -> &'static DiskIndex {
     DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
@@ -727,6 +873,7 @@ pub(super) fn pipeline(
     kind: &str,
     create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    track_touched(name);
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -1648,5 +1795,43 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    #[test]
+    fn prune_unreferenced_removes_orphan_blobs_and_preserves_kept_and_manifests() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-blob-prune-{}-{nonce}", std::process::id()));
+        let live = "0a".repeat(16);
+        let orphan = "0b".repeat(16);
+        let live_path = path_of(&dir, &live);
+        let orphan_path = path_of(&dir, &orphan);
+        std::fs::create_dir_all(live_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        let mut live_bytes = header(b"live-blob").to_vec();
+        live_bytes.extend_from_slice(b"live-blob");
+        let mut orphan_bytes = header(b"orphan-blob").to_vec();
+        orphan_bytes.extend_from_slice(b"orphan-blob");
+        std::fs::write(&live_path, &live_bytes).unwrap();
+        std::fs::write(&orphan_path, &orphan_bytes).unwrap();
+        let manifest_file = dir.join("warm-manifest-v2-demo.bin");
+        std::fs::write(&manifest_file, b"keep-manifest").unwrap();
+
+        let index = DiskIndex::scan(&dir);
+        let live_key: [u8; 16] = parse_hex(&live).unwrap();
+        let orphan_key: [u8; 16] = parse_hex(&orphan).unwrap();
+        assert!(index.contains(&live_key));
+        assert!(index.contains(&orphan_key));
+
+        let keep = HashSet::from([live_key]);
+        let (removed, reclaimed) = prune_unreferenced_in(&dir, &keep, Some(&index));
+        assert_eq!(removed, 1);
+        assert_eq!(reclaimed, orphan_bytes.len() as u64);
+        assert!(live_path.exists());
+        assert!(!orphan_path.exists());
+        assert!(manifest_file.exists());
+        assert!(index.contains(&live_key));
+        assert!(!index.contains(&orphan_key));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

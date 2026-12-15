@@ -1528,6 +1528,17 @@ pub struct PreparedPipelines {
     pub compiled: u64,
     /// Whether every blob was written before the end.
     pub written: bool,
+    /// Whether offline compilation stopped early due to disk space / cache cap.
+    pub space_paused: bool,
+    /// Stale pipeline blobs and bytes reclaimed after preparation finished.
+    pub pruned_blobs: u64,
+    pub pruned_bytes: u64,
+}
+
+/// Remove legacy v1 manifests and orphaned temporary blob files before
+/// seeding cache usage for `prepare-pipelines`.
+pub fn pre_clean_pipeline_cache() -> (u64, u64) {
+    blobs::pre_clean_stale()
 }
 
 /// `larp prepare-pipelines`: makes the title's pipelines of earlier runs
@@ -1537,9 +1548,13 @@ pub struct PreparedPipelines {
 /// Call after the pipeline and shader caches, the replacements and the
 /// offline host are set up (`shader_cache::prepare_host_for_cache`).
 pub fn prepare_listed(report: impl FnMut(u64, u64)) -> PreparedPipelines {
+    blobs::begin_prepare_tracking();
     let made = make::make_listed_offline(report);
     let written = blobs::drain(std::time::Duration::from_secs(600));
     save_pipeline_cache();
+    let space_paused = made.space_paused || crate::cache_space::is_paused();
+    let (pruned_blobs, pruned_bytes) =
+        blobs::finish_prepare_prune(made.done > 0 && written && !space_paused);
     PreparedPipelines {
         done: made.done,
         passed_over: made.passed_over,
@@ -1547,6 +1562,9 @@ pub fn prepare_listed(report: impl FnMut(u64, u64)) -> PreparedPipelines {
         loaded: made.loaded,
         compiled: made.compiled,
         written,
+        space_paused,
+        pruned_blobs,
+        pruned_bytes,
     }
 }
 

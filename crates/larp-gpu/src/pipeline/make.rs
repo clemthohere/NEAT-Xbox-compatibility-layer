@@ -543,6 +543,11 @@ impl Pending {
         // mid-gameplay draw-thread stalls.
         // With no title (`OFFLINE`) every pipeline is made only for its blob.
         let offline = OFFLINE.load(Ordering::Relaxed);
+        if offline && crate::cache_space::is_paused() {
+            self.release_if_unasked();
+            notify_done();
+            return;
+        }
         let keep_preload = !offline && self.should_preload_keep();
         let is_compute = self.computes();
         let warming = offline || (!is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX);
@@ -1825,6 +1830,9 @@ fn listed(drawn_only: bool) {
             Some((shared(p), is_related))
         });
         let mut enqueue = |p: Arc<Pending>, is_related: bool, variant: bool| {
+            if OFFLINE.load(Ordering::Relaxed) && crate::cache_space::is_paused() {
+                return;
+            }
             let cut = cold_cut(&p) || geometry::reported(&p);
             if drawn_only || cut || drawn_keys.contains(p.key()) || geometry::first_visit(&p) {
                 p.mark_preload_drawn();
@@ -1908,6 +1916,8 @@ pub(crate) struct OfflineMade {
     /// passed over) and compiled without one.
     pub(crate) loaded: u64,
     pub(crate) compiled: u64,
+    /// Whether offline compilation stopped early due to disk space / cache cap.
+    pub(crate) space_paused: bool,
 }
 
 /// Makes the pipelines the list of earlier runs names ([`listed`]), with
@@ -1946,6 +1956,7 @@ pub(crate) fn make_listed_offline(mut report: impl FnMut(u64, u64)) -> OfflineMa
         manifest_skipped: super::manifest::SKIPPED.load(Ordering::Relaxed),
         loaded: super::blobs::created_counts().0,
         compiled: super::blobs::created_counts().1,
+        space_paused: crate::cache_space::is_paused(),
     }
 }
 
