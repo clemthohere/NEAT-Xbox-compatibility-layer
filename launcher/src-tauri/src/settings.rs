@@ -33,14 +33,15 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("dark_edges", "off"),
     ("heat_haze", "off"),
     ("first_person", "off"),
+    ("neural_rendering", "off"),
     // [untested]
     ("desired_fps", "60"),
-    ("global_illumination_quality", "ultra"),
+    ("global_illumination_quality", "high"),
     ("lighting_quality", "high"),
     ("reflection_quality", "medium"),
     ("texture_streaming_quality", "ultra"),
-    ("rt_directional_shadows", "medium"),
-    ("rt_local_shadows", "medium"),
+    ("rt_directional_shadows", "high"),
+    ("rt_local_shadows", "high"),
     ("rt_lod_light_shadows", "on"),
     ("shadow_long_shadows", "on"),
     ("tree_tessellation_enabled", "on"),
@@ -58,7 +59,7 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("volumetrics_lighting_quality", "high"),
     ("pom_quality", "high"),
     ("shadow_alpha_shadow_quality", "high"),
-    ("timecycle_quality", "high"),
+    ("timecycle_quality", "ultra"),
     ("texture_quality", "ultra"),
     ("bvh_quality", "high"),
     ("directional_shadow_quality", "high"),
@@ -639,7 +640,7 @@ mod tests {
     fn default_settings_validate_round_trip_and_seed_only_when_missing() {
         let temp = tempfile::tempdir().unwrap();
         let expected = default_values();
-        assert_eq!(expected.len(), 45);
+        assert_eq!(expected.len(), 46);
 
         let seeded = load_or_seed(temp.path()).unwrap();
         assert_eq!(seeded, expected);

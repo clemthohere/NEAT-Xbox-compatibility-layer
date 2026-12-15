@@ -2546,19 +2546,24 @@ function renderPresetRow(): string {
   const active = activeQualityPreset()
   const desc = active
     ? active.summary
-    : 'Custom mix — pick Medium, High, or Ultra to apply a Series X baseline (keeps your post-FX, FOV, and FPS cap).'
+    : 'Custom mix — pick Medium, High (recommended), or Ultra to apply a Series X baseline (keeps your post-FX, FOV, and FPS cap).'
   const buttons = qualityPresets
     .map(
       preset =>
-        `<button type="button" class="seg-btn" data-quality-preset="${preset.id}" aria-pressed="${active?.id === preset.id}">${esc(preset.label)}</button>`,
+        `<button type="button" class="seg-btn" data-quality-preset="${preset.id}" aria-pressed="${active?.id === preset.id}"${preset.id === 'high' ? ' title="Recommended baseline"' : ''}>${esc(preset.label)}</button>`,
     )
     .join('')
+  const badge = !active
+    ? '<span class="preset-custom-tag">Custom</span>'
+    : active.id === 'high'
+      ? '<span class="preset-custom-tag">Recommended</span>'
+      : ''
   return `
     <div class="setting-row preset-row">
       <div class="setting-info">
         <div class="setting-label-row">
           <span class="setting-label">Preset</span>
-          ${active ? '' : '<span class="preset-custom-tag">Custom</span>'}
+          ${badge}
         </div>
         <p class="setting-desc">${esc(desc)}</p>
       </div>

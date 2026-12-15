@@ -98,7 +98,7 @@ impl Default for LaunchOptions {
             vsync: false,
             async_compute: true,
             weather_fix: true,
-            rain_fix: false,
+            rain_fix: true,
             district_logos: true,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
@@ -106,7 +106,7 @@ impl Default for LaunchOptions {
             ds_haptics: true,
             dstorage_cache_gb: None,
             cache_max_gb: None,
-            disable_d3d_implicit_cache: false,
+            disable_d3d_implicit_cache: true,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
         }
@@ -566,7 +566,9 @@ mod tests {
         assert_eq!(config.launch.subrender_workers, 0);
         assert!(config.launch.async_compute);
         assert!(config.launch.weather_fix);
+        assert!(config.launch.rain_fix);
         assert!(config.launch.district_logos);
+        assert!(config.launch.disable_d3d_implicit_cache);
         assert!(!config.launch.use_mfg_unlocker);
         for n in 0..=9 {
             config.launch.subrender_workers = n;
