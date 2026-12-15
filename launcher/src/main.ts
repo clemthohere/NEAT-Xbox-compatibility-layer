@@ -4086,20 +4086,6 @@ function renderSetup(): string {
         </div>
       </section>
       <section class="card" aria-label="PC checks">${list}</section>
-      <section class="card" aria-label="Optional add-ons">
-        <article class="runtime-row">
-          <div class="runtime-info">
-            <div class="runtime-title-line">
-              <h2 class="runtime-title">Spotify Radio</h2>
-              <span class="runtime-tag">Optional</span>
-            </div>
-            <p class="runtime-detail">Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with NEAT is unverified.</p>
-          </div>
-          <div class="runtime-actions">
-            <button type="button" class="btn sm" data-action="spotify-radio" title="Open LARP-SpotifyRadio v2.0.1 in your browser">View on GitHub ↗</button>
-          </div>
-        </article>
-      </section>
       ${renderSaves()}
     </div>`
 }
@@ -4340,9 +4326,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
-    case 'spotify-radio':
-      await invoke<void>('open_link', { name: 'spotify-radio' })
-      break
     case 'fork-github':
       await invoke<void>('open_link', { name: 'fork-github' })
       break
