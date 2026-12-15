@@ -2245,11 +2245,73 @@ fn checked_device(
             return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "host device requires Shader Model 6.6").into());
         }
         enhanced_barriers(&device)?;
+        configure_d3d_implicit_cache(&device);
         let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
         let integrated = device
             .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32)
             .is_ok() && arch.UMA.as_bool();
         Ok((device, integrated))
+    }
+}
+
+fn d3d_implicit_cache_disabled(raw: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = raw else { return false };
+    let lossy = raw.to_string_lossy();
+    let said = lossy.trim();
+    if said.is_empty() {
+        return false;
+    }
+    if ["0", "off", "false", "no"].iter().any(|w| w.eq_ignore_ascii_case(said)) {
+        return true;
+    }
+    if !["1", "on", "true", "yes"].iter().any(|w| w.eq_ignore_ascii_case(said)) {
+        tracing::warn!("LARP_D3D_IMPLICIT_CACHE: {raw:?} is not 0/1/off/on/false/true/no/yes; ignored");
+    }
+    false
+}
+
+/// When `LARP_D3D_IMPLICIT_CACHE=0`, disable D3D12's implicit OS shader cache
+/// (`%LOCALAPPDATA%\D3DSCache`) via `ID3D12Device9::ShaderCacheControl` so
+/// pipelines already stored in Whiskey's `cache/pipelines/blobs` are not
+/// duplicated into multi-GB `.dxcache` files. Never fails device creation.
+unsafe fn configure_d3d_implicit_cache(device: &ID3D12Device) {
+    if !d3d_implicit_cache_disabled(std::env::var_os("LARP_D3D_IMPLICIT_CACHE").as_deref()) {
+        return;
+    }
+    let Ok(device9) = device.cast::<ID3D12Device9>() else {
+        tracing::debug!("LARP_D3D_IMPLICIT_CACHE=0: host device does not expose ID3D12Device9");
+        return;
+    };
+    let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER
+        | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS;
+    // SAFETY: live ID3D12Device9; disables implicit D3DSCache duplication only.
+    match unsafe { device9.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) } {
+        Ok(()) => tracing::info!(
+            "LARP_D3D_IMPLICIT_CACHE=0: disabled D3D12 implicit OS shader cache (D3DSCache)"
+        ),
+        Err(error) => tracing::debug!(
+            %error,
+            "LARP_D3D_IMPLICIT_CACHE=0: ShaderCacheControl refused by driver/runtime"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod d3d_implicit_cache_tests {
+    use super::d3d_implicit_cache_disabled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn parses_implicit_cache_switch_with_safe_default() {
+        assert!(!d3d_implicit_cache_disabled(None));
+        assert!(!d3d_implicit_cache_disabled(Some(OsStr::new(""))));
+        assert!(!d3d_implicit_cache_disabled(Some(OsStr::new("1"))));
+        assert!(!d3d_implicit_cache_disabled(Some(OsStr::new("on"))));
+        assert!(!d3d_implicit_cache_disabled(Some(OsStr::new("bogus"))));
+        assert!(d3d_implicit_cache_disabled(Some(OsStr::new("0"))));
+        assert!(d3d_implicit_cache_disabled(Some(OsStr::new("off"))));
+        assert!(d3d_implicit_cache_disabled(Some(OsStr::new("false"))));
+        assert!(d3d_implicit_cache_disabled(Some(OsStr::new("NO"))));
     }
 }
 
