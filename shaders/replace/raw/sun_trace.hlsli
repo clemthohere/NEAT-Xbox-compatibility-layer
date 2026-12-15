@@ -177,15 +177,18 @@ void sun_block_of(SunView v, uint group, uint lane)
         surf1 = false;
     }
     uint slice = v.frame & 7u;
-    uint2 shift = uint2(97u, 73u) * (v.frame >> 3u);
+    // Globally uniform per-frame STBN shift: prevents 8-frame 2-state repeats on 4-spp
+    // tiles, eliminates mid-loop shift jumps, and keeps blue noise seamless across 8x8 edges.
+    uint2 r_shift = uint2(97u, 73u) * v.frame;
 
     float vis0 = 0.0f;
     float vis1 = 0.0f;
     bool second = false;
     bool disagree = false;
-    // Half- and quarter-rate tiles (SUN_PARTS < 4), plus any moving/character tile even if
-    // demoted to eighth-rate by cost balancing, probe 2 opposite STBN slices on Turn 0 and
-    // run Turn 1 (128 samples minimum). Static constant eighth-rate tiles stay 1 probe ray.
+    bool turn0_was_lit = false;
+    // Half- and quarter-rate tiles (SUN_PARTS < 4) probe 2 opposite STBN slices on Turn 0
+    // and run Turn 1. Static constant eighth-rate tiles stay 1 probe ray; movable/character
+    // tiles trace all 8 slices unconditionally and moving-caster tiles probe 4 slices.
     uint probe_rays = (SUN_PARTS < 4) ? 2u : 1u;
     uint extra_rays = probe_rays - 1u;
     bool wave_hit_moved = false;
@@ -218,18 +221,23 @@ void sun_block_of(SunView v, uint group, uint lane)
                 // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
                 wave_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
                 wave_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
-                if (tile_moving || wave_movable)
+                if (wave_movable)
                 {
-                    probe_rays = 2u;
-                    extra_rays = 1u;
+                    // Characters/movables occupy a small screen fraction and have short
+                    // temporal windows; unconditional 8 spp removes the 8x8 disagree cliff.
+                    probe_rays = 8u;
+                    extra_rays = 7u;
+                }
+                else if (tile_moving)
+                {
+                    // Static receivers under moving casters (wind-swayed foliage): 4 probe
+                    // rays cut Turn-0 false agreement ~14x and keep Turn 1 >= 4 spp.
+                    probe_rays = 4u;
+                    extra_rays = 3u;
                 }
             }
 
             uint ray_count = (turn == 0u) ? probe_rays : (1u + extra_rays);
-            // 8-spp tiles consume all 8 STBN slices every frame; advance shift per frame
-            // instead of every 8 frames so the blue-noise pattern does not freeze for 8 frames.
-            uint2 shift_8spp = uint2(97u, 73u) * v.frame;
-            bool use_per_frame_shift = tile_moving || wave_movable || wave_glossy;
             bool hit_m = false;
             bool first_faces = false;
 
@@ -238,7 +246,6 @@ void sun_block_of(SunView v, uint group, uint lane)
             [loop] for (uint r_idx = 0u; r_idx < ray_count; r_idx++)
             {
                 uint r_slice = (slice + SLICE_ORDER[r_idx]) & 7u;
-                uint2 r_shift = (use_per_frame_shift || (ray_count == 8u)) ? shift_8spp : shift;
                 SunRay r = (SunRay)0;
                 bool trace_me = false;
                 if (mine && !away)
@@ -279,6 +286,7 @@ void sun_block_of(SunView v, uint group, uint lane)
                     bool any_reached = WaveActiveAnyTrue((uint(mine) & uint(vis > 0.0f)) != 0u);
                     bool any_unlit = WaveActiveAnyTrue((uint(mine) & (uint(vis < float(probe_rays)) | uint(unlit))) != 0u);
                     disagree = (uint(any_reached) & uint(any_unlit)) != 0u;
+                    turn0_was_lit = any_reached;
                     if (disagree)
                     {
                         if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
@@ -286,9 +294,31 @@ void sun_block_of(SunView v, uint group, uint lane)
                             extra_rays = 7u;
                             ray_count = 8u;
                         }
-                        else
+                        else if (ray_count < 4u)
                         {
                             extra_rays = 3u;
+                            ray_count = 4u;
+                        }
+                    }
+                }
+                else if ((turn == 1u) && !disagree && (ray_count < 8u) && (r_idx == (probe_rays - 1u)))
+                {
+                    // If Turn 0 falsely agreed unanimously on a sparse grazing leaf edge,
+                    // let Turn 1 catch the disagreement and escalate instead of outputting 2-spp noise.
+                    bool t1_hit_moved = WaveActiveAnyTrue(hit_m);
+                    wave_hit_moved = (uint(wave_hit_moved) | uint(t1_hit_moved)) != 0u;
+                    uint t1_diff_lane = turn0_was_lit
+                        ? (uint(mine) & uint(vis < float(probe_rays)))
+                        : (uint(mine) & uint(vis > 0.0f));
+                    bool t1_disagree = WaveActiveAnyTrue(t1_diff_lane != 0u);
+                    if (t1_disagree)
+                    {
+                        if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
+                        {
+                            ray_count = 8u;
+                        }
+                        else if (ray_count < 4u)
+                        {
                             ray_count = 4u;
                         }
                     }

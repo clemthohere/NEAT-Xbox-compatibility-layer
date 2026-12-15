@@ -744,10 +744,6 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
         }
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            if (leg == 2u)
-            {
-                break;
-            }
             float t = q.CommittedRayT();
             uint record = q.CommittedGeometryIndex() + (16383u & q.CommittedInstanceContributionToHitGroupIndex());
             uint rec = record * 116u;
@@ -758,8 +754,10 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
                 leg = 1u;
                 continue;
             }
-            bool is_class3 = (rec0 & 23u) == 3u;
-            if (!is_class3 && (sun_load_fast(v.records_slot, v.records_shift, rec + 8u) == v.world_frame_id))
+            // Keep moving-blocker detection active for class-3 foliage/trees and far-TLAS hits:
+            // raw shadows do not feed the console 1-spp denoiser, and hit_moved is what keeps
+            // static receivers under swaying canopies out of eighth-rate / 4-spp.
+            if (sun_load_fast(v.records_slot, v.records_shift, rec + 8u) == v.world_frame_id)
             {
                 uint rec4 = sun_load_fast(v.records_slot, v.records_shift, rec + 4u);
                 if (((rec4 & 8u) != 0u)
