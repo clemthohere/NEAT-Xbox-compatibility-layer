@@ -368,7 +368,7 @@ void sun_block_of(SunView v, uint group, uint lane)
 void main(uint3 gid : SV_GroupID)
 {
     uint lane = WaveGetLaneIndex();
-    SunView v = sun_view(ud[1].y, ud[1].x);
+    SunView v = sun_view(ud[1].y, ud[1].x, ud[0].x != 0u);
     // SUN_PARTS groups of the half rate program's for each group of the dispatch: the quarter and the eighth rate's
     // dispatches count 2 and 1 groups a tile where the half rate's count 4.
     uint first = ud[1].w;

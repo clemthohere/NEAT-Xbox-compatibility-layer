@@ -35,6 +35,11 @@ uint sun_load_fast(uint slot, uint shift, uint off)
     ByteAddressBuffer r = ResourceDescriptorHeap[slot];
     return r.Load<uint>(sun_at_fast(shift, off));
 }
+uint2 sun_load2_fast(uint slot, uint shift, uint off)
+{
+    ByteAddressBuffer r = ResourceDescriptorHeap[slot];
+    return r.Load2(sun_at_fast(shift, off));
+}
 uint4 sun_load4_fast(uint slot, uint shift, uint off)
 {
     ByteAddressBuffer r = ResourceDescriptorHeap[slot];
@@ -137,13 +142,19 @@ struct SunView
     uint instances_shift;
     uint rows_slot;
     uint rows_shift;
+
+    // True when draw.rs substituted scene0 with the Main Near TLAS (`LARP_SUN_LEAF_SHADOWS`):
+    // trace scene0 with mask 0xD5 + per-triangle vertex-UV alpha test, and delay scene1's coarse
+    // bit-5 foliage proxies past the 40 m near sphere.
+    bool leaf_mode;
 };
 
-SunView sun_view(uint pass, uint title)
+SunView sun_view(uint pass, uint title, bool leaf_mode)
 {
     SunView v;
     v.pass = pass;
     v.title = title;
+    v.leaf_mode = WaveReadLaneFirst(leaf_mode);
 
     uint view_raw = sun_slot_u(pass, 128u);
     uint view_slot = min(view_raw, 999999u);
@@ -569,13 +580,102 @@ SunRay sun_aim(SunView v, SunPixel s, uint slice, uint2 shift)
 // Whether the sun can light the surface along this ray at all.
 bool sun_faces(SunPixel s, SunRay r) { return (s.back != 0.0f) || !(0.0f >= r.facing); }
 
+// Per-triangle barycentric vertex-UV alpha test for detailed foliage in the Main Near TLAS
+// (matches trace_shadow_rays.hlsli:158-375; uses SUN_SAMPLER_FIBRE s2, the wrap linear sampler).
+bool sun_commits_vertex_uv(SunView v, uint rec, uint rec0, uint rec4, uint primitive, float2 bary)
+{
+    if ((rec0 & 0x3C000u) != 0u)
+    {
+        return false;
+    }
+    float alpha_ref = asfloat(sun_load_fast(v.records_slot, v.records_shift, rec + 84u));
+    if (!(0.0f < alpha_ref))
+    {
+        return true;
+    }
+    uint2 r12_16 = sun_load2_fast(v.records_slot, v.records_shift, rec + 12u);
+    uint idx_slot = (r12_16.x << 5u) >> 5u;
+    uint vtx_slot = (r12_16.y << 5u) >> 5u;
+    if ((idx_slot == 0u) || (vtx_slot == 0u))
+    {
+        return (rec0 & 7u) == 3u;
+    }
+
+    uint idx_buf_slot = min(idx_slot, 606782u);
+    ByteAddressBuffer idx_buf = ResourceDescriptorHeap[NonUniformResourceIndex(idx_buf_slot)];
+    uint idx_shift = view_shifts.Load<uint>(min(idx_buf_slot, 2097151u) << 2u);
+    uint2 hdr = idx_buf.Load2(sun_at_fast(idx_shift, 0u));
+    uint tri_base = ((hdr.x << 4u) & 2097136u) | 12u;
+    uint tri_word = idx_buf.Load<uint>(sun_at_fast(idx_shift, (primitive << 2u) + tri_base));
+    uint grp_off = 12u + (32752u & (tri_word >> 17u));
+    uint2 grp = idx_buf.Load2(sun_at_fast(idx_shift, grp_off));
+    uint v_base = (tri_base + (hdr.y << 2u)) + ((((grp.x << 2u) & 65536u) | (65535u & grp.y)) << 1u);
+
+    uint off0 = v_base + (254u & (tri_word << 1u));
+    uint w0 = idx_buf.Load<uint>(sun_at_fast(idx_shift, off0 & 0xFFFFFFFCu));
+    uint vi0 = ((off0 & 2u) != 0u) ? (w0 >> 16u) : (w0 & 65535u);
+
+    uint off1 = v_base + (254u & (tri_word >> 6u));
+    uint w1 = idx_buf.Load<uint>(sun_at_fast(idx_shift, off1 & 0xFFFFFFFCu));
+    uint vi1 = ((off1 & 2u) != 0u) ? (w1 >> 16u) : (w1 & 65535u);
+
+    uint off2 = v_base + (254u & (tri_word >> 13u));
+    uint w2 = idx_buf.Load<uint>(sun_at_fast(idx_shift, off2 & 0xFFFFFFFCu));
+    uint vi2 = ((off2 & 2u) != 0u) ? (w2 >> 16u) : (w2 & 65535u);
+
+    bool swap_v = ((rec4 >> 6u) & 1u) != 0u;
+    uint v0 = (swap_v ? vi2 : vi0) & 0xFFFFFFu;
+    uint v1 = vi1 & 0xFFFFFFu;
+    uint v2 = (swap_v ? vi0 : vi2) & 0xFFFFFFu;
+
+    uint vtx_buf_slot = min(vtx_slot, 606782u);
+    ByteAddressBuffer vtx_buf = ResourceDescriptorHeap[NonUniformResourceIndex(vtx_buf_slot)];
+    uint vtx_shift = view_shifts.Load<uint>(min(vtx_buf_slot, 2097151u) << 2u);
+    uint fmt_word = vtx_buf.Load<uint>(sun_at_fast(vtx_shift, 12u));
+    uint stride = (fmt_word >> 3u) & 60u;
+    uint fmt = fmt_word & 15u;
+    uint uv_base = (fmt_word >> 7u) & 33554428u;
+
+    float2 uv0, uv1, uv2;
+    if (fmt == 2u)
+    {
+        uv0 = asfloat(vtx_buf.Load2(sun_at_fast(vtx_shift, v0 * stride + uv_base)));
+        uv1 = asfloat(vtx_buf.Load2(sun_at_fast(vtx_shift, v1 * stride + uv_base)));
+        uv2 = asfloat(vtx_buf.Load2(sun_at_fast(vtx_shift, v2 * stride + uv_base)));
+    }
+    else
+    {
+        float uv_scale = asfloat(vtx_buf.Load<uint>(sun_at_fast(vtx_shift, 124u)));
+        uint p0 = vtx_buf.Load<uint>(sun_at_fast(vtx_shift, v0 * stride + uv_base));
+        uint p1 = vtx_buf.Load<uint>(sun_at_fast(vtx_shift, v1 * stride + uv_base));
+        uint p2 = vtx_buf.Load<uint>(sun_at_fast(vtx_shift, v2 * stride + uv_base));
+        uv0 = uv_scale * max(float2(int(p0 << 16u) >> 16, int(p0) >> 16) * (1.0f / 32767.0f), -1.0f);
+        uv1 = uv_scale * max(float2(int(p1 << 16u) >> 16, int(p1) >> 16) * (1.0f / 32767.0f), -1.0f);
+        uv2 = uv_scale * max(float2(int(p2 << 16u) >> 16, int(p2) >> 16) * (1.0f / 32767.0f), -1.0f);
+    }
+
+    float w_bary = (1.0f - bary.x) - bary.y;
+    float2 uv_raw = w_bary * uv0 + bary.x * uv1 + bary.y * uv2;
+    float4 uv_xform = asfloat(sun_load4_fast(v.records_slot, v.records_shift, rec + 68u));
+    float2 uv = uv_raw * uv_xform.xy + uv_xform.zw;
+    uint tex_slot = min((sun_load_fast(v.records_slot, v.records_shift, rec + 52u) << 5u) >> 5u, 606782u);
+    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(tex_slot)];
+    return tex.SampleLevel(SUN_SAMPLER_FIBRE, uv, 0.0f).w >= alpha_ref;
+}
+
 // Fast alpha-test commit using hoisted buffer slots and shifts (zero table_lists/view_shifts loads per candidate).
-bool sun_commits_fast(SunView v, uint record, uint instance, float3 at, SamplerState smp)
+bool sun_commits_fast(SunView v, uint leg, uint record, uint instance, uint primitive, float2 bary, float3 at, SamplerState smp)
 {
     uint rec = record * 116u;
-    if ((32u & sun_load_fast(v.records_slot, v.records_shift, rec + 4u)) == 0u)
+    uint rec4 = sun_load_fast(v.records_slot, v.records_shift, rec + 4u);
+    if ((32u & rec4) == 0u)
     {
-        return 3u == (7u & sun_load_fast(v.records_slot, v.records_shift, rec));
+        uint rec0 = sun_load_fast(v.records_slot, v.records_shift, rec);
+        if (v.leaf_mode && (leg < 2u))
+        {
+            return sun_commits_vertex_uv(v, rec, rec0, rec4, primitive, bary);
+        }
+        return 3u == (7u & rec0);
     }
     uint inst = ((instance >> 10u) & 8191u) * 68u;
     uint picture = (sun_load_fast(v.instances_slot, v.instances_shift, inst + 48u) << 5u) >> 5u;
@@ -594,8 +694,9 @@ struct SunReach
 };
 
 // Whether the ray reaches the sun, plus hit metadata (moving blocker).
-// Three legs at most: what is near; on from a close back face of a kind that a ray passes (bit 13 of its record);
-// then what is far. One query object and one loop for the three, so there is one alpha test in the program.
+// Near (leg 0), close back-face continuation (leg 1), far buildings/terrain (leg 2), and when
+// leaf_mode is active, far coarse foliage proxies past the 40 m near sphere (leg 3). One query
+// object and one loop for all legs, so there is one alpha test in the program.
 SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
 {
     SunReach res;
@@ -611,18 +712,27 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     [loop] while (true)
     {
-        if (leg == 2u)
+        if (leg >= 2u)
         {
-            q.TraceRayInline(scene1, s.far_flags, 0xA0u, ray);
+            uint far_mask = v.leaf_mode ? ((leg == 2u) ? 0x80u : 0x20u) : 0xA0u;
+            q.TraceRayInline(scene1, s.far_flags, far_mask, ray);
         }
         else
         {
-            q.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, ray);
+            q.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, v.leaf_mode ? 0xD5u : 0xE5u, ray);
         }
         while (q.Proceed())
         {
             if ((q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                && sun_commits_fast(v, q.CandidateGeometryIndex() + (16383u & q.CandidateInstanceContributionToHitGroupIndex()), q.CandidateInstanceID(), ray.Direction * q.CandidateTriangleRayT() + ray.Origin, SUN_SAMPLER_ALPHA))
+                && sun_commits_fast(
+                    v,
+                    leg,
+                    q.CandidateGeometryIndex() + (16383u & q.CandidateInstanceContributionToHitGroupIndex()),
+                    q.CandidateInstanceID(),
+                    q.CandidatePrimitiveIndex(),
+                    q.CandidateTriangleBarycentrics(),
+                    ray.Direction * q.CandidateTriangleRayT() + ray.Origin,
+                    SUN_SAMPLER_ALPHA))
             {
                 q.CommitNonOpaqueTriangleHit();
                 break;
@@ -630,7 +740,7 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
         }
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            if (leg == 2u)
+            if (leg >= 2u)
             {
                 break;
             }
@@ -657,10 +767,27 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
             }
             break;
         }
-        if (leg == 2u)
+        if ((leg == 3u) || ((leg == 2u) && !v.leaf_mode))
         {
             res.lit = true;
             break;
+        }
+        if (leg == 2u)
+        {
+            // Delay scene1's coarse bit-5 foliage proxies past the 40 m camera-centered sphere so
+            // they do not fill in transparent leaf gaps already tested against Main Near TLAS.
+            float od = dot(r.origin, r.direction);
+            float disc = od * od + (1600.0f - dot(r.origin, r.origin));
+            float t_exit = (disc > 0.0f) ? max(0.0f, sqrt(disc) - od) : 0.0f;
+            float proxy_tmin = max(ray.TMin, t_exit);
+            if (proxy_tmin >= 4096.0f)
+            {
+                res.lit = true;
+                break;
+            }
+            ray.TMin = proxy_tmin;
+            leg = 3u;
+            continue;
         }
         ray.Origin = r.origin;
         ray.TMin = min(max(s.tmin + ((0.20000000298023223876953125f * (1.0f / max(0.100000001490116119384765625f, abs(r.facing))) + s.bias) + s.far_step), 0.0f), 4096.0f);

@@ -2128,6 +2128,41 @@ pub(crate) fn released(at: usize, len: usize) {
     }
 }
 
+/// Whether `title` currently names a built host top-level acceleration structure.
+pub(crate) fn is_live_top_level(title: u64) -> bool {
+    title != 0 && !readers(title).is_empty()
+}
+
+/// Resolves `title` to its live host top-level `(gpu, instance_array)` without falling back to the
+/// empty structure or dropping the dispatch. Keeps the structure's generations alive on `list`
+/// when returning `Some`, so the caller can bind the returned VA with zero race window.
+pub(crate) fn try_live_structure(
+    list: &HostList,
+    title: u64,
+    hash: &str,
+    view: u32,
+) -> Option<(u64, u64)> {
+    if title == 0 {
+        return None;
+    }
+    let ready = made()?;
+    let held = readers(title);
+    let s = held.first()?;
+    list.note_rt_read();
+    let binding = (s.gpu, ready.copies.gpu + s.range.as_ref().map_or(0, |r| r.at));
+    for g in held {
+        keep_generation(list, g);
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
+        with(&BOUND_TOPS, |m| m.insert((k, view), title));
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = view;
+    count(hash, P_BOUND_HOST);
+    Some(binding)
+}
+
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the mapped host structure, or our empty one unless an
 /// unbuilt dispatch is skipped ([`drop_unbuilt`]). The structure is kept alive with
