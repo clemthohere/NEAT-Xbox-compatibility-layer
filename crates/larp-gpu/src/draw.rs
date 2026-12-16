@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
-use crate::descriptor::host::Mirrored;
+use crate::descriptor::host::{HeldView, HeldViewKind, Mirrored};
 use crate::descriptor::{DecodedRecord, View};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -1296,6 +1296,112 @@ impl PromotedTableSlot {
     }
 }
 
+/// Why a promoted table view resolved to a null slot.
+///
+/// The promoted stage cache replays a stage's arguments while its epochs and
+/// table snapshots are unchanged. A null the descriptor bytes ask for is
+/// fixed by them. A null that stands in for a view that could not be found
+/// or made now is not: for example, a mip view refused before its first
+/// publication becomes real without advancing any epoch the cache keys on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromotedNull {
+    /// The bytes describe no view of this shape: no table root, an entry past
+    /// the table, no record, an empty constant or a view of another shape.
+    Described,
+    /// Nothing usable now (refused, gone, out of scratch, no shadow copy).
+    /// Bind the null for this draw and resolve again at the next bind.
+    Missed,
+}
+
+impl PromotedNull {
+    #[inline]
+    fn mark(self, steady_out: &mut bool) {
+        if self == Self::Missed {
+            *steady_out = false;
+        }
+    }
+}
+
+/// A refusal and a missing record both bind a null for this draw. An
+/// unavailable upload instead aborts the bind without publishing a slot.
+enum PromotedTake {
+    Staged(crate::descriptor::stage::Taken),
+    Direct(View),
+    Null,
+}
+
+fn promoted_take(got: crate::descriptor::stage::Got, steady_out: &mut bool) -> Option<PromotedTake> {
+    use crate::descriptor::stage::Got;
+    match got {
+        Got::Staged(taken) => Some(PromotedTake::Staged(taken)),
+        Got::Direct(view) | Got::Other(view) => Some(PromotedTake::Direct(view)),
+        Got::Unavailable => None,
+        Got::Refused(_) | Got::Gone => {
+            PromotedNull::Missed.mark(steady_out);
+            Some(PromotedTake::Null)
+        }
+    }
+}
+
+fn resolve_bundle_entries(
+    bundle: &crate::pipeline::host::BundlePlan,
+    slots: &mut [u32],
+    shifts_out: &mut u32,
+    steady_out: &mut bool,
+    mut resolve: impl FnMut(u8, u32, u8, &mut bool) -> Option<(u32, u32)>,
+) -> bool {
+    for &(at, shift_idx, table_slot, entry, encoded_shape) in &bundle.entries {
+        let Some((slot, bias)) = resolve(table_slot, entry, encoded_shape, steady_out) else { return false };
+        let Some(to) = slots.get_mut(usize::from(at)) else { return false };
+        *to = slot;
+        if shift_idx != 0xFF {
+            *shifts_out |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
+        }
+    }
+    true
+}
+
+/// The arguments one stage resolved, to be cached if every one was steady.
+#[derive(Clone, Copy)]
+struct PendingStage {
+    epoch: PromotedStageEpoch,
+    tables: [PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES],
+    table_count: u8,
+    args: [PromotedStageArg; PROMOTED_STAGE_MAX_ARGS],
+    srv_table_len: u8,
+    total_len: u8,
+    all_steady: bool,
+}
+
+impl PendingStage {
+    fn new(
+        epoch: PromotedStageEpoch,
+        tables: [PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES],
+        table_count: u8,
+    ) -> Self {
+        Self {
+            epoch,
+            tables,
+            table_count,
+            args: [PromotedStageArg::default(); PROMOTED_STAGE_MAX_ARGS],
+            srv_table_len: 0,
+            total_len: 0,
+            all_steady: true,
+        }
+    }
+
+    /// Record the next argument. SRV and table arguments precede the CBVs.
+    #[inline]
+    fn push(&mut self, arg: PromotedStageArg, steady: bool) {
+        self.all_steady &= steady;
+        self.args[usize::from(self.total_len)] = arg;
+        self.total_len += 1;
+        if arg.kind != Arg::Cbv {
+            self.srv_table_len = self.total_len;
+        }
+    }
+}
+
 const PROMOTED_STAGE_SETS: usize = 32;
 const PROMOTED_STAGE_WAYS: usize = 2;
 const PROMOTED_STAGE_MAX_TABLES: usize = 4;
@@ -1551,6 +1657,43 @@ impl PromotedStageCache {
     #[inline]
     fn entry(&self, set_idx: usize, way_idx: usize) -> &PromotedStageEntry {
         &self.sets.as_ref().expect("lookup hit guarantees sets")[set_idx][way_idx]
+    }
+
+    /// Cache what a stage resolved, unless one of its arguments was not
+    /// steady or something the snapshot depends on changed while resolving.
+    /// Returns whether an entry was inserted.
+    fn finish(
+        &mut self,
+        pending: PendingStage,
+        promoted_srv_shifts: u32,
+        stage_ptr: usize,
+        pso_raw: usize,
+        compute: bool,
+        texture_writes_now: u64,
+        stage_moved_now: u64,
+    ) -> bool {
+        let tables = &pending.tables[..usize::from(pending.table_count)];
+        if !pending.all_steady
+            || texture_writes_now != pending.epoch.texture_writes
+            || stage_moved_now != pending.epoch.stage_moved
+            || !persistent_tables_unchanged(tables)
+        {
+            return false;
+        }
+        self.sync_epoch(pending.epoch);
+        self.insert(PromotedStageEntry {
+            generation: 0,
+            promoted_srv_shifts,
+            stage_ptr,
+            pso_raw,
+            compute,
+            table_count: pending.table_count,
+            srv_table_len: pending.srv_table_len,
+            total_len: pending.total_len,
+            tables: pending.tables,
+            args: pending.args,
+        });
+        true
     }
 
     fn insert(&mut self, mut entry: PromotedStageEntry) {
@@ -5536,15 +5679,7 @@ impl State {
             let stage_ptr = std::ptr::from_ref(stage) as usize;
             let mut promoted_srv_shifts = 0u32;
             let mut cached_promoted_slot: Option<(usize, usize)> = None;
-            let mut pending_cache: Option<(
-                PromotedStageEpoch,
-                [PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES],
-                u8,
-                [PromotedStageArg; PROMOTED_STAGE_MAX_ARGS],
-                u8,
-                u8,
-                bool,
-            )> = None;
+            let mut pending_cache: Option<PendingStage> = None;
             if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
@@ -5577,15 +5712,7 @@ impl State {
                 } else if let Some((tables, table_count)) =
                     collect_promoted_table_slots(stage, roots, table_slots)
                 {
-                    pending_cache = Some((
-                        epoch,
-                        tables,
-                        table_count,
-                        [PromotedStageArg::default(); PROMOTED_STAGE_MAX_ARGS],
-                        0,
-                        0,
-                        true,
-                    ));
+                    pending_cache = Some(PendingStage::new(epoch, tables, table_count));
                 }
             }
             if cached_promoted_slot.is_none() {
@@ -5599,11 +5726,8 @@ impl State {
                             return false;
                         };
                         promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
-                        if let Some((_, _, _, args, srv_len, total_len, all_steady)) = &mut pending_cache {
-                            *all_steady &= steady;
-                            args[usize::from(*total_len)] = PromotedStageArg { value: gpu, param, kind: Arg::Srv };
-                            *total_len += 1;
-                            *srv_len = *total_len;
+                        if let Some(pending) = &mut pending_cache {
+                            pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);
                         }
                         // SAFETY: an open list; `gpu` is 16-byte aligned in live memory
                         // with at least `max_bytes` valid bytes (or zero-padded tail).
@@ -5645,12 +5769,8 @@ impl State {
                         if shift_idx != 0xFF {
                             promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
                         }
-                        if let Some((_, _, _, args, srv_len, total_len, all_steady)) = &mut pending_cache {
-                            *all_steady &= steady;
-                            args[usize::from(*total_len)] =
-                                PromotedStageArg { value: handle.ptr, param, kind: Arg::Table };
-                            *total_len += 1;
-                            *srv_len = *total_len;
+                        if let Some(pending) = &mut pending_cache {
+                            pending.push(PromotedStageArg { value: handle.ptr, param, kind: Arg::Table }, steady);
                         }
                         // SAFETY: an open list; `handle` points into the bound shader-visible
                         // view heap at a shape-verified live (or null) SRV descriptor.
@@ -5675,12 +5795,8 @@ impl State {
                             return false;
                         };
                         let handle_ptr = host.gpu_handle(first).ptr;
-                        if let Some((_, _, _, args, srv_len, total_len, all_steady)) = &mut pending_cache {
-                            *all_steady &= steady;
-                            args[usize::from(*total_len)] =
-                                PromotedStageArg { value: handle_ptr, param: bundle.param, kind: Arg::Table };
-                            *total_len += 1;
-                            *srv_len = *total_len;
+                        if let Some(pending) = &mut pending_cache {
+                            pending.push(PromotedStageArg { value: handle_ptr, param: bundle.param, kind: Arg::Table }, steady);
                         }
                         // SAFETY: an open list; `bundle.count` consecutive slots of the
                         // bound view heap, each a shape-verified live (or null) SRV.
@@ -5933,35 +6049,24 @@ impl State {
                         let Ok(gpu) = self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady) else {
                             return false;
                         };
-                        if let Some((_, _, _, args, _, total_len, all_steady)) = &mut pending_cache {
-                            *all_steady &= steady;
-                            args[usize::from(*total_len)] = PromotedStageArg { value: gpu, param, kind: Arg::Cbv };
-                            *total_len += 1;
+                        if let Some(pending) = &mut pending_cache {
+                            pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Cbv }, steady);
                         }
                         // SAFETY: an open list; the GPU VA is 256-byte aligned in live memory.
                         unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                     }
                 }
             }
-            if let Some((epoch, tables, table_count, args, srv_table_len, total_len, all_steady)) = pending_cache
-                && all_steady
-                && list.texture_writes() == epoch.texture_writes
-                && crate::descriptor::stage::moved() == epoch.stage_moved
-                && persistent_tables_unchanged(&tables[..usize::from(table_count)])
-            {
-                self.promoted_stage_cache.sync_epoch(epoch);
-                self.promoted_stage_cache.insert(PromotedStageEntry {
-                    generation: 0,
+            if let Some(pending) = pending_cache {
+                self.promoted_stage_cache.finish(
+                    pending,
                     promoted_srv_shifts,
                     stage_ptr,
                     pso_raw,
                     compute,
-                    table_count,
-                    srv_table_len,
-                    total_len,
-                    tables,
-                    args,
-                });
+                    list.texture_writes(),
+                    crate::descriptor::stage::moved(),
+                );
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -8381,6 +8486,23 @@ impl State {
         }
     }
 
+    /// [`Self::null_view_of_shape`] as a promoted table view's answer,
+    /// `(slot, bias)`. A [`PromotedNull::Missed`] null also clears
+    /// `steady_out`, so the promoted stage cache never replays it.
+    fn promoted_null(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        encoded_shape: u8,
+        kind: ResourceType,
+        why: PromotedNull,
+        steady_out: &mut bool,
+    ) -> Option<(u32, u32)> {
+        why.mark(steady_out);
+        let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
+        Some((slot, 0))
+    }
+
     /// `n` consecutive dynamic slots of `host` for a bundle, held until
     /// the list is reset: cut from a run taken [`BUNDLE_SLOTS_AT_ONCE`] at
     /// once (one lock of the heap's allocator per run, not per bundle).
@@ -8428,34 +8550,17 @@ impl State {
         let mut slots = std::mem::take(&mut self.bundle_scratch);
         slots.clear();
         slots.resize(count, u32::MAX);
-        let mut all = true;
-        for &(at, shift_idx, table_slot, entry, encoded_shape) in &bundle.entries {
-            let found = self.promoted_table_view_slot(
-                list,
-                host,
-                heap,
-                heap_key,
-                staged_here,
-                compute,
-                table_slot,
-                entry,
-                encoded_shape,
-                kind,
-                steady_out,
-            );
-            match (found, slots.get_mut(usize::from(at))) {
-                (Some((slot, bias)), Some(to)) => {
-                    *to = slot;
-                    if shift_idx != 0xFF {
-                        *shifts_out |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
-                    }
-                }
-                _ => {
-                    all = false;
-                    break;
-                }
-            }
-        }
+        let mut all = resolve_bundle_entries(
+            bundle,
+            &mut slots,
+            shifts_out,
+            steady_out,
+            |table_slot, entry, encoded_shape, steady| {
+                self.promoted_table_view_slot(
+                    list, host, heap, heap_key, staged_here, compute, table_slot, entry, encoded_shape, kind, steady,
+                )
+            },
+        );
         // A register of the range the shader does not declare: a null view.
         if all && slots.contains(&u32::MAX) {
             let null = if kind == ResourceType::Uav {
@@ -8563,6 +8668,44 @@ impl State {
         Some(host.gpu_handle(index.min(last)).ptr)
     }
 
+    /// Keep the raw view for subsequent binds on this list. This first bind
+    /// resolved upload storage or refreshed a shadow, so the stage must
+    /// resolve again before it can replay the per-list slot.
+    fn insert_promoted_raw_srv(
+        &mut self,
+        key: (usize, u32, u32, u8),
+        slot: u32,
+        bias: u32,
+        steady_out: &mut bool,
+    ) -> (u32, u32) {
+        *steady_out = false;
+        self.table_srv_slot_cache.insert(key, PromotedTableSlot::buffer(slot, bias));
+        inc_promoted_table_srv(3);
+        (slot, bias)
+    }
+
+    /// A matching shape alone cannot establish that the requested view was
+    /// made. A placeholder belongs to this draw even if readable() now finds
+    /// a steady texture at the same address.
+    fn bind_promoted_held(
+        &mut self,
+        key: (usize, u32, u32, u8),
+        binding: PromotedTableSlot,
+        made: HeldViewKind,
+        uav: bool,
+        steady_out: &mut bool,
+    ) -> (u32, u32) {
+        if made == HeldViewKind::Placeholder {
+            *steady_out = false;
+        } else {
+            if binding.steady.is_none() || uav {
+                *steady_out = false;
+            }
+            self.table_srv_slot_cache.insert(key, binding);
+        }
+        (binding.slot, binding.bias)
+    }
+
     /// Resolves a promoted 1-DWORD descriptor-table view (`space2`)
     /// `(table_slot, entry, encoded_shape)`, an SRV (Tier-3) or a
     /// UAV (`kind`), to the shape-verified host slot that shows it and the
@@ -8599,16 +8742,14 @@ impl State {
                 inc_promoted_more(UAV_NO_ROOT, 1);
             }
             inc_promoted_table_srv(7);
-            let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-            return Some((slot, 0));
+            return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
         };
         if !is_raw_srv && entry >= entries_in(heap, table) {
             if uav {
                 inc_promoted_more(UAV_OUTSIDE_TABLE, 1);
             }
             inc_promoted_table_srv(7);
-            let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-            return Some((slot, 0));
+            return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
         }
         let handle = table.wrapping_add(u64::from(entry) * 32);
         let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
@@ -8616,16 +8757,14 @@ impl State {
                 inc_promoted_more(UAV_NO_RECORD, 1);
             }
             inc_promoted_table_srv(7);
-            let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-            return Some((slot, 0));
+            return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
         };
         let r = match decoded {
             DecodedRecord::Staged(r) => r,
             DecodedRecord::Constant(address, size) if is_raw_srv => {
                 if address == 0 || size == 0 || !address.is_multiple_of(4) {
                     inc_promoted_table_srv(7);
-                    let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                    return Some((slot, 0));
+                    return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
                 }
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size)).ok()? {
                     let (buf, off) = list.card_constants_at(shadow, address, u64::from(size))?;
@@ -8645,14 +8784,12 @@ impl State {
                     return Some((slot, 0));
                 }
                 inc_promoted_table_srv(7);
-                let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                return Some((slot, 0));
+                return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
             }
             DecodedRecord::Constant(..) => {
                 inc_promoted_table_srv(8);
                 note_shape_mismatch(uav, base_shape, 0);
-                let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                return Some((slot, 0));
+                return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
             }
         };
 
@@ -8661,8 +8798,7 @@ impl State {
         if is_raw_srv && let Some((at, len)) = stage::carried_bytes(&r) {
             if len == 0 || !at.is_multiple_of(4) {
                 inc_promoted_table_srv(7);
-                let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                return Some((slot, 0));
+                return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
             }
             let fed_key = (heap_key, at, len);
             if let Some(&(slot, bias)) = self.fed_table_srv_cache.get(&fed_key) {
@@ -8683,8 +8819,7 @@ impl State {
                 }
             }
             inc_promoted_table_srv(7);
-            let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-            return Some((slot, 0));
+            return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
         }
 
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -8708,8 +8843,7 @@ impl State {
             if !adapt(actual) && !raw_reinterpreted {
                 inc_promoted_table_srv(8);
                 note_shape_mismatch(uav, base_shape, actual);
-                let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                return Some((slot, 0));
+                return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
             }
         }
 
@@ -8717,8 +8851,8 @@ impl State {
         let mut already_readable = false;
         let mut raw_reinterpreted_srv = false;
         let fallback_view = if staged_here {
-            match stage::take(&r, &self.live) {
-                stage::Got::Staged(taken) => {
+            match promoted_take(stage::take(&r, &self.live), steady_out)? {
+                PromotedTake::Staged(taken) => {
                     let index = taken.index();
                     let n = stage::numbered(index);
                     if let Some(n) = n {
@@ -8771,19 +8905,16 @@ impl State {
                     } else {
                         inc_promoted_table_srv(8);
                         note_shape_mismatch(uav, base_shape, actual);
-                        let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                        return Some((slot, 0));
+                        return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
                     }
                 }
-                stage::Got::Direct(view) | stage::Got::Other(view) => Some(view),
-                stage::Got::Unavailable => return None,
-                stage::Got::Refused(_) | stage::Got::Gone => {
+                PromotedTake::Direct(view) => Some(view),
+                PromotedTake::Null => {
                     if uav {
                         inc_promoted_more(UAV_STAGE_FAILED, 1);
                     }
                     inc_promoted_table_srv(7);
-                    let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                    return Some((slot, 0));
+                    return self.null_view_of_shape(heap_key, host, encoded_shape, kind).map(|slot| (slot, 0));
                 }
             }
         } else {
@@ -8797,8 +8928,7 @@ impl State {
                 inc_promoted_more(UAV_NO_VIEW, 1);
             }
             inc_promoted_table_srv(7);
-            let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-            return Some((slot, 0));
+            return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
         };
         let slot_key = (heap_key, r.i, r.generation, if uav { base_shape } else { encoded_shape });
         if let Some(cached) = self.table_srv_slot_cache.get_mut(&slot_key) {
@@ -8824,9 +8954,7 @@ impl State {
                 if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias));
-                    self.table_srv_slot_cache.insert(slot_key, PromotedTableSlot::buffer(slot, bias));
-                    inc_promoted_table_srv(3);
-                    return Some((slot, bias));
+                    return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                 }
             }
             if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(&view).ok()?
@@ -8853,17 +8981,14 @@ impl State {
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
                         );
-                        self.table_srv_slot_cache.insert(slot_key, PromotedTableSlot::buffer(slot, bias));
-                        inc_promoted_table_srv(3);
-                        return Some((slot, bias));
+                        return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                     }
                 }
             }
             if raw_reinterpreted_srv {
                 inc_promoted_table_srv(8);
                 note_shape_mismatch(uav, base_shape, 10);
-                let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-                return Some((slot, 0));
+                return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
             }
         }
         let slot = self.single(heap_key, host)?;
@@ -8872,37 +8997,21 @@ impl State {
         } else {
             host.make_held(slot, &view)
         };
-        let resource = match made {
-            Ok(resource) => resource,
-            Err(_) => {
-                if self.singles.heap == heap_key && self.singles.remaining.start == slot + 1 {
-                    self.singles.remaining.start = slot;
-                }
-                return None;
-            }
-        };
-        if let Some(resource) = resource {
-            self.held.push(HeldResource(resource));
-        }
+        let made = self.finish_held_view(heap_key, slot, made).ok()?;
         // The staged path tracks its own readiness in Seen.
         let steady = if already_readable { None } else { readable(list, kind, &view, None).ok()? };
         let actual = host.slot_shape(slot);
         if actual == base_shape {
-            if steady.is_none() || uav {
-                *steady_out = false;
-            }
             let bias = if is_raw_view { u32::from(host.slot_shift(slot)) } else { 0 };
-            self.table_srv_slot_cache.insert(
-                slot_key,
-                PromotedTableSlot { slot, bias, steady, texture_writes: list.texture_writes() },
-            );
+            let binding = PromotedTableSlot { slot, bias, steady, texture_writes: list.texture_writes() };
             inc_promoted_table_srv(if is_raw_srv { 3 } else { 6 });
-            return Some((slot, bias));
+            return Some(self.bind_promoted_held(slot_key, binding, made, uav, steady_out));
         }
         inc_promoted_table_srv(8);
         note_shape_mismatch(uav, base_shape, actual);
-        let null_slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
-        Some((null_slot, 0))
+        // A view made just now that shows another shape (e.g. a placeholder
+        // for a view the host could not make yet): resolve again next bind.
+        self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out)
     }
 
     /// The view tables the stage of `t` reads, as lists of host view slots
@@ -10382,16 +10491,42 @@ impl State {
     /// unpublished slot available to the next entry in this same list.
     fn held_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
         let Some(index) = self.single(heap_key, host) else { return Ok(None) };
-        match host.make_held(index, view) {
-            Ok(Some(resource)) => self.held.push(HeldResource(resource)),
-            Ok(None) => {}
+        self.finish_held_view(heap_key, index, host.make_held(index, view))?;
+        Ok(Some(index))
+    }
+
+    /// Promoted and ordinary views publish their slot only on success.
+    fn finish_held_view(
+        &mut self,
+        heap_key: usize,
+        index: u32,
+        made: Result<HeldView, UploadUnavailable>,
+    ) -> Result<HeldViewKind, UploadUnavailable> {
+        match made {
+            Ok((resource, kind)) => {
+                if let Some(resource) = resource {
+                    self.held.push(HeldResource(resource));
+                }
+                Ok(kind)
+            }
             Err(error) => {
-                debug_assert_eq!(self.singles.remaining.start, index + 1);
-                self.singles.remaining.start = index;
-                return Err(error);
+                self.return_single(heap_key, index);
+                Err(error)
             }
         }
-        Ok(Some(index))
+    }
+
+    /// Undo the immediately preceding single allocation if its view was never
+    /// published. A single can also come from the tail of a bundle batch.
+    #[cold]
+    fn return_single(&mut self, heap_key: usize, index: u32) {
+        for batch in [&mut self.singles, &mut self.bundle_slots] {
+            if batch.heap == heap_key && batch.remaining.start == index + 1 {
+                batch.remaining.start = index;
+                return;
+            }
+        }
+        debug_assert!(false, "unpublished slot did not come from either batch");
     }
 
     /// A retake or a carry can already have overwritten words, records
@@ -12644,6 +12779,46 @@ mod tests {
     }
 
     #[test]
+    fn refused_single_returns_to_the_batch_it_came_from() {
+        let mut state = State::default();
+        state.singles = SingleSlots { heap: 7, remaining: 12..13 };
+        state.bundle_slots = SingleSlots { heap: 7, remaining: 41..43 };
+        let slot = state.singles.take(7).unwrap();
+        assert!(state.finish_held_view(7, slot, Err(UploadUnavailable)).is_err());
+        assert_eq!(state.singles.take(7), Some(12));
+        assert_eq!(state.singles.take(7), None);
+        for _ in 0..3 {
+            let slot = state.bundle_slots.run(7, 1).unwrap();
+            assert_eq!(slot, 41);
+            assert!(state.finish_held_view(7, slot, Err(UploadUnavailable)).is_err());
+            assert_eq!(state.singles.remaining, 13..13);
+        }
+        assert_eq!(state.bundle_slots.run(7, 2), Some(41));
+    }
+
+    #[test]
+    fn adjacent_batches_never_reissue_a_published_slot_on_refusal() {
+        let mut state = State::default();
+        state.singles = SingleSlots { heap: 7, remaining: 12..13 };
+        state.bundle_slots = SingleSlots { heap: 7, remaining: 13..15 };
+        let published = state.singles.take(7).unwrap();
+        assert!(state.finish_held_view(7, published, Ok((None, HeldViewKind::Placeholder))).is_ok());
+        assert_eq!(state.singles.take(7), None);
+        let refused = state.bundle_slots.run(7, 1).unwrap();
+        assert!(state.finish_held_view(7, refused, Err(UploadUnavailable)).is_err());
+        assert_eq!(state.singles.remaining, 13..13);
+        assert_eq!(state.bundle_slots.run(7, 2), Some(13));
+
+        // The same numeric cursor on another heap must never match.
+        state.singles = SingleSlots { heap: 8, remaining: 16..18 };
+        state.bundle_slots = SingleSlots { heap: 7, remaining: 15..16 };
+        let refused = state.bundle_slots.run(7, 1).unwrap();
+        assert!(state.finish_held_view(7, refused, Err(UploadUnavailable)).is_err());
+        assert_eq!(state.singles.remaining, 16..18);
+        assert_eq!(state.bundle_slots.remaining, 15..16);
+    }
+
+    #[test]
     fn single_slots_are_taken_in_order_from_the_current_heap() {
         let mut slots = SingleSlots { heap: 4, remaining: 12..14 };
         assert_eq!(slots.take(4), Some(12));
@@ -13747,6 +13922,204 @@ mod promoted_stage_cache_tests {
         let next = state.promoted_stage_cache.begin_stage(before);
         assert_ne!(next.stage_moved, before.stage_moved);
         assert!(!hit(&mut state));
+    }
+
+    const NULL_SRV: u64 = 0xD000;
+    const REAL_SRV: u64 = 0xD040;
+
+    /// One bind of stage 0x5000 on the same graphics list, in draw order:
+    /// look up the cache, otherwise resolve every promoted view (sharing one
+    /// steady flag, as a bundle does) and offer the result to the cache.
+    /// `resolve` gives the bound handle and updates the shared steady flag.
+    /// Returns the bound handle, whether it was replayed and whether the
+    /// fresh resolution was inserted.
+    fn bind(state: &mut State, resolve: impl FnOnce(&mut State, &mut bool) -> u64) -> (u64, bool, bool) {
+        let epoch = make_epoch();
+        state.promoted_stage_cache.sync_epoch(epoch);
+        if let Some((set, way)) =
+            state.promoted_stage_cache.lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
+        {
+            return (state.promoted_stage_cache.entry(set, way).args[0].value, true, false);
+        }
+        let snap = snapshot_table_slot(&state.graphics, &state.table_slots[0], 0).expect("described table slot");
+        let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
+        tables[0] = snap;
+        let mut pending = PendingStage::new(epoch, tables, 1);
+        let mut steady = true;
+        let value = resolve(state, &mut steady);
+        pending.push(PromotedStageArg { value, param: 3, kind: Arg::Table }, steady);
+        let inserted = state.promoted_stage_cache.finish(
+            pending,
+            0,
+            0x5000,
+            0x9000,
+            false,
+            epoch.texture_writes,
+            epoch.stage_moved,
+        );
+        (value, false, inserted)
+    }
+
+    /// Resolve a single view or a real bundle plan, substituting only the
+    /// result of stage::take and the host slots for this device-free test.
+    fn refused_then_published(views: u8, missed_at: u8, miss: crate::descriptor::stage::Got) {
+        use crate::descriptor::stage::Got;
+        let mut state = State::default();
+        state.set_table_noted(false, 0, 0x2000, Some(0xAA));
+        let bundle = crate::pipeline::host::BundlePlan {
+            param: 3,
+            count: views,
+            entries: (0..views).map(|i| (i, 0xFF, 0, u32::from(i), 2)).collect(),
+        };
+        let resolve = |mut miss: Option<Got>, steady: &mut bool| {
+            let published = miss.is_none();
+            let mut entry = |_, i, _, steady: &mut bool| {
+                let missed = if i == u32::from(missed_at) { miss.take() } else { None };
+                let got = missed.unwrap_or_else(|| Got::Direct(View::Shader(1, None)));
+                match promoted_take(got, steady)? {
+                    PromotedTake::Null => Some((9, 0)),
+                    PromotedTake::Direct(_) => Some((10, 0)),
+                    PromotedTake::Staged(_) => unreachable!(),
+                }
+            };
+            let slot = if views == 1 {
+                entry(0, 0, 2, steady).unwrap().0
+            } else {
+                let mut slots = vec![u32::MAX; usize::from(views)];
+                assert!(resolve_bundle_entries(&bundle, &mut slots, &mut 0, steady, entry));
+                slots[usize::from(missed_at)]
+            };
+            assert_eq!(*steady, published);
+            if slot == 9 { NULL_SRV } else { REAL_SRV }
+        };
+        assert_eq!(bind(&mut state, |_, steady| resolve(Some(miss), steady)), (NULL_SRV, false, false));
+        assert_eq!(bind(&mut state, |_, steady| resolve(None, steady)), (REAL_SRV, false, true));
+        assert_eq!(bind(&mut state, |_, _| panic!("a steady stage must be replayed")), (REAL_SRV, true, false));
+    }
+
+    #[test]
+    fn refused_promoted_view_is_never_replayed_single() {
+        use crate::descriptor::stage::Got;
+        refused_then_published(1, 0, Got::Refused(View::Shader(1, None)));
+        refused_then_published(1, 0, Got::Gone);
+    }
+
+    #[test]
+    fn refused_promoted_view_is_never_replayed_bundled() {
+        use crate::descriptor::stage::Got;
+        for missed_at in 0..3 {
+            refused_then_published(3, missed_at, Got::Refused(View::Shader(1, None)));
+            refused_then_published(3, missed_at, Got::Gone);
+        }
+    }
+
+    #[test]
+    fn same_shape_placeholder_is_replaced_on_the_next_bind() {
+        // Stand-ins can be a neutral texture with its own hold or a shaped
+        // null. Neither may survive publication under the same descriptor key.
+        for fallback in [Some(1), None] {
+            let mut state = State::default();
+            state.set_table_noted(false, 0, 0x2000, Some(0xAA));
+            let key = (7, 21, 33, 2);
+            let view = View::Shader(1, None);
+            let resolve = |state: &mut State, steady: &mut bool, published: bool| {
+                assert!(!state.table_srv_slot_cache.contains_key(&key));
+                let made = published.then_some((Some(2), 0, 2));
+                let (kind, (resource, bias, shape)) = HeldViewKind::resolve(&view, made, || (fallback, 0, 2));
+                assert_eq!(resource, if published { Some(2) } else { fallback });
+                assert_eq!(shape, key.3);
+                let slot = if published { 10 } else { 9 };
+                // Even a successful readability check cannot repair a slot
+                // that was already published with a stand-in.
+                let binding = PromotedTableSlot { slot, bias, steady: Some(Steady::Texture), texture_writes: 5 };
+                assert_eq!(state.bind_promoted_held(key, binding, kind, false, steady), (slot, 0));
+                assert_eq!(*steady, published);
+                if published { REAL_SRV } else { NULL_SRV }
+            };
+            assert_eq!(bind(&mut state, |s, steady| resolve(s, steady, false)), (NULL_SRV, false, false));
+            assert!(state.table_srv_slot_cache.is_empty());
+            assert_eq!(bind(&mut state, |s, steady| resolve(s, steady, true)), (REAL_SRV, false, true));
+            assert_eq!(state.table_srv_slot_cache[&key].slot, 10);
+            assert_eq!(bind(&mut state, |_, _| panic!("real view is replayed")), (REAL_SRV, true, false));
+        }
+    }
+
+    #[test]
+    fn described_null_stays_cacheable() {
+        let mut state = State::default();
+        state.set_table_noted(false, 0, 0x2000, Some(0xAA));
+        let key = (7, 21, 33, 2);
+        let described = |state: &mut State, steady: &mut bool| {
+            let (kind, ()) = HeldViewKind::resolve(&View::Shader(0, None), None, || ());
+            assert_eq!(kind, HeldViewKind::DescribedNull);
+            let binding = PromotedTableSlot { slot: 9, bias: 0, steady: Some(Steady::Any), texture_writes: 5 };
+            state.bind_promoted_held(key, binding, kind, false, steady);
+            NULL_SRV
+        };
+        assert_eq!(bind(&mut state, described), (NULL_SRV, false, true));
+        assert_eq!(state.table_srv_slot_cache[&key].slot, 9);
+        assert_eq!(bind(&mut state, |_, _| panic!("described null is replayed")), (NULL_SRV, true, false));
+    }
+
+    #[test]
+    fn promoted_null_mark_only_clears() {
+        for (why, start, end) in [
+            (PromotedNull::Described, true, true),
+            (PromotedNull::Described, false, false),
+            (PromotedNull::Missed, true, false),
+            (PromotedNull::Missed, false, false),
+        ] {
+            let mut steady = start;
+            why.mark(&mut steady);
+            assert_eq!(steady, end, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn pending_stage_keeps_srv_and_cbv_split() {
+        let mut pending = PendingStage::new(make_epoch(), [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES], 0);
+        pending.push(PromotedStageArg { value: 1, param: 0, kind: Arg::Srv }, true);
+        pending.push(PromotedStageArg { value: 2, param: 1, kind: Arg::Table }, true);
+        pending.push(PromotedStageArg { value: 3, param: 2, kind: Arg::Cbv }, true);
+        assert_eq!((pending.srv_table_len, pending.total_len, pending.all_steady), (2, 3, true));
+        pending.push(PromotedStageArg { value: 4, param: 3, kind: Arg::Cbv }, false);
+        assert_eq!((pending.srv_table_len, pending.total_len, pending.all_steady), (2, 4, false));
+    }
+
+    #[test]
+    fn finish_refuses_changed_texture_writes_or_stage_moves() {
+        let mut state = State::default();
+        state.set_table_noted(false, 0, 0x2000, Some(0xAA));
+        let epoch = make_epoch();
+        let snap = snapshot_table_slot(&state.graphics, &state.table_slots[0], 0).unwrap();
+        let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
+        tables[0] = snap;
+        let pending = PendingStage::new(epoch, tables, 1);
+        let cache = &mut state.promoted_stage_cache;
+        assert!(!cache.finish(pending, 0, 0x5000, 0x9000, false, epoch.texture_writes + 1, epoch.stage_moved));
+        assert!(!cache.finish(pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved + 1));
+        assert!(cache.finish(pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved));
+    }
+
+    #[test]
+    fn first_raw_buffer_bind_skips_stage_cache_but_keeps_the_list_slot() {
+        let mut state = State::default();
+        let key = (7, 21, 33, 11);
+        let mut steady = true;
+        assert_eq!(state.insert_promoted_raw_srv(key, 9, 4, &mut steady), (9, 4));
+        assert!(!steady);
+        let mut pending = PendingStage::new(make_epoch(), [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES], 0);
+        let arg = PromotedStageArg { value: REAL_SRV, param: 3, kind: Arg::Table };
+        pending.push(arg, steady);
+        let epoch = pending.epoch;
+        assert!(!state.promoted_stage_cache.finish(
+            pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved,
+        ));
+
+        let slot = state.table_srv_slot_cache.get_mut(&key).unwrap();
+        let got = slot.reuse(ResourceType::Srv, false, 77, || panic!("a buffer slot is already readable"));
+        assert_eq!(got.ok(), Some((9, 4)));
+        assert!(slot.steady.is_some());
     }
 
     #[test]

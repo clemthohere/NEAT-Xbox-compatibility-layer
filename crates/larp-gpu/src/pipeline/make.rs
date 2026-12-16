@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::drivercache;
 use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -392,6 +393,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A world wait expired. Further requests share the frame budget and
+    /// leave this compile with the workers.
+    slow: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -443,6 +447,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
@@ -465,6 +470,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
@@ -709,6 +715,10 @@ impl Pending {
     /// Whether it is a compute pipeline.
     pub(crate) fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    fn culls(&self) -> bool {
+        self.shaders.iter().any(|shader| shader.cull)
     }
 
     /// Releases a passed-over warming pipeline if no draw asked for it
@@ -1029,22 +1039,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
-    if p.shaders.iter().any(|shader| shader.cull) {
-        wait_for(p, frame);
-    } else if waits_for_all() {
-        // Non-lasting quad mask variants seamlessly fall back to their base
-        // pipeline (`draw::State::quad_pipeline`) while workers finish building
-        // them (#1640), eliminating multi-second title-thread stalls.
-        let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
-        }
-    } else {
-        wait(p, frame);
-        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-            wait_lasting(p, frame);
-        }
-    }
+    wait_until_ready(p, frame);
     let result = p.made.get();
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
@@ -1063,6 +1058,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     result?.as_ref()
+}
+
+fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+    if p.culls() {
+        wait_for(p, frame);
+    } else if p.slow.load(Ordering::Relaxed) {
+        wait(p, frame);
+    } else if waits_for_all() {
+        // Non-lasting quad mask variants seamlessly fall back to their base
+        // pipeline (`draw::State::quad_pipeline`) while workers finish building
+        // them (#1640), eliminating multi-second title-thread stalls.
+        let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
+        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
+            wait_for(p, frame);
+        }
+    } else {
+        wait(p, frame);
+        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+            wait_lasting(p, frame);
+        }
+    }
 }
 
 // With a live watchdog feeder (the waits_for_all path above), avoid
@@ -1093,9 +1109,8 @@ fn quad_variant_waits() -> bool {
     wait_variant("LARP_QUAD_VARIANT_WAIT", &ON)
 }
 
-/// Whether a draw or dispatch whose pipeline is being made waits for it,
-/// however long that takes: nothing is dropped for a pipeline that is
-/// being made. On where the title's watchdog can be fed
+/// Whether a draw or dispatch waits beyond the frame's budget, up to
+/// the in-world stall limit. On where the title's watchdog can be fed
 /// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
 /// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
 ///
@@ -1113,8 +1128,7 @@ fn waits_for_all() -> bool {
         let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
-            "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
-             watchdog is fed)"
+            "pipelines: extended draw and dispatch waits where the title's watchdog is fed"
         );
         on
     })
@@ -1177,9 +1191,9 @@ fn made_so_far() -> u64 {
 /// "host pipelines: all made" line).
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Waits for `p` until it is made: on this thread if no worker has taken
-/// it, else until the worker is done. The watchdog is fed meanwhile
-/// ([`feeder`]).
+/// Waits for `p` with the watchdog fed ([`feeder`]). While the adaptive
+/// cache trimmer is still cold, leave in-world compiles on workers: a driver call on
+/// this thread cannot be interrupted when the wait expires.
 ///
 /// A compute pipeline is made here too, not put at the front of the queue
 /// for a worker: in one cold run a thread that waited hid the title's next
@@ -1214,29 +1228,14 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     let trace = crate::cut_trace();
-    let made_here_flag = claim(p);
+    let startup = recovering_preloads();
+    let made_here_flag = (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let _waiter = DoneWaiter::enter();
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            boost_pipeline_owner(p);
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
-            }
-        }
+        wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
@@ -1285,6 +1284,78 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn process_memory_mb() -> (usize, usize) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the extended counters start with the base structure, and
+    // the byte count covers the entire writable buffer.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
+    (c.WorkingSetSize >> 20, c.PrivateUsage >> 20)
+}
+
+const FIRST_WARNING: Duration = Duration::from_secs(5);
+
+fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
+    if elapsed < *next {
+        return false;
+    }
+    *next *= 2;
+    true
+}
+
+fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
+    // Missing a cull leaves indirect draws reading another frame's counts.
+    if startup || p.culls() {
+        return None;
+    }
+    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+}
+
+fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {
+    let _waiter = DoneWaiter::enter();
+    let (lock, done) = &DONE;
+    let mut said = FIRST_WARNING;
+    while p.made.get().is_none() {
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            drivercache::long_wait();
+        }
+        if warning_due(elapsed, &mut said) {
+            let (working_set_mb, private_mb) = process_memory_mb();
+            tracing::warn!(
+                s = elapsed.as_secs(), key = %p.key(), frame, working_set_mb, private_mb,
+                mapped_mb = drivercache::last_mapped_mb(), being_made = waiting(), shaders = ?p.shaders,
+                "pipeline: a draw or dispatch is still waiting for it"
+            );
+        }
+        if limit.is_some_and(|max| elapsed >= max) {
+            if p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    key = %p.key(), frame, s = elapsed.as_secs(), lasting = p.lasting(),
+                    "pipeline: world wait expired, dropping work until ready; hair or lighting may stay incorrect"
+                );
+            }
+            break;
+        }
+        boost_pipeline_owner(p);
+        // Keep diagnostics and priority donation outside the completion
+        // lock. Recheck publication under it before going to sleep.
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_some() || (limit.is_some() && p.slow.load(Ordering::Relaxed)) {
+            break;
+        }
+        let mut delay = Duration::from_secs(1);
+        if let Some(max) = limit {
+            delay = delay.min(max.saturating_sub(started.elapsed()));
+        }
+        drop(done.wait_timeout(held, delay).unwrap_or_else(|e| e.into_inner()));
     }
 }
 
@@ -1367,11 +1438,15 @@ fn feeder() {
             let mut fed = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
+                if !recovering_preloads() && HERE_STARTS.has_long_compile(Instant::now()) {
+                    drivercache::long_wait();
+                }
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || WARMING_CACHE.load(Ordering::Relaxed)
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1459,13 +1534,48 @@ fn claim(p: &Pending) -> bool {
     true
 }
 
+// Several title threads can compile concurrently. Track their starts
+// separately so consecutive short compiles cannot add up to a long wait.
+#[derive(Default)]
+struct CompileStarts(Mutex<Vec<Instant>>);
+
+impl CompileStarts {
+    fn begin(&self, start: Instant) -> impl Drop + '_ {
+        struct Active<'a> {
+            starts: &'a Mutex<Vec<Instant>>,
+            start: Instant,
+        }
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                let mut starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(index) = starts.iter().position(|&start| start == self.start) {
+                    starts.swap_remove(index);
+                }
+            }
+        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(start);
+        Active { starts: &self.0, start }
+    }
+
+    fn has_long_compile(&self, now: Instant) -> bool {
+        // Never block the watchdog on a descheduled title thread.
+        self.0.try_lock().is_ok_and(|starts| {
+            starts.iter().any(|&start| now.saturating_duration_since(start) >= Duration::from_secs(1))
+        })
+    }
+}
+
+static HERE_STARTS: CompileStarts = CompileStarts(Mutex::new(Vec::new()));
+
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    let active = drivercache::adaptive().then(|| HERE_STARTS.begin(Instant::now()));
     p.make_caught();
+    drop(active);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -2078,11 +2188,32 @@ impl PhasePreloads {
 }
 
 static PHASE_PRELOADS: PhasePreloads = PhasePreloads(AtomicUsize::new(0));
+static WARMING_CACHE: AtomicBool = AtomicBool::new(false);
 
 /// Include both the title's creation calls and the subsequent host wait in
 /// the first cache check, even if the initial menu queue drained earlier.
 pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
-    PHASE_PRELOADS.during(create_and_wait)
+    PHASE_PRELOADS.during(|| {
+        let result = create_and_wait();
+        if drivercache::adaptive() {
+            static WARM: std::sync::Once = std::sync::Once::new();
+            WARM.call_once(|| {
+                struct Warming;
+                impl Drop for Warming {
+                    fn drop(&mut self) {
+                        WARMING_CACHE.store(false, Ordering::Relaxed);
+                    }
+                }
+                // The render-phase fence has cleared AT_PHASES and the
+                // queue can be empty. Keep feeding through the scan too.
+                feeder();
+                WARMING_CACHE.store(true, Ordering::Relaxed);
+                let _warming = Warming;
+                drivercache::warm_at_startup();
+            });
+        }
+        result
+    })
 }
 
 pub(crate) fn recovering_preloads() -> bool {
@@ -2421,7 +2552,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     // (A graphics pipeline takes a driver well under the budget mostly;
     // one made here can take longer, and the frame's budget is spent then.)
-    if !p.computes() && claim(p) {
+    if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
         make_here(p);
     } else {
         until_made(p, left);
@@ -3731,6 +3862,89 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_wait_is_bounded_and_marks_slow() {
+        let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
+        assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_secs(4)));
+        let bound = Duration::from_millis(50);
+        let started = Instant::now();
+        wait_for_worker(&p, 42, started, Some(bound));
+        assert!(started.elapsed() >= bound);
+        assert!(p.slow.load(Ordering::Relaxed));
+        assert!(p.made.get().is_none());
+        // A second request must leave the slow job for a worker, even if
+        // it could otherwise be claimed for synchronous compilation.
+        p.queue_state.store(REQUESTED, Ordering::Relaxed);
+        wait_until_ready(&p, 43);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
+        assert!(p.made.get().is_none());
+
+        let compute = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
+        assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
+        wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
+        assert!(compute.slow.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cull_wait_is_unbounded_in_world() {
+        for stage in ["pixel", "compute"] {
+            let mut shader = test_shader(stage, "0123456789abcdef");
+            Arc::get_mut(&mut shader).unwrap().cull = true;
+            let p = Pending::new(vec![shader], None);
+            assert_eq!(worker_wait_limit(&p, false), None);
+        }
+    }
+
+    #[test]
+    fn startup_wait_is_unbounded() {
+        let p = Pending::new(Vec::new(), None);
+        let phases = PhasePreloads::default();
+        phases.during(|| {
+            let limit = worker_wait_limit(&p, phases.enabled(false));
+            assert_eq!(limit, None);
+            // The waiter must stay until publication, even after a spurious wake.
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let now = Instant::now();
+                    let started = now.checked_sub(Duration::from_secs(11)).unwrap_or(now);
+                    wait_for_worker(&p, 7, started, limit);
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                notify_done();
+                std::thread::sleep(Duration::from_millis(50));
+                let returned_early = waiter.is_finished();
+                assert!(p.made.set(None).is_ok());
+                notify_done();
+                waiter.join().unwrap();
+                assert!(!returned_early);
+                assert!(!p.slow.load(Ordering::Relaxed));
+            });
+        });
+    }
+
+    #[test]
+    fn long_compile_requires_one_continuous_job() {
+        let starts = CompileStarts::default();
+        let t = Instant::now();
+        let first = starts.begin(t);
+        let second = starts.begin(t + Duration::from_millis(600));
+        drop(first);
+        assert!(!starts.has_long_compile(t + Duration::from_millis(1200)));
+        let third = starts.begin(t + Duration::from_millis(1300));
+        assert!(starts.has_long_compile(t + Duration::from_millis(1600)));
+        drop(second);
+        assert!(!starts.has_long_compile(t + Duration::from_millis(1600)));
+        drop(third);
+        assert!(!starts.has_long_compile(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn warning_schedule() {
+        let mut next = FIRST_WARNING;
+        let warnings: Vec<_> = (0..=41).filter(|&s| warning_due(Duration::from_secs(s), &mut next)).collect();
+        assert_eq!(warnings, [5, 10, 20, 40]);
+    }
 
     #[cfg(feature = "diagnostics")]
     #[test]
