@@ -20458,6 +20458,19 @@ impl Host {
     }
 }
 
+/// Maximum subresource size cleared by [`HostList::zero`] (128 MiB),
+/// covering full-resolution 4K/5K RGBA16F alias-pool targets.
+const MAX_TEXTURE_ZERO_BYTES: u64 = 128 << 20;
+
+/// Rounds a zero-buffer request up to 1 MiB multiples (at least 1 MiB),
+/// rejecting empty or oversized requests past [`MAX_TEXTURE_ZERO_BYTES`].
+fn texture_zeros_size(bytes: u64) -> Option<u64> {
+    if bytes == 0 || bytes > MAX_TEXTURE_ZERO_BYTES {
+        return None;
+    }
+    Some(bytes.next_multiple_of(1 << 20).max(1 << 20))
+}
+
 impl HostList {
     /// Behind the first half of a barrier of the title's that takes the
     /// subresources `sub` of `copy`, a texture in the alias pool's heap,
@@ -20479,8 +20492,8 @@ impl HostList {
         unsafe {
             host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
         }
-        if bytes == 0 || bytes > 64 << 20 { return; }
-        let Some(zeros) = host.texture_zeros(bytes) else { return };
+        let Some(size) = texture_zeros_size(bytes) else { return };
+        let Some(zeros) = host.texture_zeros(size) else { return };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
@@ -20513,7 +20526,7 @@ impl Host {
         if let Some((_, buffer)) = zeros.iter().find(|(size, _)| *size >= bytes) {
             return Some(buffer.clone());
         }
-        let size = bytes.next_power_of_two().max(1 << 20);
+        let size = bytes.next_multiple_of(1 << 20).max(1 << 20);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -20548,5 +20561,22 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod texture_zeros_tests {
+    use super::{MAX_TEXTURE_ZERO_BYTES, texture_zeros_size};
+
+    #[test]
+    fn texture_zeros_allows_up_to_128_mib_in_1_mib_steps() {
+        assert_eq!(MAX_TEXTURE_ZERO_BYTES, 128 << 20);
+        assert_eq!(texture_zeros_size(0), None);
+        assert_eq!(texture_zeros_size(1), Some(1 << 20));
+        assert_eq!(texture_zeros_size((1 << 20) + 1), Some(2 << 20));
+        assert_eq!(texture_zeros_size((64 << 20) + 1), Some(65 << 20));
+        assert_eq!(texture_zeros_size(67 << 20), Some(67 << 20));
+        assert_eq!(texture_zeros_size(128 << 20), Some(128 << 20));
+        assert_eq!(texture_zeros_size((128 << 20) + 1), None);
     }
 }

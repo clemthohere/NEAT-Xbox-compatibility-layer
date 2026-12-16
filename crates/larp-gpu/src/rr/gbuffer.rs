@@ -50,7 +50,7 @@ impl SizeCache {
     }
 
     fn reset(&mut self, keep_frame: Option<u64>) {
-        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+        self.entries.retain(|bound| super::keep_guide_frame(bound.frame, keep_frame));
     }
 
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
@@ -404,15 +404,18 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_keeps_only_new_bindings_and_a_target_reset_forgets_all_addresses() {
+    fn a_cut_keeps_current_and_skewed_bindings_and_a_target_reset_forgets_all_addresses() {
         let mut cache = SizeCache::default();
+        let stale = [1600, 900];
         let main = [1920, 1080];
         let aux = [1280, 720];
-        cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
-        cache.record(Bound { frame: 13, slots: smallvec::smallvec![2], size: aux });
-        cache.reset(Some(13));
-        assert!(cache.latest_for(main).is_none());
-        assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
+        cache.record(Bound { frame: 8, slots: smallvec::smallvec![0], size: stale });
+        cache.record(Bound { frame: 9, slots: smallvec::smallvec![1], size: main });
+        cache.record(Bound { frame: 10, slots: smallvec::smallvec![2], size: aux });
+        cache.reset(Some(10));
+        assert!(cache.latest_for(stale).is_none());
+        assert_eq!(cache.latest_for(main).unwrap().frame, 9);
+        assert_eq!(cache.latest_for(aux).unwrap().frame, 10);
         cache.reset(None);
         assert!(cache.latest().is_none());
     }

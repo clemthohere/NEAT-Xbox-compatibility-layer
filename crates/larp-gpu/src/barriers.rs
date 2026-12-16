@@ -242,13 +242,14 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
 // Adapted from mattebad/larp 2f595611 + 190a2c28 (issue 1816).
 
-/// Whether a title texture entry with `flags` that leaves the texture in
-/// host layout `after` hands shaders a texture they may read where they
-/// have not written it: a discard into unordered access (the only kind
-/// seen read so, #1816; a depth texture's unordered access is its twin's
-/// and COMMON here).
-fn discards_to_shaders(flags: u32, after: u32) -> bool {
-    flags & BARRIER_FLAG_DISCARD != 0 && after == LAYOUT_UNORDERED_ACCESS
+/// Whether a title texture entry with `flags`, prior layout `before`, and
+/// post layout `after` hands shaders a texture they may read where they
+/// have not written it: a discard or `LAYOUT_UNDEFINED` transition into
+/// unordered access (generic or queue-specific; a depth texture's unordered
+/// access is mapped to `LAYOUT_COMMON` by [`side`]).
+fn discards_to_shaders(flags: u32, before: u32, after: u32) -> bool {
+    (flags & BARRIER_FLAG_DISCARD != 0 || before == LAYOUT_UNDEFINED)
+        && matches!(after, LAYOUT_UNORDERED_ACCESS | 20 | 26)
 }
 
 impl Texture {
@@ -300,7 +301,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_UNORDERED_ACCESS | 20 | 26 if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -955,16 +956,19 @@ fn pure_twin_wait(r: &TextureRecord) -> bool {
 /// `(emit_global, twin_copy)` where `twin_copy` is `Some(true)` for `twin_in`
 /// (`depth -> twin`), `Some(false)` for `twin_out` (`twin -> depth`), or `None`.
 fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
+    let is_uav = |layout: u32| matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | 26);
     let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
     let discarded = (flags & BARRIER_FLAG_DISCARD) != 0;
-    let copy = if to == LAYOUT_UNORDERED_ACCESS
+    let copy = if is_uav(to)
         && !discarded
-        && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+        && !is_uav(from)
+        && from != LAYOUT_UNDEFINED
     {
         Some(true)
-    } else if from == LAYOUT_UNORDERED_ACCESS
+    } else if is_uav(from)
         && !discarded
-        && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+        && !is_uav(to)
+        && to != LAYOUT_UNDEFINED
     {
         Some(false)
     } else {
@@ -1232,7 +1236,7 @@ impl Read {
         // Only a single colour subresource. Never split a D3D12 split
         // barrier, or a barrier not actually issued with DISCARD.
         if self.copies.get(at).is_some_and(|c| c.shore_target)
-            && discards_to_shaders(r.flags, after.0)
+            && discards_to_shaders(r.flags, before.0, after.0)
             && !r.sync.contains(&SYNC_SPLIT)
             && (r.sub == WHOLE || r.sub[0] == 0 && (r.sub[1] == 0 || (r.sub[2] == 0 && r.sub[4] == 0)))
         {
@@ -2876,12 +2880,17 @@ mod tests {
 
     #[test]
     fn only_a_discard_into_unordered_access_is_given_zeros() {
-        assert!(discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS));
-        // Without the flag the texture keeps what it holds.
-        assert!(!discards_to_shaders(0, LAYOUT_UNORDERED_ACCESS));
-        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_RENDER_TARGET));
+        for uav in [LAYOUT_UNORDERED_ACCESS, 20, 26] {
+            assert!(discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_COMMON, uav));
+            // Leaving LAYOUT_UNDEFINED also discards prior contents even without BARRIER_FLAG_DISCARD.
+            assert!(discards_to_shaders(0, LAYOUT_UNDEFINED, uav));
+            // Without discard or UNDEFINED, the texture keeps what it holds.
+            assert!(!discards_to_shaders(0, LAYOUT_COMMON, uav));
+        }
+        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_COMMON, LAYOUT_RENDER_TARGET));
+        assert!(!discards_to_shaders(0, LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET));
         // (A depth texture's unordered access on the host.)
-        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_COMMON));
+        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_UNDEFINED, LAYOUT_COMMON));
     }
 
     #[test]
@@ -3002,9 +3011,19 @@ mod tests {
         );
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
 
-        // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
+        // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV
+        // layouts (20 = direct, 26 = compute) mirror generic UNORDERED_ACCESS.
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
-        assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+        for uav in [20, 26] {
+            assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, uav, 0), (true, Some(true)));
+            assert_eq!(twin_barrier_actions(LAYOUT_UNDEFINED, uav, 0), (true, None));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_SHADER_RESOURCE, 0), (true, Some(false)));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_SHADER_RESOURCE, BARRIER_FLAG_DISCARD), (true, None));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
+            assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, uav, 0), (true, None));
+            assert_eq!(side(uav, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY));
+            assert_eq!(side(uav, ACCESS_NO_ACCESS, SYNC_NONE, true), (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE));
+        }
     }
 
     #[test]

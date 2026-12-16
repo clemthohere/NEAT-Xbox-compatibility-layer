@@ -672,19 +672,66 @@ pub(crate) enum Bound {
 /// The programs whose indirect dispatches are executed in parts
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
 /// [`PART`] groups in x at a render size the layer gives.
+/// Every entry must read `USER_GROUP_BASE` (`Other(260)`), either via 1D CS
+/// translation or `user <n> group-base` in its `.compute.interface`.
 /// By hash, in order.
 const OVER: &[&str] = &[
+    "002e93a6cc2aa355", // Lamp shadow trace (1/2 rate): by content; .interface group-base
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning: 129,600 at 2160p full-res
+    "049459e0c78e0d50", // CS_RayPrePass_Water: 129,600 at 2160p full-res
+    "04e36794ef6fdf63", // CS_DenoiseShadowMask: by content
+    "07c93bfb77fecebb", // Lamp shadow trace (packed): by content; .interface group-base
+    "09a73f5bcb3ee2e8", // CS_RayBudgeting_Fill: 129,600 at 2160p full-res
+    "0e64f14fae060d04", // Lamp shadow trace (1/4 rate): by content; .interface group-base
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning: 259,200 at 2160p full-res
+    "0ffd3b911e35e7d0", // TemporalResolve1_Opaque_FrameStatistics: 129,600 at 2160p full-res
+    "11276d0c8bbe180a", // CS_RayPrePass_Water_SSR: 129,600 at 2160p full-res
+    "1250dc0656b3c091", // RTShadowTrace32TemporalHQ_Tiled (1 RPP): 129,600 at 2160p
+    "1963cfb471a3cf19", // CS_DenoiseShadowMaskPacked: by content
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "2d16a9b30ad8b6bb", // CS_BilateralBlurAndUpdateHistory: 129,600 at 2160p full-res
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 259,200 at 2160p
+    "3257f01e42c55983", // CS_ResolveVBuffer_Voxels: 259,200 at 2160p full-res
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "381b0f5373ee35d4", // CS_ResolveVBuffer: 259,200 at 2160p full-res
+    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar: 259,200 at 2160p full-res
+    "3b91b8b7fbd36f87", // CS_ResolveGBuffer_Water: 259,200 at 2160p full-res
+    "4e816e1ef600ddcf", // TraceShadowRays_Fullres: by content
+    "534b3645dd344ab2", // RTShadowTrace32HQ_TiledFarOnly (1 RPP): 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
+    "6547aeeef562cc81", // TemporalResolve1_Opaque: 129,600 at 2160p full-res
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR: 129,600 at 2160p full-res
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "813783478ebb80e6", // RTShadowTrace32TemporalHQ_TiledFarOnly (1 RPP): 129,600 at 2160p
+    "8673201660135e58", // CS_DeferredFallbacksWater_SkyProbe: 129,600 at 2160p full-res
+    "88def822f75bd744", // CS_RayBudgeting_Cull: 129,600 at 2160p full-res
+    "89ed0b981f99573c", // CS_ResolveVolumetrics: 129,600 at 2160p full-res
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 259,200 at 2160p
+    "96ccb14ef981fd85", // Lamp shadow trace (1/8 rate): by content; .interface group-base
+    "9a33a94e28209a2f", // CS_TemporalResolve2_Water: 129,600 at 2160p full-res
+    "a41f0b553a07e79d", // RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly: 86,400 at 5120x2160
+    "a6478bc7f3711c07", // CS_ResolveGBuffer_Opaque: 259,200 at 2160p full-res
+    "a7ea75e2653e54d1", // CS_DenoiseShadowMaskLDS: by content
+    "b1eb5db361c10621", // Lamp shadow blur (unpacked): by content
+    "b7953a05b189dfc1", // CS_DeferredFallbacksAlpha_SkyProbe: 129,600 at 2160p full-res
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+    "bb85ae39b74872a7", // CS_ResolveGBuffer_Alpha: 259,200 at 2160p full-res
+    "c07823591d4c66c0", // Lamp shadow blur (packed): by content
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "cdaa46da629ca631", // TemporalResolve1_Water: 129,600 at 2160p full-res
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha: 129,600 at 2160p full-res
+    "dbdbf36298727135", // Lamp shadow trace (full rate): by content; .interface group-base
+    "dce085c07b9414b6", // CS_BilateralBlur: 129,600 at 2160p full-res
+    "dd411d22d78b3625", // CS_GenerateRayBins: 129,600 at 2160p full-res
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+    "e6ac855a4cddb16d", // CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard: by content
+    "eb9a057a81d18c42", // CS_TraceShadowRays_ScreenSpaceOnlyFullRes: by content
+    "edb8e66237fc38e6", // CS_RayPrePass_Alpha_SSR: 129,600 at 2160p full-res
+    "fb515ca95d694c18", // RTShadowTrace32HQ_Tiled (1 RPP): 129,600 at 2160p
+    "fd8393c7f4e0e3da", // CS_RayPrePass_Opaque: 129,600 at 2160p full-res
+    "ffd9788ba9fec033", // RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled: 86,400 at 5120x2160
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -780,12 +827,10 @@ const BOUNDED: &[(&str, Bound)] = &[
 const GUARDED: &[&str] = &[
     "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
     "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
-    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
     "117143a278e9a631", // ScreenSpaceBentConesCheckerboard
     "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
     "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
     "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
-    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
     "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
     "3d121c93c7f9a057", // GatherAlphaVBuffer
     "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
@@ -1111,6 +1156,36 @@ mod guarded_tests {
         // The guard matters only where `bounded` would run the record as made.
         for h in GUARDED {
             assert!(bounded(h).is_some(), "{h} is already executed in parts");
+        }
+    }
+
+    #[test]
+    fn over_table_is_sorted_disjoint_and_splits_full_res_reflection_and_shadow_passes() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must be strictly sorted for binary search");
+        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED must be strictly sorted");
+        for &h in OVER {
+            assert_eq!(bounded(h), None, "{h} must split in parts");
+            assert!(!guarded(h), "{h} must not appear in both OVER and GUARDED");
+            assert!(
+                BOUNDED.binary_search_by(|(b, _)| (*b).cmp(h)).is_err(),
+                "{h} must not appear in both OVER and BOUNDED"
+            );
+        }
+        for h in [
+            "0fa0a1fcb90a8d21",
+            "0ffd3b911e35e7d0",
+            "381ef16494cc782d",
+            "4e816e1ef600ddcf",
+            "1250dc0656b3c091",
+            "6547aeeef562cc81",
+            "9a33a94e28209a2f",
+            "a6478bc7f3711c07",
+            "cdaa46da629ca631",
+            "dbdbf36298727135",
+            "edb8e66237fc38e6",
+            "ffd9788ba9fec033",
+        ] {
+            assert_eq!(bounded(h), None, "{h}");
         }
     }
 }

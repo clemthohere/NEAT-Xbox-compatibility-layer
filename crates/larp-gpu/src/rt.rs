@@ -1676,6 +1676,17 @@ fn current(at: u64) -> Option<Arc<Generation>> {
     map_read().as_ref()?.get(&at)?.latest().cloned()
 }
 
+/// Resolves both the list-visible standing generation (`for_list`) for refit
+/// eligibility and the map's newest build id (`latest`) for optimistic
+/// concurrency ([`still_previous`]).
+fn current_for_list(at: u64, list: u64) -> (Option<Arc<Generation>>, Option<u64>) {
+    let guard = map_read();
+    let Some(v) = guard.as_ref().and_then(|m| m.get(&at)) else {
+        return (None, None);
+    };
+    (v.for_list(list).cloned(), v.latest().map(|g| g.build))
+}
+
 /// A placement or copy can fail after consulting the title or driver.
 /// Only invalidate the allocation we sized against, never a concurrent replacement.
 fn discard_previous(at: u64, previous: Option<&Arc<Generation>>) {
@@ -2126,7 +2137,9 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
 }
 
 /// The recorded binding may run before, between, or after queued rebuilds.
-/// Snapshot both the submitted owner and all still-recordable generations.
+/// Snapshot both the newest owner and all still-recordable generations so
+/// multi-list producer -> consumer TLAS batches (`ExecuteCommandLists([A, B])`)
+/// bind the newest recorded TLAS while keeping every candidate alive until `list` resets.
 /// A later writer retires the previous submitted owner behind the GPU fence.
 fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     let guard = map_read();
@@ -3301,6 +3314,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let amd = larp_shader::emit::host_is_amd();
+    let list_id = crate::list::with_recording(list as crate::object::This, |l, _| l.id());
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -3319,10 +3333,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // while it is safe to consult the title's allocation table.
             let standing = if job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
-                m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                    let flags = resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
-                    (flags & PERFORM_UPDATE != 0).then_some(s.size)
-                })
+                m.as_ref()
+                    .and_then(|m| m.get(&dest))
+                    .and_then(|v| list_id.map_or_else(|| v.latest(), |id| v.for_list(id)))
+                    .and_then(|s| {
+                        let flags = resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
+                        (flags & PERFORM_UPDATE != 0).then_some(s.size)
+                    })
             } else {
                 None
             };
@@ -4777,11 +4794,11 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             });
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
-            if b.updating && m.get(&b.dest).is_some_and(|s| s.resized()) {
+            if b.updating && m.get(&b.dest).and_then(|v| v.for_list(into.list)).is_some_and(|s| s.resized()) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated, prev_compactable) = if b.updating {
-                let prev = m.get(&b.dest);
+                let prev = m.get(&b.dest).and_then(|v| v.for_list(into.list));
                 (prev.and_then(|s| s.compacted.clone()), slot, prev.is_some_and(|s| s.compactable))
             } else {
                 (slot, None, false)
@@ -4904,32 +4921,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             false
         });
     }
-    // Snapshot only earlier BLAS commands. Defer writes to persistent instance
-    // arrays until every accepted build has scratch and a destination.
+    // Snapshot BLAS tables lazily for each TLAS job inside the build loop so
+    // any earlier BLAS in a mixed BLAS+TLAS batch is published into MAP before
+    // `live(l.id())` runs. Defer writes to persistent instance arrays until
+    // every accepted build has scratch and a destination.
     struct InstanceTable {
         out: ID3D12Resource,
         gpu: u64,
         addresses: [u64; 2],
         live: Arc<Live>,
     }
-    let mut tables = Vec::new();
+    let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     let mut table_upload = None;
-    for (k, job) in jobs.iter().enumerate() {
-        if job.instances.is_none() {
-            continue;
-        }
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
-            continue;
-        };
-        let live = live(l.id());
-        let Some(addresses) = instance_table(&mut table_upload, &live, |live| upload_instance_table(l, live)) else {
-            continue;
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { out.GetGPUVirtualAddress() };
-        tables.push((k, InstanceTable { out, gpu, addresses, live }));
-    }
     // The builds.
     let mut descs = Vec::new();
     // The distinct destination resources of `descs`, for scoped UAV barriers
@@ -4956,10 +4959,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // lock per batch ([`publish_builds`]), not one per job.
         let mut accepted: Vec<AcceptedBuild<'_>> = Vec::with_capacity(jobs.len());
         let mut dests = DestBatch::default();
-        // Every job's standing generation, under one MAP read lock.
-        let snapshot: Vec<Option<Arc<Generation>>> = {
+        // Every job's list-visible standing generation (`for_list`) and map
+        // head build id (`latest`), under one MAP read lock.
+        let snapshot: Vec<(Option<Arc<Generation>>, Option<u64>)> = {
             let guard = map_read();
-            jobs.iter().map(|j| guard.as_ref().and_then(|m| m.get(&j.dest)).and_then(|v| v.latest().cloned())).collect()
+            jobs.iter()
+                .map(|j| {
+                    let v = guard.as_ref().and_then(|m| m.get(&j.dest));
+                    (v.and_then(|v| v.for_list(l.id()).cloned()), v.and_then(|v| v.latest()).map(|g| g.build))
+                })
+                .collect()
         };
         let mut published_into = PublishedInto {
             list: l.id(),
@@ -4973,14 +4982,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             #[cfg(feature = "diagnostics")]
             published: &mut published,
         };
-        let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
             // Re-resolve after placement. Do not hold the map across host calls.
             // A destination already in this batch is read again once the
             // builds before it are published.
-            let previous = if dests.repeat(job.dest) {
+            let (previous, expected_latest) = if dests.repeat(job.dest) {
                 publish_builds(&mut accepted, &mut published_into, &mut access);
-                current(job.dest)
+                current_for_list(job.dest, l.id())
             } else {
                 snapshot[k].clone()
             };
@@ -5002,9 +5010,30 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 None => None,
             };
-            let instances = next_indexed(&tables, &mut table_cursor, k);
+            let (holds, ranges, instance_descs, has_instances) = if job.instances.is_some() {
+                if accepted.iter().any(|b| !b.structure.top) {
+                    publish_builds(&mut accepted, &mut published_into, &mut access);
+                }
+                let prepared = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+                    .and_then(|out| {
+                        let live = live(l.id());
+                        let addresses = instance_table(&mut table_upload, &live, |live| upload_instance_table(l, live))?;
+                        // SAFETY: a live buffer.
+                        let gpu = unsafe { out.GetGPUVirtualAddress() };
+                        let holds = Some(live.holds.clone());
+                        let ranges = Some(live.ranges.clone());
+                        tables.push((k, InstanceTable { out, gpu, addresses, live }));
+                        Some((holds, ranges, gpu))
+                    });
+                match prepared {
+                    Some((h, r, gpu)) => (h, r, gpu, true),
+                    None => (None, None, 0, false),
+                }
+            } else {
+                (None, None, 0, false)
+            };
             if job.top {
-                if job.count > 0 && instances.is_none() {
+                if job.count > 0 && !has_instances {
                     Refusal::NoCopy.count();
                     discard_previous(job.dest, previous.as_ref());
                     continue;
@@ -5016,10 +5045,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     continue;
                 }
             }
-            let (holds, ranges) = instances.map_or((None, None), |t| {
-                (Some(t.live.holds.clone()), Some(t.live.ranges.clone()))
-            });
-            let instance_descs = instances.map_or(0, |t| t.gpu);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
@@ -5098,7 +5123,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             accepted.push(AcceptedBuild {
                 k,
                 dest: job.dest,
-                previous: previous.as_ref().map(|s| s.build),
+                previous: expected_latest,
                 title_scratch,
                 need,
                 post: post_for_job,
@@ -8298,6 +8323,28 @@ mod cpu_overhaul_tests {
         assert!(!dests.repeat(0x100));
         assert!(!dests.repeat(0x200));
         assert!(dests.repeat(0x100));
+    }
+
+    #[test]
+    fn cross_list_refit_promotes_to_full_build_and_same_batch_blas_is_visible() {
+        // List 10 records an unsubmitted BLAS; list 20 must not treat it as a refit source.
+        let mut v: Versions<u32> = Versions::new();
+        let blas_l10 = v.record_on(1, false, 10);
+        assert!(v.for_list(20).is_none(), "foreign unsubmitted BLAS is invisible to list 20");
+        let flags = super::resolved_build_flags(
+            super::ALLOW_UPDATE | super::PERFORM_UPDATE,
+            None,
+            false,
+            0x1234,
+            false,
+        );
+        assert_eq!(flags & super::PERFORM_UPDATE, 0, "cross-list refit promotes safely to full build");
+
+        // Same-list BLAS published on list 10 IS visible to a same-batch TLAS on list 10.
+        assert!(Arc::ptr_eq(v.for_list(10).unwrap(), &blas_l10));
+        // Once submitted, list 20 sees the submitted BLAS for refits too.
+        assert!(v.submit(&blas_l10, false).is_some());
+        assert!(Arc::ptr_eq(v.for_list(20).unwrap(), &blas_l10));
     }
 
     /// Asserts `barriers` are scoped UAV barriers on `expected`, in order.

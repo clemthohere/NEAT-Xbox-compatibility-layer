@@ -327,6 +327,11 @@ impl Account {
     }
 }
 
+/// Current device-local (`Place::Card`) bytes live in `pool`, read without locks.
+pub(crate) fn card_bytes(pool: Pool) -> u64 {
+    BYTES[pool as usize][Place::Card as usize].load(Ordering::Relaxed)
+}
+
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the

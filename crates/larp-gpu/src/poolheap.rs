@@ -629,6 +629,36 @@ impl AliasPolicy {
             bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
         })
     }
+
+    /// Checks whether automatic isolation fits when the layout allocates
+    /// `heap_bytes` total with at most `protected_bytes` of isolation overhead,
+    /// crediting `draining_bytes` of superseded alias-pool heaps still draining
+    /// in WDDM's `used` figure on a replacement (`placement > 1`).
+    fn fits_isolation(
+        &self,
+        memory: Option<crate::cardmem::Figures>,
+        heap_bytes: u64,
+        protected_bytes: u64,
+        draining_bytes: u64,
+    ) -> bool {
+        let overhead = protected_bytes.min(heap_bytes);
+        let adjusted = memory.map(|f| crate::cardmem::Figures {
+            used: f.used.saturating_sub(draining_bytes),
+            ..f
+        });
+        self.fits(adjusted, overhead)
+    }
+}
+
+/// Superseded alias-pool heap bytes still draining on a replacement placement
+/// (`placement > 1`), credited back into WDDM headroom so a live preset switch
+/// does not strip automatic `R11G11B10_FLOAT` isolation.
+fn draining_alias_pool_bytes(placement: u64, live_pool_bytes: u64, last_held_bytes: u64) -> u64 {
+    if placement > 1 {
+        live_pool_bytes.max(last_held_bytes)
+    } else {
+        0
+    }
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -1055,8 +1085,19 @@ fn try_layout(
     if protected_bytes != 0 && policy.automatic {
         let bytes = placed.iter().map(|there| heap_size(there).0).sum::<u64>();
         let memory = crate::cardmem::fresh_figures();
-        if !policy.fits(memory, bytes) {
-            tracing::info!(bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+        let draining = draining_alias_pool_bytes(
+            placement,
+            crate::hostmem::card_bytes(crate::hostmem::Pool::AliasPool),
+            LAST[2].load(Relaxed),
+        );
+        if !policy.fits_isolation(memory, bytes, protected_bytes, draining) {
+            tracing::info!(
+                bytes,
+                protected_bytes,
+                draining,
+                ?memory,
+                "alias pool: isolated layout cannot confirm streaming headroom"
+            );
             return Err(Why::NoHeap);
         }
     }
@@ -1690,6 +1731,42 @@ mod alias_policy_tests {
         assert!(!auto.fits(None, 1));
         let forced = AliasPolicy::new(Some("26"), None, None);
         assert!(forced.fits(None, 1));
+    }
+
+    #[test]
+    fn replacement_layout_with_draining_pool_retains_r11g11b10_isolation() {
+        let auto = AliasPolicy::new(None, None, None);
+        assert_eq!(auto.own, vec![26]);
+        // 12 GiB card where WDDM `used` still counts a 600 MiB draining alias pool
+        // from placement 1, leaving only ~100 MiB raw headroom below target - reserve.
+        let draining_old = 600 << 20;
+        let new_heap = 620 << 20;
+        let protected = 128 << 20;
+        let base = Figures { system: 12 << 30, budget: 11 << 30, used: 0 };
+        let used_with_draining = base.target() - base.reserve() - (100 << 20);
+        let memory = Figures { used: used_with_draining, ..base };
+
+        // Old check against whole heap without credit would fail and strip own_formats=[26].
+        assert!(!auto.fits(Some(memory), new_heap));
+
+        // On placement 1, no draining pool credit is applied; 128 MiB > 100 MiB fails.
+        let credit_first = draining_alias_pool_bytes(1, draining_old, draining_old);
+        assert_eq!(credit_first, 0);
+        assert!(!auto.fits_isolation(Some(memory), new_heap, protected, credit_first));
+
+        // On replacement (placement > 1), crediting the draining old pool retains own_formats=[26].
+        let credit_replace = draining_alias_pool_bytes(2, draining_old, 0);
+        assert_eq!(credit_replace, draining_old);
+        assert!(auto.fits_isolation(Some(memory), new_heap, protected, credit_replace));
+
+        // Fallback to LAST[2] when COM heap was just dropped ahead of WDDM reclaim.
+        let credit_last = draining_alias_pool_bytes(2, 0, draining_old);
+        assert_eq!(credit_last, draining_old);
+        assert!(auto.fits_isolation(Some(memory), new_heap, protected, credit_last));
+
+        // Truly VRAM-starved card still rejects even after crediting draining bytes.
+        let starved = Figures { used: base.target() + draining_old, ..base };
+        assert!(!auto.fits_isolation(Some(starved), new_heap, protected, credit_replace));
     }
 }
 

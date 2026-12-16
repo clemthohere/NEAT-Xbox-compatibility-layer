@@ -444,12 +444,19 @@ pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
+/// Whether a cached guide entry recorded at `frame` survives `reset_guides(keep_frame)`.
+/// Matches [`goes_on`]'s one-frame present skew tolerance so a mid-frame present on a
+/// camera cut never evicts the current frame's fresh guides.
+pub(super) fn keep_guide_frame(frame: u64, keep_frame: Option<u64>) -> bool {
+    keep_frame.is_some_and(|f| frame >= f.saturating_sub(1))
+}
+
 // The dispatch reset arrives after this frame's bindings. Keep them on
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
-    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
-    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| !keep_guide_frame(*frame, keep_frame));
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| !keep_guide_frame(*frame, keep_frame));
 }
 
 pub(crate) fn release_guides() {
@@ -501,7 +508,7 @@ fn prepared_texture(
     name: &str,
     held: &mut Vec<crate::resource::Held>,
     least: [u32; 2],
-) -> Result<ID3D12Resource, String> {
+) -> Result<(ID3D12Resource, Option<u32>), String> {
     let Some(pinned) = crate::resource::held_texture(resource) else {
         return Err(format!("{name}: texture released"));
     };
@@ -510,13 +517,19 @@ fn prepared_texture(
     let Some(tex) = crate::dlss::input_resource(list, this) else {
         return Err(format!("{name}: no host copy"));
     };
+    let layout = crate::resource::host_copy_made(this)
+        .filter(|copy| copy.rest().is_none())
+        .and_then(|copy| list.layout_of_now(&copy, 0));
+    if layout == Some(crate::barriers::LAYOUT_UNDEFINED) {
+        return Err(format!("{name}: layout undefined"));
+    }
     // SAFETY: live D3D12 resource.
     let desc = unsafe { tex.GetDesc() };
     if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
         return Err(format!("{name} is {}x{}, smaller than render {}x{}", desc.Width, desc.Height, least[0], least[1]));
     }
     list.keep(tex);
-    Ok(tex.clone())
+    Ok((tex.clone(), layout))
 }
 
 pub(crate) fn gather(
@@ -558,57 +571,58 @@ pub(crate) fn gather(
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
             && fresh.contains(&frame)
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
+            && let Ok((tex, layout)) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
-            hit_tex = Some(tex);
+            hit_tex = Some((tex, layout));
         }
     }
-    let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
+    let mut slot_tex = |slot: usize, name: &str| -> Result<(ID3D12Resource, Option<u32>), String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
     let view = view(&fresh);
     if map.converts() {
-        let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
-        let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
-            if let Some((_, t)) = cache.iter().find(|(s, _)| *s == slot) {
-                return Ok(t.clone());
+        let mut cache: Vec<(usize, ID3D12Resource, Option<u32>)> = Vec::new();
+        let mut get_slot = |slot: usize, name: &str| -> Result<(ID3D12Resource, Option<u32>), String> {
+            if let Some((_, t, l)) = cache.iter().find(|(s, _, _)| *s == slot) {
+                return Ok((t.clone(), *l));
             }
-            let t = slot_tex(slot, name)?;
-            cache.push((slot, t.clone()));
-            Ok(t)
+            let (t, l) = slot_tex(slot, name)?;
+            cache.push((slot, t.clone(), l));
+            Ok((t, l))
         };
-        let albedo_in = match get_slot(map.albedo, "albedo") {
+        let (albedo_in, albedo_layout) = match get_slot(map.albedo, "albedo") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
-        let normals_in = match get_slot(map.normals, "normals") {
+        let (normals_in, normals_layout) = match get_slot(map.normals, "normals") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
-        let rough_in = match get_slot(map.roughness_slot(), "roughness") {
+        let (rough_in, rough_layout) = match get_slot(map.roughness_slot(), "roughness") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
-        let specular_in = match get_slot(map.specular, "specular") {
+        let (specular_in, specular_layout) = match get_slot(map.specular, "specular") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
         let inputs = [
-            convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
-            convert::Input { texture: &normals_in, view_format: map.pass[map.normals] },
-            convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()] },
-            convert::Input { texture: &specular_in, view_format: map.pass[map.specular] },
+            convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo], layout: albedo_layout },
+            convert::Input { texture: &normals_in, view_format: map.pass[map.normals], layout: normals_layout },
+            convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()], layout: rough_layout },
+            convert::Input { texture: &specular_in, view_format: map.pass[map.specular], layout: specular_layout },
         ];
         if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
             return fallback(&format!("normals: {why}"));
         }
         let specular_mv = map
             .specular_motion
-            .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
+            .and_then(|slot| slot_tex(slot, "specular motion vectors").ok().map(|(t, _)| t))
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let hit_arg = hit_tex.as_ref().map(|(t, l)| (t, *l));
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_arg, color, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -629,26 +643,26 @@ pub(crate) fn gather(
         });
     }
     let albedo = match slot_tex(map.albedo, "albedo") {
-        Ok(t) => t,
+        Ok((t, _)) => t,
         Err(why) => return fallback(&why),
     };
     let specular = match slot_tex(map.specular, "specular") {
-        Ok(t) => t,
+        Ok((t, _)) => t,
         Err(why) => return fallback(&why),
     };
     let normals = match slot_tex(map.normals, "normals") {
-        Ok(t) => t,
+        Ok((t, _)) => t,
         Err(why) => return fallback(&why),
     };
     let roughness = match map.roughness {
         Roughness::Packed => None,
         Roughness::Slot(s) | Roughness::Gloss(s) => match slot_tex(s, "roughness") {
-            Ok(t) => Some(t),
+            Ok((t, _)) => Some(t),
             Err(why) => return fallback(&why),
         },
     };
-    let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
-    let hit = hit_tex.filter(|t| {
+    let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok().map(|(t, _)| t));
+    let hit = hit_tex.map(|(t, _)| t).filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
@@ -761,6 +775,41 @@ mod tests {
     #[test]
     fn default_rr_preset_is_f() {
         assert_eq!(preset(), 6);
+    }
+
+    #[test]
+    fn reset_guides_retains_previous_and_current_frame_while_clearing_older() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!keep_guide_frame(8, Some(10)));
+        assert!(keep_guide_frame(9, Some(10)));
+        assert!(keep_guide_frame(10, Some(10)));
+        assert!(keep_guide_frame(11, Some(10)));
+        assert!(!keep_guide_frame(10, None));
+
+        let dummy_view = View {
+            world_to_view: [[0.0; 4]; 4],
+            view_to_world: [[0.0; 4]; 4],
+            position: [0.0; 3],
+            scale: [1.0, 1.0],
+        };
+        // Frame 9 and 10 survive reset_guides(Some(10)).
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((0x1111, 9));
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((dummy_view, 10));
+        reset_guides(Some(10));
+        assert_eq!(*HIT.lock().unwrap_or_else(|e| e.into_inner()), Some((0x1111, 9)));
+        assert_eq!(VIEW.lock().unwrap_or_else(|e| e.into_inner()).map(|(_, f)| f), Some(10));
+
+        // Frame 8 is cleared by reset_guides(Some(10)).
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((0x2222, 8));
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((dummy_view, 8));
+        reset_guides(Some(10));
+        assert!(HIT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(VIEW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        // None clears everything.
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((0x3333, 10));
+        reset_guides(None);
+        assert!(HIT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 
     #[test]
