@@ -701,6 +701,7 @@ const OVER: &[&str] = &[
     "534b3645dd344ab2", // RTShadowTrace32HQ_TiledFarOnly (1 RPP): 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "6547aeeef562cc81", // TemporalResolve1_Opaque: 129,600 at 2160p full-res
+    "6fad2980c2774c90", // CS_UpdateHistory: 129,600 at 2160p full-res
     "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR: 129,600 at 2160p full-res
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "813783478ebb80e6", // RTShadowTrace32TemporalHQ_TiledFarOnly (1 RPP): 129,600 at 2160p
@@ -950,7 +951,6 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, Some(list), (dst, at), budget, src, count, spec, how);
     if recorded {
-        list.note_gpu_work();
         crate::barriers::clamp_after(list, dst);
     }
     recorded
@@ -1017,6 +1017,12 @@ fn record_clamp_at(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    // Flush any queued enhanced barriers (such as the title's widened
+    // UAV -> EXECUTE_INDIRECT|COMPUTE_SHADING barrier) BEFORE recording the
+    // clamp dispatch so `src_args` and `count_buf` never race prior GPU writes.
+    if let Some(list) = host_list {
+        list.note_gpu_work();
+    }
     // The classifier reads a real GPU count. With no count, t1 aliases t0
     // and the original expansion (which ignores it) is required.
     if matches!(how, RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)
@@ -1178,10 +1184,12 @@ mod guarded_tests {
             "4e816e1ef600ddcf",
             "1250dc0656b3c091",
             "6547aeeef562cc81",
+            "6fad2980c2774c90",
             "9a33a94e28209a2f",
             "a6478bc7f3711c07",
             "cdaa46da629ca631",
             "dbdbf36298727135",
+            "dce085c07b9414b6",
             "edb8e66237fc38e6",
             "ffd9788ba9fec033",
         ] {
@@ -1571,5 +1579,172 @@ mod tests {
             panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
         }
         assert!(code.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bound_split_flushes_queued_barriers_before_clamp_dispatch() {
+        use crate::barriers::{
+            ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Global,
+            SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT,
+        };
+        use crate::hostmem::Pool;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        // Tiny compute shader that burns ~0.2 ms in a loop before writing [42, 1, 1]
+        // into the indirect-argument UAV, mimicking 71883e40620a567a -> L32952 -> bound_split.
+        let writer_hlsl = r#"
+            RWStructuredBuffer<uint> dst : register(u0);
+            [numthreads(1, 1, 1)]
+            void main() {
+                uint acc = 0;
+                [loop]
+                for (uint i = 0; i < 65536u; i++) {
+                    acc = (acc * 1664525u + 1013904223u) ^ i;
+                }
+                dst[0] = (acc & 1u) + (42u - (acc & 1u));
+            }
+        "#;
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        unsafe {
+            D3DCompile(
+                writer_hlsl.as_ptr().cast(),
+                writer_hlsl.len(),
+                s!("writer"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+            .unwrap();
+        }
+        let code = code.unwrap();
+        let param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 1,
+                    pParameters: &param,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut sig_blob: Option<ID3DBlob> = None;
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            D3D12SerializeVersionedRootSignature(&rs_desc, &mut sig_blob, None).unwrap();
+            let sb = sig_blob.unwrap();
+            let root: ID3D12RootSignature = host
+                .device
+                .CreateRootSignature(
+                    0,
+                    std::slice::from_raw_parts(sb.GetBufferPointer().cast(), sb.GetBufferSize()),
+                )
+                .unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.GetBufferPointer(),
+                        BytecodeLength: code.GetBufferSize(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        };
+
+        let (init_up, init_ptr) = host.upload_buffer(Pool::Upload, PART_BYTES).unwrap();
+        unsafe { init_ptr.cast::<[u32; 3]>().write_unaligned([0, 1, 1]) };
+        let src = host.uav_buffer(Pool::Bind, 64).unwrap();
+        let dummy = host.uav_buffer(Pool::Bind, 64).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, SPLIT_BYTES).unwrap();
+
+        for iter in 0..8 {
+            let list = host.new_list().unwrap();
+            // 1. Prime the list's card budget with an earlier clamp (just like 71883e40620a567a)
+            //    so the second clamp cannot rely on zero_card_budget() to flush pending barriers.
+            assert!(bound_split(&list, (&dummy, 0), "71883e40620a567a").is_some());
+
+            // 2. Initialize src to [0, 1, 1] and dispatch the GPU writer to set src[0] = 42.
+            list.note_gpu_work();
+            unsafe {
+                list.list.CopyBufferRegion(&src, 0, &init_up, 0, PART_BYTES);
+            }
+            list.queue_barriers(
+                &[Global {
+                    sync: [crate::barriers::SYNC_COPY, SYNC_ALL_SHADING],
+                    access: [crate::barriers::ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                }],
+                &[],
+            );
+            list.note_gpu_work();
+            unsafe {
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(0, src.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+            }
+
+            // 3. Queue the exact widened title barrier before bound_split (barriers.rs:2122).
+            list.queue_barriers(
+                &[Global {
+                    sync: [SYNC_ALL_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+                }],
+                &[],
+            );
+
+            // 4. bound_split MUST flush the queued barrier BEFORE dispatching the clamp shader!
+            let (dst, at) = bound_split(&list, (&src, 0), "dce085c07b9414b6").unwrap();
+
+            // Order the clamp's UAV write to `dst` before the test's readback copy.
+            list.queue_barriers(
+                &[Global {
+                    sync: [SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COPY],
+                    access: [ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_SOURCE],
+                }],
+                &[],
+            );
+            list.note_gpu_work();
+            unsafe {
+                list.list.CopyBufferRegion(&back, 0, &dst, at, SPLIT_BYTES);
+            }
+            list.close();
+            host.execute(&[&list]);
+
+            let records = unsafe {
+                let mut mapped = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                let r = mapped.cast::<[[u32; 3]; SPLIT as usize]>().read_unaligned();
+                back.Unmap(0, Some(&D3D12_RANGE::default()));
+                r
+            };
+            list.release();
+            assert_eq!(
+                records[0], [42, 1, 1],
+                "iter {iter}: bound_split raced ahead of queued UAV->SRV barrier and read stale indirect count"
+            );
+        }
     }
 }
