@@ -3,6 +3,9 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    for file in ["d3d12ma/D3D12MemAlloc.cpp", "d3d12ma/D3D12MemAlloc.h", "d3d12ma/shim.cpp", "d3d12ma/seh_guard.c"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

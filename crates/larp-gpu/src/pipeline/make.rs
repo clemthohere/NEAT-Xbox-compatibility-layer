@@ -4327,7 +4327,11 @@ mod tests {
             worker_plan(12, Some(31), asked, false, Some(5 * GIB), in_world, recover)
         };
         assert_eq!(plan(None, None, false), WorkerPlan { steady: 3, initial: 3, spawn: 3 });
-        assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 8 });
+        assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 12 });
+        assert_eq!(
+            worker_plan(12, Some(24), None, false, Some(5 * GIB), None, true),
+            WorkerPlan { steady: 3, initial: 3, spawn: 8 }
+        );
         for n in [1, 4, 12] {
             assert_eq!(plan(Some(n), None, true), WorkerPlan { steady: n, initial: n, spawn: n });
         }
