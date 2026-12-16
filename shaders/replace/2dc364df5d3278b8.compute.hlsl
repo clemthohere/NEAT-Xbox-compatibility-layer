@@ -702,7 +702,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             poly = mad(poly, t, 0.636226535f);
             float phi = select(ax < ay, mad(-poly, t, 0.999995947f), mad(poly, t, 4.06758545e-06f));
 
-            float r  = sqrt(1.0f - abs(lz));
+            float r  = sqrt(saturate(1.0f - abs(lz)));
             float v  = r * phi;
             float u  = mad(r, -phi, r);
             float eu = asfloat(asuint(select(lz < 0.0f, 1.0f - v, u)) ^ (asuint(lx) & 0x80000000u));

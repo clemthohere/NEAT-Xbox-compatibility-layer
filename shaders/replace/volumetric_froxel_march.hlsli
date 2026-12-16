@@ -94,7 +94,7 @@ float acos_neg_approx(float x)
 {
     bool lt0 = (x < 0.0f);
     float a = abs(x);
-    float sq = sqrt(1.0f - a);
+    float sq = sqrt(saturate(1.0f - a));
     float p = mad(asfloat(0xbb8edf71u), a, asfloat(0x3c9f7a3du));
     p = mad(p, a, asfloat(0xbd38da84u));
     p = mad(p, a, asfloat(0x3db42b3cu));
