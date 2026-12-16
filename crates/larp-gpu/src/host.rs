@@ -11355,6 +11355,11 @@ impl Host {
     /// graphics queue before this wait is on the copy queue, and a host
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
+    #[cfg(test)]
+    fn copies_behind_tiles<R: std::borrow::Borrow<ID3D12Resource>>(&self, copies: &[CopyUp<R>]) {
+        self.wait_tile_fence(self.tile_fence_for(copies));
+    }
+
     fn tile_fence_for<R: std::borrow::Borrow<ID3D12Resource>>(&self, copies: &[CopyUp<R>]) -> u64 {
         let sent = self.tiles_sent.load(Ordering::Relaxed);
         if queue_ranges() {
