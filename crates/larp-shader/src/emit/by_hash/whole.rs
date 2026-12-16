@@ -62,6 +62,11 @@
     // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace and
+    // CS_GenerateShadowMasks_SampleHairScreenSpace: the same 8 x 8 tile reductions and
+    // first-lane atomic epilogue as CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b).
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -233,6 +238,12 @@
     // bounded by its code, whatever the data: four rounds (s8 from 0 at 0x194, `s_cmp_gt_i32
     // s8, 3` at 0x4c8). The program's only end is at 0x960, after the last exchange.
     (0x2cc4_c197_ee29_e291, Rule::ConsoleBranches),
+    // CS_Tiling_Generate_Alpha, CS_Tiling_Generate_Water, and CS_VolumePortalTiling_Generate:
+    // sibling 64-lane tile generators sharing CS_Tiling_Generate_Opaque's wave-wide LDS/append
+    // control flow.
+    (0xa14c_1da4_be7b_9837, Rule::ConsoleBranches),
+    (0x5e7c_d6d3_557a_6c35, Rule::ConsoleBranches),
+    (0xac11_be2c_8599_804e, Rule::ConsoleBranches),
     // TV_Tiled_LocalLights (8 x 8 x 1: one console wave, one 8 x 8-pixel tile). Wave-wide
     // values: the tile's sums over all 64 lanes (0x580-0x700 and 0x4c80-0x4d14: DPP rows of
     // `v_add_f32`, `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0). The skip at
@@ -284,4 +295,9 @@
     (0xedb8_e662_37fc_38e6, Rule::WaveWide), // CS_RayPrePass_Alpha_SSR
     (0x0494_59e0_c78e_0d50, Rule::WaveWide), // CS_RayPrePass_Water
     (0x1127_6d0c_8bbe_180a, Rule::WaveWide), // CS_RayPrePass_Water_SSR
+
+    // CS_ResolveVolumetrics and CS_MaterialTilesInitial: 64-lane tile-wide reductions and
+    // classification that split across host half-waves without WaveWide.
+    (0x89ed_0b98_1f99_573c, Rule::WaveWide), // CS_ResolveVolumetrics
+    (0xbad0_1f53_f532_48e5, Rule::WaveWide), // CS_MaterialTilesInitial
 ]

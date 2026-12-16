@@ -23,6 +23,8 @@
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
+    0x888af37a584acf98, // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace
+    0x2889c21328c69e58, // CS_GenerateShadowMasks_SampleHairScreenSpace
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_TraceShadowRays_ScreenSpaceOnlyFullRes (whole.rs, WaveWide): the read of LDS[0] at
     //   0x6324, whose address v1 is set to 0 at 0x631c under the EXEC of 0x6318 only.
@@ -60,6 +62,8 @@
     0xdd411d22d78b3625, // CS_GenerateRayBins
     0xdf3cf10a274e26ca, // CS_Emit_Static_Cylinder
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16
+    0x407d9e8a4dae72e5, // CS_AmbientMapSkyClassified64
+    0x504f6fdf91660520, // CS_AmbientMapSkyClassified128
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
@@ -69,4 +73,9 @@
     // lanes outside EXEC (frontier 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    // TemporalResolve1 siblings (same EXEC-guarded cache reads as 71883e40620a567a and
+    // 34992f2b65a789a5).
+    0x0ffd3b911e35e7d0, // CS_TemporalResolve1_Opaque_FrameStatistics
+    0x6547aeeef562cc81, // CS_TemporalResolve1_Opaque
+    0xcdaa46da629ca631, // CS_TemporalResolve1_Water
 ]

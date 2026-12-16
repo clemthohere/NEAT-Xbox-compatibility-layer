@@ -22,6 +22,8 @@
     0x9bdd33d77fb8ca0f, // CS_AlphaTransmissionDepthTileGenerationMip25 (without early-outs; 3 branches left out)
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16 (without skips; 5 branches left out)
     0x78c04f8d197a2904, // CS_AmbientMapSkyClassified32 (without skips; 6 branches left out)
+    0x407d9e8a4dae72e5, // CS_AmbientMapSkyClassified64 (sibling of 16/32)
+    0x504f6fdf91660520, // CS_AmbientMapSkyClassified128 (sibling of 16/32)
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts (without skips; 8 branches left out)
     0x058b0f6379a8e312, // CS_ComputeFeedbackList (without early-outs; 2 branches left out)
     0x5b2ce592c3a5dd09, // CS_DensityShadowMapMips (without skips; 3 branches left out)
