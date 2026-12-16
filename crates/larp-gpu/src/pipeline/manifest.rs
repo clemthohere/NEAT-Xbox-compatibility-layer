@@ -202,6 +202,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BARRIER_MERGE",
     "LARP_COALESCE_LIST_BARRIERS",
     "LARP_STRIPED_SWEEP",
+    "LARP_VIEW_STRIPES",
     "LARP_SHED_DXIL",
     "LARP_COMPACT_TEXTURES",
     "LARP_COMPACT_TIMING",
@@ -1020,6 +1021,21 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn view_stripes_only_changes_runtime_locking() {
+        let base = parts();
+        let with = |key: &str, value: &str| {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            changed.identity()
+        };
+        let absent = base.identity();
+        assert_eq!(with("LARP_VIEW_STRIPES", "0"), absent);
+        assert_eq!(with("LARP_VIEW_STRIPES", "1"), absent);
+        assert_eq!(with("Larp_View_Stripes", "1"), absent);
+        assert_ne!(with("LARP_VIEW_STRIPES_EXTRA", "1"), absent);
     }
 
     #[test]

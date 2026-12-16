@@ -10,7 +10,7 @@ mod fov;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
 
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
@@ -160,6 +160,9 @@ pub(super) struct Menu {
     swallow: Option<CloseHold>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
+    /// The advisor's generation the `Limiter:` row was drawn at
+    /// (`larp_gpu::overlay::advisor::generation`).
+    limiter_seen: u64,
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -353,7 +356,9 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
-    } else if fov::mouse(s) {
+    } else if fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
+        // The `Limiter:` row follows the advisor's samples (twice a
+        // second at most, only when its text changed).
         show(s);
     }
     true
@@ -769,6 +774,17 @@ fn title_bar(page: usize) -> Row {
     row(Band::Title, title)
 }
 
+/// Where the `Limiter:` row's text starts: after its label, the text has
+/// [`advisor::SUMMARY_MOST`] columns.
+const LIMITER_AT: u16 = 10;
+
+/// What limits the frame rate now (`larp_gpu::overlay::advisor`), under
+/// the title on every page, so opening F10 says what to change.
+fn limiter_row() -> Row {
+    let (text, tone) = advisor::limiter();
+    row(Band::Plain, vec![span(1, "Limiter:", Tone::Dim), span(LIMITER_AT, text, tone)])
+}
+
 fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     match r {
         ControlRow::AimSensitivity => (
@@ -855,6 +871,7 @@ fn show_controls(s: &State) {
     let top = s.menu.top[CONTROLS_PAGE];
     let mut rows = Vec::new();
     rows.push(title_bar(CONTROLS_PAGE));
+    rows.push(limiter_row());
     rows.push(row(
         Band::Plain,
         vec![
@@ -949,6 +966,7 @@ fn show_controls(s: &State) {
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
+    s.menu.limiter_seen = advisor::generation();
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
         show_controls(s);
@@ -959,6 +977,7 @@ fn show(s: &mut State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
+    rows.push(limiter_row());
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
@@ -1484,6 +1503,29 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn the_limiter_row_fits_and_follows_the_advisor() {
+        let r = limiter_row();
+        assert_eq!(r.band, Band::Plain);
+        assert_eq!(r.spans[0].text, "Limiter:");
+        assert!(1 + r.spans[0].text.len() < usize::from(LIMITER_AT));
+        assert_eq!(r.spans[1].column, LIMITER_AT);
+        // Every summary the advisor makes fits the menu's width.
+        assert!(usize::from(LIMITER_AT) + advisor::SUMMARY_MOST <= usize::from(COLUMNS));
+        assert!(r.spans[1].text.chars().count() <= advisor::SUMMARY_MOST);
+        // Drawing records the advisor's generation, so the menu redraws
+        // only when the summary moves.
+        let mut s = open_menu();
+        s.menu.limiter_seen = u64::MAX;
+        show(&mut s);
+        assert_ne!(s.menu.limiter_seen, u64::MAX);
+        s.menu.page = CONTROLS_PAGE;
+        s.menu.limiter_seen = u64::MAX;
+        show(&mut s);
+        assert_ne!(s.menu.limiter_seen, u64::MAX);
+        overlay::hide();
     }
 
     #[test]

@@ -90,6 +90,10 @@ pub enum Target {
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
+    /// When the performance advisor shows alerts or its limiter bar
+    /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
+    /// default), 2 always.
+    PerfAlerts,
 }
 
 impl Target {
@@ -118,6 +122,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::RainFix => Some("launcher"),
+            Target::PerfAlerts => Some("auto"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -148,7 +153,8 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::RainFix => false,
+            | Target::RainFix
+            | Target::PerfAlerts => false,
         }
     }
 }
@@ -356,6 +362,9 @@ const PANEL_SCALES: &[Choice] = &[
     c("150%", 1.50),
     c("200%", 2.0),
 ];
+
+/// `perf_alerts`, in the order the launcher and F10 offer them.
+const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -831,6 +840,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
     },
+    Setting {
+        key: "perf_alerts",
+        page: Page::Picture,
+        label: "Perf Alerts",
+        about: "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.",
+        target: Target::PerfAlerts,
+        choices: PERF_ALERTS,
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1024,6 +1043,28 @@ mod tests {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
+    }
+
+    #[test]
+    fn perf_alerts_is_a_live_settings_only_option_defaulting_to_auto() {
+        let def = SETTINGS.iter().find(|s| s.key == "perf_alerts").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::PerfAlerts);
+        assert_eq!(def.target.layer_default(), Some("auto"));
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, None, "settings.ini only: no launch variable, no cache key");
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        let texts: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["auto", "always", "off"]);
+        let values: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [1.0, 2.0, 0.0]);
+        // The copy the in-game alerts point at.
+        assert_eq!(def.label, "Perf Alerts");
+        assert!(def.about.contains("F11") && !def.about.contains('\u{2014}'));
+        // Next to the performance overlay's own option.
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("perf_alerts"), at("panel_scale") + 1);
     }
 
     #[test]
