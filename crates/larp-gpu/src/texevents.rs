@@ -1297,20 +1297,20 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
 // read: read_late may itself take the registry and upload locks.
 #[derive(Default)]
 struct Shard {
-    waiting: Mutex<VecDeque<Arc<Late>>>,
+    waiting: Mutex<VecDeque<(Arc<Late>, crate::list::DetileQueued)>>,
     ready: Condvar,
 }
 
 impl Shard {
     fn push(&self, late: Arc<Late>) {
-        lock(&self.waiting).push_back(late);
+        lock(&self.waiting).push_back((late, crate::list::DetileQueued::new()));
         self.ready.notify_one();
     }
 
     fn pop(&self) -> Arc<Late> {
         let mut waiting = lock(&self.waiting);
         loop {
-            if let Some(late) = waiting.pop_front() {
+            if let Some((late, _)) = waiting.pop_front() {
                 return late;
             }
             waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
@@ -6166,6 +6166,7 @@ mod registry_tests {
     fn texture_reader_sizing_and_routing() {
         assert_eq!(texture_threads(12, None), 2);
         assert_eq!(texture_threads(16, None), 2);
+        assert_eq!(texture_threads(18, None), 3);
         assert_eq!(texture_threads(24, None), 4);
         assert_eq!(texture_threads(12, Some(" 1 ")), 1);
         assert_eq!(texture_threads(12, Some("8")), 8);
