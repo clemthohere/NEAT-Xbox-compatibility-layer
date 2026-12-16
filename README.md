@@ -6,37 +6,68 @@
 
 <p align="center">
   <strong>Windows x64 · NVIDIA RTX · Direct3D 12 · GPL-3.0-or-later</strong><br>
-  Native DLSS Ray Reconstruction, RTX hardware RT pipeline, and multithreaded core for Xbox Series compatibility — built on <a href="https://github.com/skuza-oss/vodka/releases/tag/v0.7.6">VODKA v0.7.6</a> and <a href="https://github.com/nerofrizzy/Whiskey">Whiskey</a>.
+  Cleaner ray tracing, smoother driving, and a no-nonsense launcher for Xbox Series compatibility — built on <a href="https://github.com/skuza-oss/vodka/releases/tag/v0.7.6">VODKA v0.7.6</a> and <a href="https://github.com/nerofrizzy/Whiskey">Whiskey</a>.
 </p>
 
 > **Bring your own legally obtained game files.** This independent project includes no game installation, saves, shader cache, or proprietary runtime downloads. It has no affiliation with the publisher or platform holder.
 
 ---
 
-## The idea: rays straight into Ray Reconstruction
+## What is NEAT? (The short version)
 
-Console ray-traced pipelines are built around hand-tuned temporal history buffers and multi-pass spatial blurs. When you run **DLSS Ray Reconstruction** on top of that stack, the neural denoiser receives already-blurred, spatially correlated pixels—making residual filter noise look like scene detail while wasting GPU time on redundant post-passes.
+Console games are designed around heavy temporal history buffers and multi-pass blur filters to clean up noisy ray tracing. When you turn on **NVIDIA DLSS Ray Reconstruction** on PC, that old blur stack gets in the way: the neural denoiser ends up denoising an already-blurred image, costing extra GPU time and making residual filter noise look like detail.
 
-**NEAT** feeds raw, unbiased, hardware-traced rays directly into DLSS Ray Reconstruction—*neat*, uncut, with zero legacy denoiser or blur in between:
+**NEAT** takes a simpler approach: send clean, hardware-traced rays **straight into DLSS Ray Reconstruction**—*neat*, uncut, with 12 redundant blur and dilate passes removed from every frame. On top of that, NEAT brings together the latest **VODKA v0.7.6** CPU/streaming/HDR improvements, our own shadow, GI, and RTX memory optimizations, and a desktop launcher built to respect your time, RAM, and disk space.
 
 ```text
 Legacy console path:
-  Translated Trace (260–350 KB) ─▶ History ─▶ Dilate ─▶ Blur (×5–7) ─▶ DLSS RR (double-filtered)
+  Heavy Trace (260–350 KB) ─▶ History ─▶ Dilate ─▶ Blur (×5–7) ─▶ DLSS RR (double-filtered)
 
-NEAT native RR path (default while RR upscales):
-  Compact Raw Trace (~23–27 KB) + Leaf Alpha (0xE5) ─▶ DLSS RR directly  (−12 passes/frame)
+NEAT native RR path (automatic while RR is active):
+  Compact Raw Trace (~23–27 KB) + Real Leaf Alpha ─▶ DLSS RR directly  (−12 passes/frame)
 ```
 
-Whenever Ray Reconstruction is not actively upscaling (`ray_reconstruction = off`, G-buffer-less loading/cutscene frames falling back to DLSS SR, FSR, or XeSS), NEAT switches live without a restart to its cleaned non-RR shadow path (bright-square lamp overflow fix, 4-spp moving-edge anti-grain, full-pixel plane-aware sun blur). Outside the ray-traced shadow improvements and opt-in Ultra GI reflection range (`LARP_GI_ULTRA_RANGE`), rendering is visually identical to upstream and every draw waits for its pipeline as before.
+### What you'll actually notice in-game
+
+- **Cleaner shadows, foliage, and lighting:** Tree canopies cast real individual leaf shadows instead of solid triangles, character skin and moving shadows stay smooth without 8×8 checkerboard artifacts or dark motion ghosting, and Ultra GI reflections can reach further without losing detail. Turn Ray Reconstruction off (or switch to FSR/XeSS) and NEAT smoothly switches to its cleaned-up fallback shadows on the very next frame—no restart needed.
+- **Smoother driving and fewer stutters:** Fast-driving texture streaming stalls, mid-game NVIDIA driver-cache freezes, and CPU submission bottlenecks are heavily cut down. On dual-CCD Ryzen CPUs, NEAT automatically puts the game on your fastest core complex (like 3D V-Cache) and moves background translation and shader work to the other complex.
+- **Live HDR calibration & cleaner in-game menus:** Press **F10** to tune HDR peak brightness, black level, overall brightness, and HUD brightness live—without washing out the scene—inside a cleaner 4-tab menu (**Picture**, **HDR & FX**, **Untested**, **Controls**). Press **F9** for live FPS/limiter stats and **F11** to dismiss performance alerts.
+- **A launcher that stays out of your way:** Pick a 1-click **Medium**, **High**, or **Ultra** Series X preset—or tweak all 81 engine settings while seeing their *actual* console default values instead of opaque `"Auto"` labels. Pre-compile shaders and pipelines offline with the game closed, let NEAT auto-prune old caches under a 12 GiB default cap, and close the launcher automatically on Play to free up RAM. If a GPU driver crash ever happens, NEAT tells you the real DXGI error code instead of guessing "out of VRAM."
+- **Easy upgrade:** Upgrading from recent VODKA (`v0.7.2+`) or Whiskey builds keeps your existing shader cache—**no full shader rebuild**.
 
 ---
 
-## At a glance: NEAT vs. upstream Whiskey / VODKA v0.7.6
+## Quick start
+
+### What you need
+- **OS:** Windows 10 or 11 64-bit (Windows 11 24H2+ with Resizable BAR recommended for direct VRAM heap uploads)
+- **CPU:** Modern x64 processor with `x86-64-v3` (AVX2) support
+- **GPU:** NVIDIA GeForce RTX GPU with up-to-date drivers (Direct3D 12, Shader Model 6.6, Wave32, DXR ray tracing)
+- **Runtime:** Microsoft Edge WebView2 (already installed on most Windows 10/11 PCs, used by the launcher)
+
+### Getting running in 6 steps
+1. Build a portable package with `scripts\build-release.ps1` (see [Build from source](#build-from-source) below).
+2. Extract `dist\neat-win64.zip` into a writable folder **outside** your game installation. Keep `neat.exe`, `neat-launcher.exe`, `shader-replace\`, and `shader-replace\raw\` together in the same folder.
+3. Launch `neat-launcher.exe`, point it to your game folder, and verify your data/cache folders in **Settings → Game & Paths**. *(Existing `%APPDATA%\app.whiskey.launcher` profiles are copied over automatically while keeping your old folder intact as a backup.)*
+4. Click **Install Missing** on **Home** (or open **Runtimes**) to fetch **Direct3D 12 Agility**, **SDL3**, **DLSS**, **DLSS Ray Reconstruction**, and **Intel XeSS 3.0.2** (used for default 2× Frame Generation).
+5. Click **Prepare Shaders** on **Home** before your first launch, then hit **Play**. After your first session—or after any update—use **Compile Pipelines** right below **Play** while the game is closed to pre-compile recorded pipelines quickly using your free RAM.
+6. **In-game hotkeys:**
+   - **F9** — Toggle performance overlay & live CPU/GPU Limiter readout
+   - **F10** — Open the 4-tab in-game menu (`Picture`, `HDR & FX`, `Untested`, `Controls`)
+   - **F11** — Dismiss active Auto Perf Alerts
+
+---
+
+## Under the hood: detailed technical presentation
+
+For enthusiasts, benchmarkers, and contributors—here is everything NEAT changes on top of upstream **VODKA v0.7.6** and **Whiskey**, what has been measured, and how to tune every switch.
+
+### At a glance: NEAT vs. upstream Whiskey / VODKA v0.7.6
 
 | Subsystem | Upstream Whiskey / VODKA v0.7.6 | NEAT |
 | --- | --- | --- |
 | **DLSS Ray Reconstruction shadows** | 260–350 KB translated traces + temporal history + spatial blur/dilate | **~23–27 KB raw traces straight into RR (`−12 passes/frame`)**, **Cranley-Patterson Sobol16 single-slice STBN & 16-spp skin penumbrae**, **8-spp moving/glossy edges**, **4-spp lamp penumbrae**, live zero-restart fallback |
-| **Near foliage & moving shadows** | Solid class-3 leaf triangles (`0xE5`), 8×8 disagree cliffs / dappled foliage cubes / lamp dark-tile ramp ghosting | **Real vertex-UV alpha-tested leaf shadows** on Near Shadow TLAS (`0xE5`) + Far TLAS (`0xA0`), unified per-frame STBN shift, silhouette-halo & moving-caster fixes, dark-tile ramp ghosting removed |
+| **Near foliage & moving shadows** | Solid class-3 leaf triangles (`0xE5`), 8×8 disagree cliffs, dappled foliage cubes, lamp dark-tile ramp ghosting | **Real vertex-UV alpha-tested leaf shadows** on Near Shadow TLAS (`0xE5`) + Far TLAS (`0xA0`), unified per-frame STBN shift, silhouette-halo & moving-caster fixes, dark-tile ramp ghosting removed |
 | **GI, reflections & shader compiler** | Uninitialized UAV-only HDR ScreenProbes, bent-normal SH/A-Res bugs, Ultra→High water aliasing, partial `CS_RayPrePass` guards | **All 6 `CS_RayPrePass` variants guarded (WaveWide + idle-LDS)**, UAV-only HDR zero-clear + 4K alias isolation + FinalGather `log2` NaN guard, bent-normal SH `coneCos` & A-Res reservoir fixes, live Ultra→High water fix, cross-block wave-rewrite & `legacy_mul` finiteness fixes |
 | **RT geometric normal pool (`u254`)** | 36 B/tri raw vertices (**512 MiB** default pool, 9-dword hit math) | **4 B/tri oct16x2 unit normals (64 MiB — 9× smaller**, 1-dword unpack, **−3,288 HLSL lines**) |
 | **RT front/back sorting (18 shaders)** | Non-opaque per-triangle shader callback walks | **Two opaque RTX hardware queries** + exact fallback (`facing_walk.hlsli`) |
@@ -47,58 +78,40 @@ Whenever Ray Reconstruction is not actively upscaling (`ray_reconstruction = off
 
 ---
 
-## Four pillars over VODKA v0.7.6
+### Deep dive: the four engineering pillars
 
-### 1. Native DLSS Ray Reconstruction, Raw Shadows & GI Correctness
-- **12 redundant post-passes skipped per frame** (5 sun + 7 unpacked lamp blur/dilate dispatches eliminated outright in `crates/larp-gpu/src/raw_shadows.rs`).
+#### 1. Native DLSS Ray Reconstruction, Raw Shadows & GI Correctness
+- **12 redundant post-passes skipped per frame:** Eliminates 5 sun and 7 unpacked lamp blur/dilate dispatches outright in `crates/larp-gpu/src/raw_shadows.rs` while RR is upscaling.
 - **Compact hand-written raw traces with Sobol16 skin penumbrae:** ~23 KB raw sun (`raw/sun_trace.hlsli`, `raw/sun_surface.hlsli`) and ~27 KB raw lamp (`raw/lamp_trace.hlsli`) compiled DXILs replace the 260–350 KB translated traces—hoisting wave-uniform bindings/constants into SGPRs, running **Cranley-Patterson Sobol16 single-slice STBN with 16-spp skin penumbrae**, **8-spp moving/glossy sun edges**, **4-spp lamp penumbrae**, unified per-frame STBN shift (preventing 8-frame freeze and eighth-rate character cubes), moving-foliage/far-caster detection to eliminate 8×8 disagree cliffs and silhouette halos, dark-tile ramp ghosting removal, and non-short-circuiting `WaveActiveAnyTrue` predicates to avoid DXC HLSL 2021 `-O3` wave-vote miscompilation ([`microsoft/DirectXShaderCompiler#9221`](https://github.com/microsoft/DirectXShaderCompiler/issues/9221)).
 - **Real alpha-tested leaf sun shadows:** Raw sun traces run per-triangle vertex-UV alpha testing on non-opaque near shadow foliage in the game's Near Shadow TLAS (mask `0xE5`) alongside the Far TLAS (mask `0xA0`), turning solid leaf triangles into real leaf shadows (`LARP_SUN_LEAF_SHADOWS=0` reverts to legacy solid class-3 triangles).
 - **GI, reflections & `larp-shader` correctness:** Covers all six `CS_RayPrePass` variants with WaveWide and idle-LDS guards (`039aec7`), fixes bent-normal SH `coneCos` and A-Res probe reservoirs (`5e63ece`), zero-clears UAV-only HDR ScreenProbes/Reflections with 4K cross-format HDR alias isolation and FinalGather `log2` NaN guards (`c2e2353`), fixes live Ultra→High water tile-list aliasing and ScreenProbes min-latch (`749e0e3`), and hardens cross-block wave rewrites and `legacy_mul` finiteness (`16d6565`).
-- **Zero-restart runtime switching:** Transitions cleanly on the next frame when toggling `ray_reconstruction` or during DLSS SR fallbacks (up to 2 frames for FSR/XeSS). Safe automatic fallback to standard shadows if `shader-replace/raw` is absent.
+- **Zero-restart runtime switching:** Transitions cleanly on the next frame when toggling `ray_reconstruction` or during DLSS SR fallbacks (up to 2 frames for FSR/XeSS). Falls back safely to standard shadows if `shader-replace/raw` is absent.
 
-### 2. RTX Hardware RT, VRAM & Texture Streaming Engineering
+#### 2. RTX Hardware RT, VRAM & Texture Streaming Engineering
 - **9× smaller RT geometric normal pool (`u254`):** Precomputes signed 16-bit octahedral unit normals (`4 B/tri` instead of `36 B/tri` raw vertices, `< 0.003°` max error) in `crates/larp-gpu/src/rt.rs` and all 6 `RaytraceVBuffer_*` shaders—cutting the default pool **512 MiB → 64 MiB** (~16M tris, net **−3,288 HLSL lines**, GPU-verified, visually identical).
 - **18 two-query opaque `facing_walk` shaders:** Replaces non-opaque per-triangle shader callbacks across V-buffer, gather, and screen-probe programs with two opaque RTX hardware queries (nearest back face, then nearest front face before it) and exact fallback for two-sided surfaces or boundary ties.
 - **Configurable Ultra GI reflection range (`LARP_GI_ULTRA_RANGE`):** Extends Ultra GI's reflection fade cutoff beyond Medium's `0.75–1.0` to **Wide (`0.90–1.0`)**, **Max (`0.95–1.0`)**, or a validated custom `<min>,<max>` range directly from the launcher.
 - **VRAM headroom & opt-in texture policy (`LARP_TEXTURE_POLICY`):** Includes VODKA v0.7.6's idle DLSS SR release under Ray Reconstruction on `<= 10 GiB` GPUs, `peak_card_mb` budget telemetry, and opt-in `LARP_TEXTURE_POLICY=vram|full` (runtime-only, zero cache rebuild) to scale the kept-mip cache up to `3/16` of VRAM (max 4 GiB, leaving explicit driver/RT/swapchain headroom and evicting cleanly during any active VRAM overrun).
 - **Cleaned non-RR shadows:** Fixes the 6-bit lamp denoiser overflow (bright 8×8 squares on moving geometry at medium/high `rt_local_shadows`), adds 4-spp moving-edge anti-grain, and upgrades sun blur to full-pixel plane-aware filtering.
 
-### 3. Multithreaded CPU, PIX Frame-Pacing & Direct PCIe Delivery
+#### 3. Multithreaded CPU, PIX Frame-Pacing & Direct PCIe Delivery
 - **VODKA v0.7.6 PIX-driven CPU prep & frame-pacing overhaul (zero shader cache rebuild):** Non-blocking bounded async logger (`LARP_SYNC_LOG=1` to revert) + lock-free SEH crash draining, 256 KiB cached-RAM heap upload staging, pooled D3D12 query chunks, batched GPU detiling (`VODKA_BATCH_DETILE=0` kill-switch), coalesced copy-queue batches preserving NEAT's narrow per-resource tile dependency fences (`tile_fence_for`), expanded `HELD_LATELY`/`USED_LATELY` tracking caches, deferred command-list close (`LARP_DEFER_CLOSE=0` for eager close), promoted-stage placeholder cache poisoning fixes + 64-set 2-way MRU `PromotedStageCache`, and startup NVIDIA DXCache warm-mapping + bounded in-world non-cull PSO waits.
 - **Driving texture streaming (`#1896`), subrender (`#2784`), audio (`#416`) & ultrawide (`#2830`):** Dekker-epoch priority inheritance in `pipeline::make`, writer/translator queue fairness + urgent DirectStorage reader boost + error `1450` retry + `inflate_cache` pressure reclaim, `Past46` split-lighting sync & Phase 11 RT-active flag cleanup with 3-way producer ordering, SMT/hybrid fast-core audio placement (`LARP_AUDIO_CORES`, opt-in `LARP_AUDIO_MMCSS`), high-ASLR ultrawide stub search below image, and opt-in **`LARP_QUAD_PREWARM`** (non-blocking background quad-mask variant prewarming ahead of the first screen-door LOD fade).
 - **Topology-aware core split (`LARP_CORES=split`):** Keeps the game on the CPU's best core complex (largest L3 / 3D V-Cache) and moves NEAT's frame threads, in-world pipeline compiles, storage decompression, and D3D12 `"D3D Background Thread"` workers onto the remaining same-type cores (**−49% hitches/min**, **−56% hitch time/min** vs Whiskey 0.1.1).
 - **Async submit-ahead + Direct GPU-upload heap (`larp-submit-ahead`, `LARP_HEAP_DIRECT`):** Hands off command lists and deferred-list translation waits off the game's submitting thread in strict order (**+2% to +5.5%** draw-adjusted fps) and writes the graphics heap straight into VRAM via ReBAR (**−22% to −38%** submit CPU).
 - **Offline shader/pipeline prep & bounded cache storage (`prepare-shaders`, `prepare-pipelines`):** Pre-compiles cached pipelines offline at **512 MiB/worker with a 2 GiB RAM reserve** (up to 24 workers), automatically prunes obsolete shader formats (`VSH5`), stale translator generations, legacy `warm-manifest-v1` files, and orphaned pipeline blobs, enforces **`LARP_CACHE_MAX_GB`** (**12 GiB** default, `0` = unlimited) alongside a 4 GiB free-disk floor with fail-fast errors, and supports opt-in **`LARP_D3D_IMPLICIT_CACHE=0`** (`ID3D12Device9::ShaderCacheControl`) to stop duplicating NEAT pipeline blobs into `%LOCALAPPDATA%\D3DSCache`.
 
-### 4. Launcher, HDR Calibration, Overlays & Verified Updates
-- **Live HDR calibration & 4-tab F10 overlay (`#1287`, `#1538`):** Adds **HDR peak brightness** (`400–4000 nits`), **black level** (`0–100`), **brightness** (`0–100`), and live **HUD paper white** (`80–500 nits`, isolated from DLSS 5 scene exposure) across `settings.ini`, the launcher, and the cleaner 4-tab F10 overlay (**Picture**, **HDR & FX**, **Untested**, **Controls**), plus a one-frame startup HDR black-level refresh (`LARP_HDR_REFRESH=0` to disable) and **Auto Perf Alerts (`F11` dismiss) + live Limiter advisor** in F9/F10 with 180 s VRAM alert cooldowns.
+#### 4. Launcher, HDR Calibration, Overlays & Verified Updates
+- **Live HDR calibration & 4-tab F10 overlay (`#1287`, `#1538`):** Adds **HDR peak brightness** (`400–4000 nits`), **black level** (`0–100`), **brightness** (`0–100`), and live **HUD paper white** (`80–500 nits`, isolated from DLSS 5 scene exposure) across `settings.ini`, the launcher, and the 4-tab F10 overlay (**Picture**, **HDR & FX**, **Untested**, **Controls**), plus a one-frame startup HDR black-level refresh (`LARP_HDR_REFRESH=0` to disable) and **Auto Perf Alerts (`F11` dismiss) + live Limiter advisor** in F9/F10 with 180 s VRAM alert cooldowns.
 - **Exact DXGI crash diagnostics & verified updater:** Logs exact `dxgi_removal_reason=0x…` HRESULTs (`0x887A0001`, `0x887A0005`–`0x887A0007`, `0x887A0020`) in `host.rs` and surfaces them verbatim in the launcher (never misdiagnosing `0xC0000409` fail-fast aborts as VRAM/pagefile exhaustion); updater verifies GitHub HTTPS `SHA256SUMS.txt` with optional RSA publisher signature verification (`3f67dac`).
 - **Separate offline shader & pipeline preparation with Cache Storage controls:** Dedicated **Prepare Shaders** and **Compile Pipelines** actions directly under **Play** on Home with live worker/throttle telemetry, **Settings → Game & Paths → Cache Storage** live breakdown (`Shaders`, `Pipeline Blobs`, `DirectStorage`, `Drive Free`, `D3DSCache`, `DXCache`) + scoped Clear actions, and **Close Launcher on Play** enabled by default to free WebView2 RAM.
 - **Top-level `Quality` tab, Series X presets & real console defaults:** 1-click **Medium**, **High**, and **Ultra** Series X presets, all 81 engine settings with real `Console default (<value>)` readouts (`settings.xml` + auto-captured `console-defaults.ini`), Series S default **Quality** (`2/3` scale) upscaler, opt-in **Rain Fix** (`LARP_RAIN_FIX`), optional **Reflex 2 Frame Warp** (`1.0°–4.0°`, lazy NGX init + pad-span smoothing) with manual 1-click `nvngx_latewarp.dll` download, `Ctrl+K` search, clean PC Setup without overlay nags, atomic antivirus-safe saves, and VI-Ultrawide.
 
 ---
 
-## Quick start
+### Measured results & current status
 
-### Requirements
-- **OS:** Windows 10 or 11 x64 (Windows 11 24H2+ with Resizable BAR recommended for `LARP_HEAP_DIRECT`)
-- **CPU:** x86-64-v3 support
-- **GPU:** NVIDIA GeForce RTX GPU with a compatible driver supporting Direct3D 12, Shader Model 6.6, Resource Binding Tier 3, Wave32, and DXR hardware ray tracing
-- **Runtime:** Microsoft Edge WebView2 (for the launcher)
-
-### First-time setup
-1. Build a portable package via `scripts\build-release.ps1` (see [Build from source](#build-from-source) below; pre-built releases are not yet published from this branch).
-2. Extract `dist\neat-win64.zip` into a writable folder **outside** your game installation. Always keep `neat.exe`, `neat-launcher.exe`, `shader-replace\`, and `shader-replace\raw\` together.
-3. Open `neat-launcher.exe` (**NEAT**), point it at your game folder, and verify data/cache paths in **Settings → Game & Paths**. Existing `%APPDATA%\app.whiskey.launcher` profiles auto-migrate read-only to `%APPDATA%\app.neat.launcher` on first launch (keeping your old folder intact as a backup).
-4. Click **Install Missing** on **Home** (or open **Runtimes**) to install **Direct3D 12 Agility**, **SDL3**, **DLSS**, **DLSS Ray Reconstruction**, and **Intel XeSS 3.0.2** (used by the default XeSS 2× Frame Generation).
-5. Run **Prepare Shaders** on **Home** before your first launch, then click **Play**. After your first session—or after any update or settings change that re-keys pipeline blobs—use **Compile Pipelines** right under **Play** with the game closed to pre-compile recorded pipelines using RAM-scaled workers (512 MiB/worker, up to 24 workers) with live worker telemetry.
-6. In-game hotkeys: **F9** toggles the performance overlay & live Limiter readout, **F10** opens the 4-tab in-game menu (`Picture`, `HDR & FX`, `Untested`, `Controls`), and **F11** dismisses active Perf Alerts.
-
----
-
-## Measured results & current status
-
-All A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, 4K output, DLSS Frame Generation 2×**.
+All NEAT A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 8 cores), RTX 5080 Laptop 16 GB, 16 GB RAM, Series X preset, 4K output, DLSS Frame Generation 2×**.
 
 > **Measurement status:** The CPU/PCIe A/B tables below were captured prior to the VODKA v0.7.3–v0.7.6 merges. Upstream VODKA v0.7.6's PIX prep & frame-pacing overhaul independently measured `−10.8%` median `prep_ms`, `−49%` max `prep_ms`, `−44%` hitches `>= 50 ms`, `−100%` hitches `>= 100 ms`, `−12.7%` fast-drive p99, and `−95 MB` peak VRAM on an RTX 3070 / 6C-12T route. Fresh full-scene in-game A/B timings on NEAT's RTX 5080 Laptop test PC are still pending for the combined VODKA v0.7.6 stack, Sobol16 16-spp raw shadows, the 4 B/tri packed RT normal pool (`u254`), and Ultra GI `wide` / `max` reflection ranges. An earlier raw-sun prototype (before moving-edge multi-spp and post-pass skipping) measured **0.26 ms** vs **0.58–0.63 ms** on the same RTX 5080 Laptop.
 
@@ -112,13 +125,13 @@ All A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 8 cor
 | RT geometric normal pool (`u254`, `9e5ee1a`) | 512 MiB (`36 B/tri`) | 64 MiB (`4 B/tri`) | **9× smaller** *(GPU-verified)* |
 | Offline pipeline verification (`prepare-pipelines`, 99,920 pipelines) | Recompile on boot | 99,920 / 99,920 matched | **0.9 min** initial / **6 s** warm |
 
-### Where the gap stops
+#### Where the gap stops
 - **60 fps engine ceiling & GPU/main-thread limits:** The game caps itself at 60 fps (so 120 displayed fps requires a steady 60 real fps with 2× frame generation). On the test PC, the GPU was 86–92% busy and the game's main thread saturated one core; neither can be shortened without altering rendering or game code.
-- **First-session driver cache mapping:** Startup NVIDIA DXCache warm-mapping (`a40d8cf8`, ported from VODKA v0.7.6) now pre-maps the driver shader cache at startup and bounds in-world non-cull PSO waits, eliminating the old 4–12 s mid-gameplay lazy DXCache map freeze while keeping startup and culling waits unbounded.
+- **First-session driver cache mapping:** Startup NVIDIA DXCache warm-mapping (`a40d8cf8`, ported from VODKA v0.7.6) pre-maps the driver shader cache at startup and bounds in-world non-cull PSO waits, eliminating the old 4–12 s mid-gameplay lazy DXCache map freeze while keeping startup and culling waits unbounded.
 
 ---
 
-## Reference & advanced configuration
+### Reference & advanced configuration
 
 <details>
 <summary><strong>Environment variables (<code>LARP_*</code>)</strong></summary>
@@ -161,7 +174,7 @@ To compare against upstream behavior on the same binary, set `LARP_CORES=fast`, 
 <details>
 <summary><strong>CPU topology benefit matrix (<code>LARP_CORES=split</code>)</strong></summary>
 
-`LARP_CORES=split` reads the host's CPU topology automatically: the game keeps the best core complex, and Whiskey takes the remaining cores of the same type whenever at least 8 logical processors remain. Frame threads never move to slower E-cores because the game waits on list translators. Async submit-ahead helps any CPU-bound PC regardless of topology.
+`LARP_CORES=split` reads your CPU topology automatically: the game keeps the best core complex, and NEAT takes the remaining cores of the same type whenever at least 8 logical processors remain. Frame threads never move to slower E-cores because the game waits on list translators. Async submit-ahead helps any CPU-bound PC regardless of topology.
 
 | CPU layout | Examples | Game | Layer | Effect |
 | --- | --- | --- | --- | --- |
