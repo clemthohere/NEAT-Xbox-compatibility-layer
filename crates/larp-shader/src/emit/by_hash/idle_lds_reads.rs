@@ -49,10 +49,14 @@
     0x55679a0547649d0b, // CS_Tree_BatchCull
     0x647443e8b7b68415, // CS_GeneratePowerOfTwoMips
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR
+    0xfd8393c7f4e0e3da, // CS_RayPrePass_Opaque
     0x78c04f8d197a2904, // CS_AmbientMapSkyClassified32
     0x7c4002c5baa28f33, // CS_GenerateNonPowerOfTwoAlongYMips
     0x89d08e561897d4e5, // CS_Tree_BatchCull_ImposterOnly
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha
+    0xedb8e66237fc38e6, // CS_RayPrePass_Alpha_SSR
+    0x049459e0c78e0d50, // CS_RayPrePass_Water
+    0x11276d0c8bbe180a, // CS_RayPrePass_Water_SSR
     0xdd411d22d78b3625, // CS_GenerateRayBins
     0xdf3cf10a274e26ca, // CS_Emit_Static_Cylinder
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16

@@ -189,11 +189,20 @@ fn reflection_prepasses_keep_wave_exchange_and_guard_idle_reads() {
     use super::by_hash::Rule;
     let whole: &[(u64, Rule)] = include!("by_hash/whole.rs");
     let idle: &[u64] = include!("by_hash/idle_lds_reads.rs");
-    for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b] {
+    let prepasses = [
+        0xfd83_93c7_f4e0_e3da, // CS_RayPrePass_Opaque
+        0x7168_dd78_1ca7_efb9, // CS_RayPrePass_Opaque_SSR
+        0xd2b1_69b8_2f67_ec5b, // CS_RayPrePass_Alpha
+        0xedb8_e662_37fc_38e6, // CS_RayPrePass_Alpha_SSR
+        0x0494_59e0_c78e_0d50, // CS_RayPrePass_Water
+        0x1127_6d0c_8bbe_180a, // CS_RayPrePass_Water_SSR
+    ];
+    for hash in prepasses {
         let matches: Vec<_> = whole.iter().filter(|e| e.0 == hash).map(|e| e.1).collect();
-        assert_eq!(matches, [Rule::WaveWide]);
+        assert_eq!(matches, [Rule::WaveWide], "{hash:016x}");
+        assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1, "{hash:016x}");
     }
-    for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b, 0x3499_2f2b_65a7_89a5, 0x6735_3810_417f_6c19] {
+    for hash in [0x3499_2f2b_65a7_89a5, 0x6735_3810_417f_6c19] {
         assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1);
     }
 }

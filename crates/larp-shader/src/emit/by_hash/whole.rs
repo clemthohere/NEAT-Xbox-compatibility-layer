@@ -271,11 +271,17 @@
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 
     // VGLALALA/vodka-rdna #39 (c72843e4).
-    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
-    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
-    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
-    // every skip kept and the two host waves exchanging, the squares were gone (frontier
-    // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
-    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
-    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // All six CS_RayPrePass_* reflection ray pre-passes (Opaque, Opaque_SSR, Alpha, Alpha_SSR,
+    // Water, Water_SSR: car paint, storefront glass, water) share the exact same post-loop
+    // 8x8 Wave64 bitmask reduction (dpp + v_permlanex16_b32 + v_readlane_b32 x2 + s_ff1_i32_b64)
+    // and 3 LDS ops. Run stripped on a host of 32-lane waves, their masks came out in stair-step
+    // square blocks in reflections (e.g. storefront glass on reflection_quality=medium using
+    // CS_RayPrePass_Alpha_SSR). Run as the console runs them, every skip kept and the two host
+    // waves exchanging, the squares are gone (frontier 96e6ddc, larp PR #4059).
+    (0xfd83_93c7_f4e0_e3da, Rule::WaveWide), // CS_RayPrePass_Opaque
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide), // CS_RayPrePass_Opaque_SSR
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide), // CS_RayPrePass_Alpha
+    (0xedb8_e662_37fc_38e6, Rule::WaveWide), // CS_RayPrePass_Alpha_SSR
+    (0x0494_59e0_c78e_0d50, Rule::WaveWide), // CS_RayPrePass_Water
+    (0x1127_6d0c_8bbe_180a, Rule::WaveWide), // CS_RayPrePass_Water_SSR
 ]

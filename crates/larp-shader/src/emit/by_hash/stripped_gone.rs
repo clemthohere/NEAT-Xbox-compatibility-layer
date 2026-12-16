@@ -44,7 +44,11 @@
     0xb96880482a17f632, // CS_ProjDecalReduceClassification_Vectorized (without early-outs; 2 branches left out)
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
+    0xedb8e66237fc38e6, // CS_RayPrePass_Alpha_SSR
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
+    0xfd8393c7f4e0e3da, // CS_RayPrePass_Opaque
+    0x049459e0c78e0d50, // CS_RayPrePass_Water
+    0x11276d0c8bbe180a, // CS_RayPrePass_Water_SSR
     // The tiled shadow programs that took lane pairs (`Rule::LanePairs`) before: there each
     // host thread ran two console lanes, and the wave-wide values these programs steer their
     // filtering by ("every lane's three weights are 1.0", "every lane holds the first lane's
