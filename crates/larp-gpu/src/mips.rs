@@ -2580,15 +2580,19 @@ impl Store {
             return;
         };
         let cap = kept_cap();
-        self.limit = if crate::cardmem::under_pressure() && cap.is_none() {
-            0
+        if cap.is_none() && crate::texture_policy::vram() {
+            self.limit = vram_kept_limit(f, self.kept_bytes, self.limit);
         } else {
-            kept_limit(f.target(), cap)
-        };
-        if crate::cardmem::low_reserve() && cap.is_none() {
-            // Only released handles live in this cache. Reduce its retention
-            // gradually without forcing a full eviction on a single frame.
-            self.limit = self.limit.min(self.kept_bytes.saturating_sub(16 << 20).max(32 << 20));
+            self.limit = if crate::cardmem::under_pressure() && cap.is_none() {
+                0
+            } else {
+                kept_limit(f.target(), cap)
+            };
+            if crate::cardmem::low_reserve() && cap.is_none() {
+                // Only released handles live in this cache. Reduce its retention
+                // gradually without forcing a full eviction on a single frame.
+                self.limit = self.limit.min(self.kept_bytes.saturating_sub(16 << 20).max(32 << 20));
+            }
         }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -2657,6 +2661,34 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+/// Kept-mip cache limit under `LARP_TEXTURE_POLICY=vram|full`.
+///
+/// Subtracts `kept` from `f.used` before computing spare budget so an active
+/// VRAM overrun (`f.used > f.budget`) is never masked by saturating `budget - used`
+/// to zero before adding `kept` back. Shrinks immediately to preserve headroom,
+/// while damping small (< 256 MiB) upward chatter once above `base`.
+fn vram_kept_limit(f: crate::cardmem::Figures, kept: u64, previous: u64) -> u64 {
+    if f.budget == 0 {
+        return 0;
+    }
+    let base = kept_limit(f.target(), None);
+    let headroom = crate::texture_policy::headroom(f.budget);
+    let ceiling = crate::texture_policy::kept_ceiling(f.budget, base)
+        .min(f.budget.saturating_sub(headroom));
+    let non_kept = f.used.saturating_sub(kept);
+    let available = f
+        .budget
+        .saturating_sub(non_kept)
+        .saturating_sub(headroom)
+        .saturating_sub(f.reserve());
+    let next = ceiling.min(available);
+    if next > previous && next > base && previous > base && next - previous < 256 << 20 {
+        previous
+    } else {
+        next
+    }
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -4313,8 +4345,45 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use super::{
+        AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim,
+        vram_kept_limit,
+    };
     use crate::cardmem::{Figures, compaction_threshold_for};
+
+    #[test]
+    fn vram_policy_scales_with_budget_handles_overruns_and_damps_growth_only() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let card = |budget, used| Figures { budget, used, system: budget };
+
+        // High-VRAM cards scale up to 3/16 of budget (capped at 4 GiB).
+        assert_eq!(vram_kept_limit(card(16 * GIB, 4 * GIB), 0, 0), 3 * GIB);
+        assert_eq!(vram_kept_limit(card(24 * GIB, 8 * GIB), 0, 0), 4 * GIB);
+
+        // 8 GiB cards stay at the baseline kept_limit cap.
+        let small = card(8 * GIB, 2 * GIB);
+        assert_eq!(vram_kept_limit(small, 0, 0), kept_limit(small.target(), None));
+
+        // Crowded 16 GiB card (13 GiB non-kept + 2 GiB kept) retains 1 GiB after 1 GiB headroom + 1 GiB reserve.
+        assert_eq!(vram_kept_limit(card(16 * GIB, 15 * GIB), 2 * GIB, 2 * GIB), GIB);
+
+        // Active VRAM overruns (used > budget) must NOT be masked by clamping budget - used to 0.
+        assert_eq!(vram_kept_limit(card(16 * GIB, 17 * GIB), 3 * GIB, 3 * GIB), 0);
+        assert_eq!(vram_kept_limit(card(16 * GIB, 16 * GIB + 512 * MIB), 3 * GIB, 3 * GIB), 512 * MIB);
+
+        // Hysteresis damps < 256 MiB upward chatter above base, but shrinks immediately on pressure.
+        let prev = 2 * GIB;
+        let grow_small = card(16 * GIB, 13 * GIB + 924 * MIB); // non_kept = 12 GiB - 100 MiB -> available = 2 GiB + 100 MiB
+        assert_eq!(vram_kept_limit(grow_small, 2 * GIB, prev), prev);
+        let grow_large = card(16 * GIB, 13 * GIB + 700 * MIB); // non_kept = 12 GiB - 324 MiB -> available = 2 GiB + 324 MiB
+        assert_eq!(vram_kept_limit(grow_large, 2 * GIB, prev), 2 * GIB + 324 * MIB);
+        let shrink_small = card(16 * GIB, 14 * GIB + 100 * MIB); // non_kept = 12 GiB + 100 MiB -> available = 2 GiB - 100 MiB
+        assert_eq!(vram_kept_limit(shrink_small, 2 * GIB, prev), 2 * GIB - 100 * MIB);
+
+        // Zero budget keeps nothing.
+        assert_eq!(vram_kept_limit(card(0, 0), 0, GIB), 0);
+    }
 
     #[test]
     fn contended_trim_leaves_the_frame_available_for_a_split_submission() {

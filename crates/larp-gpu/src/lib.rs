@@ -131,6 +131,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+pub mod texture_policy;
 mod sustained;
 mod resident_words;
 #[cfg(feature = "diagnostics")]

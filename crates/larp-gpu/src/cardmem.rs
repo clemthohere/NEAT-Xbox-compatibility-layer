@@ -449,10 +449,13 @@ struct BudgetWindow {
     at_budget: u64,
     min_headroom_mb: Option<i64>,
     refused: u64,
+    /// The most the card used in a sample of the window (`peak_card_mb`).
+    peak_used: u64,
 }
 
 impl BudgetWindow {
-    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, min_headroom_mb: None, refused: 0 };
+    const EMPTY: Self =
+        Self { samples: 0, over_target: 0, at_budget: 0, min_headroom_mb: None, refused: 0, peak_used: 0 };
 
     fn observe(&mut self, frame: u64, card: Option<Figures>, refused: u64) -> Option<(Figures, Self)> {
         // Count all pool refusals, including ones the elastic budget can absorb.
@@ -466,6 +469,7 @@ impl BudgetWindow {
         // rounding down to MiB so even a one-byte overrun stays negative.
         let room = ((i128::from(f.budget) - i128::from(f.used)) >> 20) as i64;
         self.min_headroom_mb = Some(self.min_headroom_mb.map_or(room, |min| min.min(room)));
+        self.peak_used = self.peak_used.max(f.used);
         frame.is_multiple_of(SUMMARY_FRAMES).then(|| (f, std::mem::replace(self, Self::EMPTY)))
     }
 }
@@ -605,6 +609,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
         card_mb = mb(f.used),
+        peak_card_mb = mb(interval.peak_used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
         budget_samples = interval.samples,
@@ -886,9 +891,10 @@ mod tests {
         assert_eq!(last.used, f.target());
         assert_eq!(report.min_headroom_mb, Some(-1));
         assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (4, 3, 2, 7));
+        assert_eq!(report.peak_used, 7 * GIB - (16 << 20));
         assert_eq!(window, BudgetWindow::EMPTY);
         let (_, next) = window.observe(2 * SUMMARY_FRAMES, Some(f), 0).unwrap();
-        assert_eq!((next.samples, next.min_headroom_mb, next.refused), (1, Some(16), 0));
+        assert_eq!((next.samples, next.min_headroom_mb, next.refused, next.peak_used), (1, Some(16), 0, f.used));
     }
 
     #[test]
@@ -900,6 +906,7 @@ mod tests {
         assert!(window.observe(2 * SUMMARY_FRAMES, Some(Figures { budget: 0, ..f }), 3).is_none());
         let (_, report) = window.observe(3 * SUMMARY_FRAMES, Some(Figures { used: 0, ..f }), 0).unwrap();
         assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (2, 1, 1, 15));
+        assert_eq!(report.peak_used, 7 * GIB + 1, "a skipped sample does not reset the peak");
         assert_eq!(report.min_headroom_mb, Some(-1));
     }
 
