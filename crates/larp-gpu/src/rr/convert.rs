@@ -13,9 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Map, Normals, Roughness, Specular};
-use crate::barriers::{
-    ACCESS_SHADER_RESOURCE, LAYOUT_UNDEFINED, Texture, around, holds, record_textures, srv_to_uav_around,
-};
+use crate::barriers::{Texture, record_textures, srv_to_uav_around};
 use crate::host::HostList;
 
 pub(super) const NOV: f32 = 0.5;
@@ -235,42 +233,6 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
 pub(super) struct Input<'a> {
     pub texture: &'a ID3D12Resource,
     pub view_format: u32,
-    /// Current host layout of subresource 0 for title-managed textures (`None` for layer-owned).
-    pub layout: Option<u32>,
-}
-
-/// Classifies a title-managed input texture's current host layout (`None` when
-/// layer-owned): `Err(())` when `LAYOUT_UNDEFINED` (cannot safely sample),
-/// `Ok(Some(layout))` when a temporary transition to/from `LAYOUT_SHADER_RESOURCE`
-/// is required, and `Ok(None)` when `layout` already permits shader reads.
-fn input_bracket_layout(layout: Option<u32>) -> Result<Option<u32>, ()> {
-    let Some(layout) = layout else {
-        return Ok(None);
-    };
-    if layout == LAYOUT_UNDEFINED {
-        return Err(());
-    }
-    if holds(layout, ACCESS_SHADER_RESOURCE) {
-        Ok(None)
-    } else {
-        Ok(Some(layout))
-    }
-}
-
-/// Deduplicates `(resource_key, layout)` pairs that require temporary SRV
-/// bracketing (e.g. when normals and gloss share one G-buffer slot).
-fn unique_input_brackets<K: Copy + PartialEq>(
-    entries: impl IntoIterator<Item = (K, Option<u32>)>,
-) -> Result<SmallVec<[(K, u32); 5]>, ()> {
-    let mut brackets: SmallVec<[(K, u32); 5]> = SmallVec::new();
-    for (key, layout) in entries {
-        if let Some(layout) = input_bracket_layout(layout)?
-            && !brackets.iter().any(|(seen, _)| *seen == key)
-        {
-            brackets.push((key, layout));
-        }
-    }
-    Ok(brackets)
 }
 
 pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
@@ -594,52 +556,28 @@ pub(super) fn record(
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<(&ID3D12Resource, Option<u32>)>,
+    hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
-    // Validate input layouts before allocating or mutating state; drop an
-    // optional hit distance in UNDEFINED rather than failing the whole frame.
-    let hit = match hit {
-        Some((tex, layout)) => match input_bracket_layout(layout) {
-            Ok(_) => Some((tex, layout)),
-            Err(()) => None,
-        },
-        None => None,
-    };
-    let hit_tex = hit.map(|(t, _)| t);
-    let input_brackets = unique_input_brackets(
-        inputs
-            .iter()
-            .map(|i| (i.texture, i.layout))
-            .chain(hit),
-    )
-    .map_err(|()| "G-buffer input texture is in LAYOUT_UNDEFINED".to_owned())?;
-
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit_tex.is_some(), color.is_some()])?;
+    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit_tex, color, &present);
-    let words = constants(render, view, hit_tex.is_some(), color.is_some());
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
+    let words = constants(render, view, hit.is_some(), color.is_some());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
     list.keep(&heap);
 
-    let (mut to_before, mut to_after) = barriers_for(&present);
-    for (tex, layout) in input_brackets {
-        let [to_srv, back] = around(tex, [0, 0, 0, 0, 0, 0], layout, ACCESS_SHADER_RESOURCE);
-        to_before.push(to_srv);
-        to_after.push(back);
-    }
-    list.flush_pending_barriers();
+    let (to_uav, to_srv) = barriers_for(&present);
     list.note_gpu_work();
-    record_textures(&list.list, &to_before);
+    record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -649,7 +587,7 @@ pub(super) fn record(
         list.list.SetComputeRootDescriptorTable(1, table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
-    record_textures(&list.list, &to_after);
+    record_textures(&list.list, &to_srv);
     Ok(outputs)
 }
 
@@ -800,7 +738,7 @@ mod tests {
         let host = crate::host::host().unwrap();
         let size = [64, 32];
         let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
-        let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0, layout: None });
+        let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
         let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
@@ -884,29 +822,5 @@ mod tests {
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("plain RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
-    }
-
-    #[test]
-    fn input_layout_classification_rejects_undefined_and_deduplicates_brackets() {
-        use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS};
-        assert_eq!(input_bracket_layout(None), Ok(None));
-        assert_eq!(input_bracket_layout(Some(LAYOUT_COMMON)), Ok(None));
-        assert_eq!(input_bracket_layout(Some(6)), Ok(None)); // LAYOUT_SHADER_RESOURCE
-        assert_eq!(input_bracket_layout(Some(2)), Ok(Some(2))); // LAYOUT_RENDER_TARGET
-        assert_eq!(input_bracket_layout(Some(LAYOUT_UNORDERED_ACCESS)), Ok(Some(LAYOUT_UNORDERED_ACCESS)));
-        assert_eq!(input_bracket_layout(Some(LAYOUT_UNDEFINED)), Err(()));
-
-        // Shared normals/roughness slot (key 1) must produce only one bracket transition.
-        let brackets = unique_input_brackets([
-            (0usize, Some(LAYOUT_COMMON)),
-            (1, Some(2)),
-            (1, Some(2)),
-            (2, Some(LAYOUT_UNORDERED_ACCESS)),
-        ])
-        .unwrap();
-        assert_eq!(brackets.as_slice(), &[(1, 2), (2, LAYOUT_UNORDERED_ACCESS)]);
-
-        // Any UNDEFINED input rejects the batch cleanly.
-        assert!(unique_input_brackets([(0usize, Some(LAYOUT_COMMON)), (1, Some(LAYOUT_UNDEFINED))]).is_err());
     }
 }
