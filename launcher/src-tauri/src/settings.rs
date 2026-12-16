@@ -115,7 +115,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
-    if value.eq_ignore_ascii_case(DEFAULT) {
+    if def.is_default_value(value) {
         return Some(DEFAULT);
     }
     def.choices
@@ -444,7 +444,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             }
         } else if def.at_launch()
             || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
+            || def.is_default_value(value)
         {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);

@@ -73,9 +73,9 @@ pub const XESS: u32 = 3;
 const DEFAULT: u32 = u32::MAX;
 
 /// What is asked for: the upscaler, and the render size as a part of the
-/// output size (an `f32`'s bits).
+/// output size (an `f32`'s bits, or DEFAULT to follow the console).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(DEFAULT);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -172,6 +172,14 @@ pub fn native_available() -> bool {
 const NATIVE: f32 = 0.98;
 const QUALITY: f32 = 2.0 / 3.0;
 
+/// The host upscaler's Auto choice, shared with the F10 value label.
+pub const fn default_scale(console: Console) -> f32 {
+    match console {
+        Console::SeriesS => QUALITY,
+        Console::SeriesX => 0.5,
+    }
+}
+
 fn resolved_scale(scale: f32, console: Console, upscaler: u32, output: Option<(u32, u32)>) -> f32 {
     if console == Console::SeriesS && scale >= NATIVE && (scale != 1.0 || !native_allowed(console, upscaler, output)) {
         return QUALITY;
@@ -179,17 +187,26 @@ fn resolved_scale(scale: f32, console: Console, upscaler: u32, output: Option<(u
     scale
 }
 
-fn asked_for() -> u64 {
-    let upscaler = asked_upscaler();
-    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
-    let scale = resolved_scale(scale, crate::console::current(), upscaler, BUDGETED_OUTPUT.get().copied());
+fn request_for(console: Console, upscaler: u32, requested: u32, output: Option<(u32, u32)>) -> u64 {
+    // No host scale applies to TAAU. Changing a dormant preference must
+    // not trigger a frame reset while the title handles upscaling.
+    if upscaler == OWN {
+        return 0;
+    }
+    let scale = if requested == DEFAULT { default_scale(console) } else { f32::from_bits(requested) };
+    let scale = resolved_scale(scale, console, upscaler, output);
     u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
 }
 
+fn asked_for() -> u64 {
+    request_for(crate::console::current(), asked_upscaler(), ASKED_SCALE.load(Relaxed), BUDGETED_OUTPUT.get().copied())
+}
+
 fn native_fallback(taken: u64) -> bool {
+    let requested = ASKED_SCALE.load(Relaxed);
     crate::console::current() == Console::SeriesS
         && upscaler_of(taken) != OWN
-        && f32::from_bits(ASKED_SCALE.load(Relaxed)) >= NATIVE
+        && requested != DEFAULT && f32::from_bits(requested) >= NATIVE
         && f32::from_bits(taken as u32) == QUALITY
 }
 
@@ -211,9 +228,9 @@ pub fn missing(upscaler: u32, why: &str) {
 
 /// Asks for a render size of `scale` of the output size (see
 /// [`render_size`]); from any thread, taken at the title's frame
-/// reset.
-pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+/// reset. None follows the console, including after an F10 reset.
+pub fn ask_scale(scale: Option<f64>) {
+    ASKED_SCALE.store(scale.map_or(DEFAULT, |value| (value as f32).to_bits()), Relaxed);
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -357,7 +374,7 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    upscaler_of(taken()) != OWN
+    NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
 /// Ask the title for the active image size before it builds its render targets.
@@ -2366,6 +2383,68 @@ mod tests {
                 if sr_ready { expected.push(Sr); }
                 expected.push(Barrier(0x40, before));
                 assert_eq!(trace.into_inner(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_follows_the_profile_and_explicit_scales_survive_switches() {
+        use super::{ASKED_SCALE, DEFAULT, Relaxed, TAKEN, ask_scale, render_size, request_for, upscaler_of};
+        // Keep the process-wide console, live selection and mip bias private.
+        const CHILD: &str = "LARP_TEST_UPSCALER_PROFILES";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert_eq!(ASKED_SCALE.load(Relaxed), DEFAULT);
+        for backend in [DLSS, FSR, XESS] {
+            for console in [Console::SeriesX, Console::SeriesS, Console::SeriesX] {
+                crate::console::set(console);
+                let series_s = console == Console::SeriesS;
+                // Supply an available backend without loading a vendor runtime.
+                let take = || {
+                    let selection = request_for(console, backend, ASKED_SCALE.load(Relaxed), Some((1920, 1080)));
+                    assert_eq!(upscaler_of(selection), backend);
+                    TAKEN.store(selection, Relaxed);
+                    f32::from_bits(selection as u32)
+                };
+                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                let (w, h, expected) = if series_s {
+                    (1920, 1080, (1280, 720))
+                } else {
+                    (3840, 2160, (1920, 1088))
+                };
+                assert_eq!(render_size(w, h), expected);
+                for explicit in [0.77, 2.0 / 3.0, 0.58, 1.0 / 3.0, 0.5] {
+                    ask_scale(Some(explicit));
+                    assert_eq!(take(), explicit as f32);
+                }
+                assert_eq!(render_size(1920, 1080), (960, 544));
+                assert_eq!(render_size(3440, 1440), (1728, 720));
+                if backend == DLSS {
+                    ask_scale(Some(1.0));
+                    assert_eq!(take(), 1.0);
+                }
+                ask_scale(None);
+                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                assert_eq!(render_size(w, h), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn taau_ignores_host_modes_even_across_profile_changes() {
+        let own = super::request_for(Console::SeriesX, OWN, super::DEFAULT, None);
+        assert_eq!(super::upscaler_of(own), OWN);
+        assert_eq!(super::dlss_mip_scale(own, None), None);
+        for console in [Console::SeriesS, Console::SeriesX] {
+            for bits in [super::DEFAULT, QUALITY.to_bits(), 0.5_f32.to_bits(), 1.0_f32.to_bits()] {
+                assert_eq!(super::request_for(console, OWN, bits, Some((1920, 1080))), own);
             }
         }
     }

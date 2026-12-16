@@ -417,6 +417,10 @@ export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
   'hdr',
+  'hdr_peak_brightness',
+  'hdr_black_level',
+  'hdr_brightness',
+  'hdr_paper_white',
   'resolution',
   'ultrawide',
   'allowTearing',
@@ -426,6 +430,7 @@ export const graphicsTabFields: string[] = [
   'giUltraRange',
   'gamma',
   'perfOverlay',
+  'perf_alerts',
 ]
 
 /** DualSense options shown on the Controls page. */
@@ -488,6 +493,11 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
+  hdr_peak_brightness: 'Peak brightness of your HDR display in nits (400–4000).',
+  hdr_black_level: 'HDR black floor (0–100). Lower gives deeper blacks; raise if shadows lose detail.',
+  hdr_brightness: 'Overall HDR picture brightness (0–100).',
+  hdr_paper_white: 'HUD, menu, and overlay brightness in HDR (80–500 nits).',
+  perf_alerts: 'Auto shows sustained performance/VRAM alerts in-game (F11 to dismiss).',
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with NVIDIA DLSS or Intel XeSS.',
@@ -530,6 +540,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   hdr: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+  ],
+  perf_alerts: [
+    { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'always', label: 'Always' },
+    { value: 'off', label: 'Off' },
   ],
   frame_rate: [
     { value: '20', label: '20' },

@@ -477,10 +477,13 @@ mod sampler {
         if work.output == Some(output) {
             return work.drawn.clone();
         }
-        work.output = Some(output);
-        let previous = work.drawn.take();
+        let previous_output = work.output.replace(output);
         work.changed = true;
         WAKE.notify_one();
+        if previous_output.is_some_and(|old| old.only_white_changed(output)) {
+            return work.drawn.clone();
+        }
+        let previous = work.drawn.take();
         drop(work);
         drop(previous);
         None
