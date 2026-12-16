@@ -242,24 +242,38 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
 // Adapted from mattebad/larp 2f595611 + 190a2c28 (issue 1816).
 
-/// Whether a title texture entry with `flags`, prior layout `before`, and
-/// post layout `after` hands shaders a texture they may read where they
-/// have not written it: a discard or `LAYOUT_UNDEFINED` transition into
-/// unordered access (generic or queue-specific; a depth texture's unordered
-/// access is mapped to `LAYOUT_COMMON` by [`side`]).
-fn discards_to_shaders(flags: u32, before: u32, after: u32) -> bool {
-    (flags & BARRIER_FLAG_DISCARD != 0 || before == LAYOUT_UNDEFINED)
-        && matches!(after, LAYOUT_UNORDERED_ACCESS | 20 | 26)
+/// Whether a title texture entry with `flags` that leaves the texture in
+/// host layout `after` hands shaders a texture they may read where they
+/// have not written it: an explicit discard into unordered access (generic or
+/// queue-specific; a depth texture's unordered access is mapped to
+/// `LAYOUT_COMMON` by [`side`]).
+fn discards_to_shaders(flags: u32, after: u32) -> bool {
+    flags & BARRIER_FLAG_DISCARD != 0 && matches!(after, LAYOUT_UNORDERED_ACCESS | 20 | 26)
 }
 
 impl Texture {
     /// Splits the barrier in two around a copy into the texture: this one
     /// now ends where a copy writes it (a discard stays with it), the one
     /// returned goes on from there to where this one ended.
-    fn around_copy(&mut self) -> Texture {
+    ///
+    /// When the title's discard barrier carried `SYNC_NONE` or
+    /// `ACCESS_NO_ACCESS` on the `after` side, `behind` upgrades it to wait
+    /// for `SYNC_COPY` before subsequent UAV shading so `list.zero`
+    /// (`CopyTextureRegion`) can never race concurrently with shader writes.
+    fn around_copy(&mut self, compute: bool) -> Texture {
+        let after_sync = if self.sync[1] == SYNC_NONE {
+            if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING }
+        } else {
+            self.sync[1]
+        };
+        let after_access = if self.access[1] == ACCESS_NO_ACCESS {
+            ACCESS_UNORDERED_ACCESS
+        } else {
+            self.access[1]
+        };
         let behind = Texture {
-            sync: [SYNC_COPY, self.sync[1]],
-            access: [ACCESS_COPY_DEST, self.access[1]],
+            sync: [SYNC_COPY, after_sync],
+            access: [ACCESS_COPY_DEST, after_access],
             layout: [LAYOUT_COPY_DEST, self.layout[1]],
             flags: 0,
             ..*self
@@ -1236,7 +1250,7 @@ impl Read {
         // Only a single colour subresource. Never split a D3D12 split
         // barrier, or a barrier not actually issued with DISCARD.
         if self.copies.get(at).is_some_and(|c| c.shore_target)
-            && discards_to_shaders(r.flags, before.0, after.0)
+            && discards_to_shaders(r.flags, after.0)
             && !r.sync.contains(&SYNC_SPLIT)
             && (r.sub == WHOLE || r.sub[0] == 0 && (r.sub[1] == 0 || (r.sub[2] == 0 && r.sub[4] == 0)))
         {
@@ -2116,7 +2130,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 // was told above.)
                 read.behind.clear();
                 for &at in &read.zeroes {
-                    let behind = read.textures[at].around_copy();
+                    let behind = read.textures[at].around_copy(list.compute);
                     read.behind.push(behind);
                 }
                 record(&list.list7, &read.kept, &read.textures);
@@ -2881,16 +2895,15 @@ mod tests {
     #[test]
     fn only_a_discard_into_unordered_access_is_given_zeros() {
         for uav in [LAYOUT_UNORDERED_ACCESS, 20, 26] {
-            assert!(discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_COMMON, uav));
-            // Leaving LAYOUT_UNDEFINED also discards prior contents even without BARRIER_FLAG_DISCARD.
-            assert!(discards_to_shaders(0, LAYOUT_UNDEFINED, uav));
-            // Without discard or UNDEFINED, the texture keeps what it holds.
-            assert!(!discards_to_shaders(0, LAYOUT_COMMON, uav));
+            assert!(discards_to_shaders(BARRIER_FLAG_DISCARD, uav));
+            // Without BARRIER_FLAG_DISCARD the texture keeps what it holds (and avoids
+            // zero-filling pooled reflection UAVs on layout-only UNDEFINED transitions).
+            assert!(!discards_to_shaders(0, uav));
         }
-        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_COMMON, LAYOUT_RENDER_TARGET));
-        assert!(!discards_to_shaders(0, LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET));
+        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_RENDER_TARGET));
+        assert!(!discards_to_shaders(0, LAYOUT_RENDER_TARGET));
         // (A depth texture's unordered access on the host.)
-        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_UNDEFINED, LAYOUT_COMMON));
+        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_COMMON));
     }
 
     #[test]
@@ -2904,7 +2917,7 @@ mod tests {
             flags: BARRIER_FLAG_DISCARD,
         };
         let mut first = title;
-        let behind = first.around_copy();
+        let behind = first.around_copy(false);
         // The discard leaves UNDEFINED once; the zeros copied between the
         // halves are not discarded by the second.
         assert_eq!(
@@ -2921,6 +2934,27 @@ mod tests {
             )
         );
         assert_eq!((first.sub, behind.sub), (title.sub, title.sub));
+    }
+
+    #[test]
+    fn around_copy_synchronizes_copy_dest_before_uav_shading() {
+        let base = Texture {
+            sync: [SYNC_NONE, SYNC_NONE],
+            access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: BARRIER_FLAG_DISCARD,
+        };
+        let mut direct = base;
+        let behind_direct = direct.around_copy(false);
+        assert_eq!(behind_direct.sync, [SYNC_COPY, SYNC_ALL_SHADING]);
+        assert_eq!(behind_direct.access, [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]);
+
+        let mut compute = base;
+        let behind_compute = compute.around_copy(true);
+        assert_eq!(behind_compute.sync, [SYNC_COPY, SYNC_COMPUTE_SHADING]);
+        assert_eq!(behind_compute.access, [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]);
     }
 
     #[test]
