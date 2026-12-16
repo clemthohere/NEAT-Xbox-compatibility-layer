@@ -1929,7 +1929,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
-            text.push_str(&format!("; device removed: {e}"));
+            // Preserve the original HRESULT even on a localized driver or
+            // when the process exits with a different wrapper status.
+            text.push_str(&format!("; device removed: {e}; dxgi_removal_reason={:#010x}", e.code().0 as u32));
             log_removal_context();
         }
         match host.log_messages() {

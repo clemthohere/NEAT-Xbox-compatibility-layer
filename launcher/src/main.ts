@@ -416,8 +416,8 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
 
 function refineFailureNotice(raw: string): { text: string; actions: NoticeAction[] } {
   const isPagefileOom = /os error 1455|virtual memory \/ pagefile|paging file is too small/i.test(raw)
-  const isGpuReset = /0x887a000[567]|gpu driver reset|device removed/i.test(raw)
-  const isVramOrOom = !isPagefileOom && /0xc0000409|out of vram/i.test(raw)
+  const isGpuReset = /0x887a000[1567]|0x887a0020|gpu driver reset|device removed|dxgi_error_device_|dxgi_error_driver_internal_error|dxgi_error_invalid_call/i.test(raw)
+  const isVramOrOom = !isPagefileOom && /out of vram/i.test(raw)
   const missingFixes = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
 
@@ -449,17 +449,18 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
     }
   }
 
-  if (isGpuReset || isVramOrOom) {
-    const code = /0x887a0006/i.test(raw)
-      ? '0x887A0006'
-      : /0x887a0007/i.test(raw)
-        ? '0x887A0007'
-        : isVramOrOom
-          ? '0xC0000409'
-          : '0x887A0005'
-    const prefix = isVramOrOom
-      ? `Out of VRAM / memory (${code})`
-      : `GPU Driver Reset / Device Removed (${code})`
+  if (isGpuReset || /0xc0000409/i.test(raw)) {
+    // Never infer a removal HRESULT or replace a fail-fast abort with VRAM advice.
+    return {
+      text: raw,
+      actions: [
+        { label: 'Open Logs Folder', action: 'open-logs', primary: true },
+        { label: 'Open Graphics Settings', action: 'notice-open-graphics' },
+      ],
+    }
+  }
+  if (isVramOrOom) {
+    const prefix = 'Out of video memory'
 
     if (missingFixes.length > 0) {
       const names = missingFixes.map(c => c.title).join(', ')
