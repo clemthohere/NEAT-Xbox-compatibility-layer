@@ -379,11 +379,12 @@ bool sun_on_layer(SunView v, uint flags, uint2 pixel, float depth)
 
 // A pixel's surface. `flags` is the tile's word of the list, `layer` as sun_on_layer() says.
 // Returns true if the pixel is strictly back-facing opaque (`away = true`, no ray needed).
-bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool layer, out SunPixel s, out bool movable, out bool glossy)
+bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool layer, out SunPixel s, out bool movable, out bool glossy, out bool skin)
 {
     s = (SunPixel)0;
     movable = false;
     glossy = false;
+    skin = false;
 
     Texture2D<float4> normal_tex = ResourceDescriptorHeap[v.normal_slot];
     float4 norm_raw = normal_tex.Load(int3(pixel, 0));
@@ -391,11 +392,12 @@ bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool laye
     float3 normal = sun_octahedral(norm_raw.yzw);
     Texture2D<float4> kind_tex = ResourceDescriptorHeap[v.kind_slot];
     uint kind = 31u & uint(255.0f * kind_tex.Load(int3(pixel, 0)).w);
+    skin = (kind == 19u) || (kind == 20u);
     bool has_thin_back = (((0x101c18fcu >> kind) & 1u) != 0u) || (kind == 27u);
 
     Texture2D<float4> stencil_tex = ResourceDescriptorHeap[v.stencil_slot];
     uint stencil = asuint(stencil_tex.Load(int3(pixel, 0)).y);
-    movable = ((stencil & 3u) == 1u) || ((stencil & 7u) == 2u) || ((stencil & 8u) != 0u) || ((stencil & 64u) != 0u);
+    movable = ((stencil & 3u) == 1u) || ((stencil & 7u) == 2u) || ((stencil & 8u) != 0u) || ((stencil & 64u) != 0u) || skin;
 
 #if SUN_AWAY_ALONE
     // Strictly back-facing opaque pixels have N.L < -max_disc across the entire sun disc and back == 0:
@@ -539,12 +541,31 @@ struct SunRay
     float facing;  // the cosine between the direction and the surface's normal
 };
 
-SunRay sun_aim(SunView v, SunPixel s, uint slice, uint2 shift)
+// Load one 128x128x8 STBN slice per pixel per frame so Cranley-Patterson shifted Sobol
+// preserves both 2D spatial blue noise (canceled cleanly by pre-RR SSSS on skin) and
+// 8-frame inter-frame temporal STBN anti-correlation.
+float3 sun_noise(SunView v, uint2 pixel, uint slice, uint2 shift)
 {
-    uint2 q = (s.pixel + shift) & 127u;
+    uint2 q = (pixel + shift) & 127u;
     Buffer<float4> texels = ResourceDescriptorHeap[v.noise_slot];
     uint noise = asuint(texels.Load((slice << 14u) | (q.y << 7u) | q.x).x);
-    float3 u = 0.00390625f * (0.5f + float3(noise & 255u, (noise >> 8u) & 255u, (noise >> 16u) & 255u));
+    return 0.00390625f * (0.5f + float3(noise & 255u, (noise >> 8u) & 255u, (noise >> 16u) & 255u));
+}
+
+SunRay sun_aim(SunView v, SunPixel s, float3 base_u, uint r_idx)
+{
+    // Exact 16-point 2D Sobol (0,4,2)-net scaled by 1/16: every power-of-2 prefix
+    // (1, 2, 4, 8, 16) is an unbiased stratified (0,m,2)-net on the sun disc.
+    // Because base_u is an odd half-integer / 256 and sob * 0.0625 is an even multiple / 256,
+    // u.xy can never equal 0.5 (so `a` and `b` below are guaranteed non-zero).
+    static const uint2 SOBOL16[16] = {
+        uint2( 0u,  0u), uint2( 8u,  8u), uint2( 4u, 12u), uint2(12u,  4u),
+        uint2( 2u, 10u), uint2(10u,  2u), uint2( 6u,  6u), uint2(14u, 14u),
+        uint2( 1u, 15u), uint2( 9u,  7u), uint2( 5u,  3u), uint2(13u, 11u),
+        uint2( 3u,  5u), uint2(11u, 13u), uint2( 7u,  9u), uint2(15u,  1u)
+    };
+    uint2 sob = SOBOL16[r_idx & 15u];
+    float3 u = frac(base_u + float3(float(sob.x), float(sob.y), float(sob.x)) * 0.0625f);
 
     // The square to the disc, ring by ring, and the disc to a direction.
     float a = u.x * 2.0f - 1.0f;
@@ -575,7 +596,8 @@ SunRay sun_aim(SunView v, SunPixel s, uint slice, uint2 shift)
             if (s.curve != 0u)
             {
                 float3 k = asfloat(sun_load4(sun_slot(v.title, 640u), s.curve * 48u + 36u)).xyz;
-                depth = exp2(k.x * log2(1.0f - s.back)) * (k.z - k.y) + k.y;
+                float rem = saturate(1.0f - s.back);
+                depth = ((rem > 0.0f) ? exp2(k.x * log2(rem)) : 0.0f) * (k.z - k.y) + k.y;
             }
             r.origin = s.pos - s.normal * depth;
         }

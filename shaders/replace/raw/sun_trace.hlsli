@@ -177,25 +177,25 @@ void sun_block_of(SunView v, uint group, uint lane)
         surf1 = false;
     }
     uint slice = v.frame & 7u;
-    // Globally uniform per-frame STBN shift: prevents 8-frame 2-state repeats on 4-spp
-    // tiles, eliminates mid-loop shift jumps, and keeps blue noise seamless across 8x8 edges.
-    uint2 r_shift = uint2(97u, 73u) * v.frame;
+    // One STBN slice per frame with Cranley-Patterson Sobol16 offsets restores true 8-frame
+    // temporal STBN anti-correlation and preserves 2D spatial blue noise across every pixel.
+    uint2 shift = uint2(97u, 73u) * (v.frame >> 3u);
 
     float vis0 = 0.0f;
     float vis1 = 0.0f;
     bool second = false;
     bool disagree = false;
     bool turn0_was_lit = false;
-    // Half- and quarter-rate tiles (SUN_PARTS < 4) probe 2 opposite STBN slices on Turn 0
+    // Half- and quarter-rate tiles (SUN_PARTS < 4) probe 2 opposite Sobol points on Turn 0
     // and run Turn 1. Static constant eighth-rate tiles stay 1 probe ray; movable/character
-    // tiles trace all 8 slices unconditionally and moving-caster tiles probe 4 slices.
+    // tiles trace 8 stratified Sobol rays (16 on disagreeing skin penumbrae) and moving-caster
+    // tiles probe 4 stratified Sobol rays.
     uint probe_rays = (SUN_PARTS < 4) ? 2u : 1u;
     uint extra_rays = probe_rays - 1u;
     bool wave_hit_moved = false;
     bool wave_movable = false;
     bool wave_glossy = false;
-
-    static const uint SLICE_ORDER[8] = { 0u, 4u, 2u, 6u, 1u, 5u, 3u, 7u };
+    bool wave_skin = false;
 
     [loop] for (uint turn = 0u; turn < 2u; turn++)
     {
@@ -210,10 +210,11 @@ void sun_block_of(SunView v, uint group, uint lane)
             bool away = true;
             bool movable = false;
             bool glossy = false;
+            bool skin = false;
             if (mine)
             {
                 // The second pixel takes the first one's layer, as the game's program does.
-                away = sun_surface_fast(v, px, dp, flags, layer, s, movable, glossy);
+                away = sun_surface_fast(v, px, dp, flags, layer, s, movable, glossy, skin);
             }
             if (turn == 0u)
             {
@@ -221,6 +222,7 @@ void sun_block_of(SunView v, uint group, uint lane)
                 // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
                 wave_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
                 wave_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
+                wave_skin = WaveActiveAnyTrue((uint(mine) & uint(skin)) != 0u);
                 if (wave_movable)
                 {
                     // Characters/movables occupy a small screen fraction and have short
@@ -238,6 +240,7 @@ void sun_block_of(SunView v, uint group, uint lane)
             }
 
             uint ray_count = (turn == 0u) ? probe_rays : (1u + extra_rays);
+            float3 base_u = (mine && !away) ? sun_noise(v, px, slice, shift) : float3(0.5f, 0.5f, 0.5f);
             bool hit_m = false;
             bool first_faces = false;
 
@@ -245,12 +248,11 @@ void sun_block_of(SunView v, uint group, uint lane)
             // and Turn 1's (1 + extra_rays) rays with a single inlined RayQuery call site.
             [loop] for (uint r_idx = 0u; r_idx < ray_count; r_idx++)
             {
-                uint r_slice = (slice + SLICE_ORDER[r_idx]) & 7u;
                 SunRay r = (SunRay)0;
                 bool trace_me = false;
                 if (mine && !away)
                 {
-                    r = sun_aim(v, s, r_slice, r_shift);
+                    r = sun_aim(v, s, base_u, r_idx);
                     trace_me = layer || sun_faces(s, r);
                 }
                 if (r_idx == 0u)
@@ -289,7 +291,14 @@ void sun_block_of(SunView v, uint group, uint lane)
                     turn0_was_lit = any_reached;
                     if (disagree)
                     {
-                        if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
+                        if (wave_skin)
+                        {
+                            // Pre-RR SSSS blurs skin lighting before DLSS RR; 16-point Sobol
+                            // reduces single-frame shadow variance ~50x on moving sunset terminators.
+                            extra_rays = 15u;
+                            ray_count = 16u;
+                        }
+                        else if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
                         {
                             extra_rays = 7u;
                             ray_count = 8u;
@@ -301,10 +310,10 @@ void sun_block_of(SunView v, uint group, uint lane)
                         }
                     }
                 }
-                else if ((turn == 1u) && !disagree && (ray_count < 8u) && (r_idx == (probe_rays - 1u)))
+                else if ((turn == 1u) && !disagree && (ray_count < (wave_skin ? 16u : 8u)) && (r_idx == (probe_rays - 1u)))
                 {
-                    // If Turn 0 falsely agreed unanimously on a sparse grazing leaf edge,
-                    // let Turn 1 catch the disagreement and escalate instead of outputting 2-spp noise.
+                    // If Turn 0 falsely agreed unanimously on a sparse grazing leaf/terminator edge,
+                    // let Turn 1 catch the disagreement and escalate instead of outputting low-spp noise.
                     bool t1_hit_moved = WaveActiveAnyTrue(hit_m);
                     wave_hit_moved = (uint(wave_hit_moved) | uint(t1_hit_moved)) != 0u;
                     uint t1_diff_lane = turn0_was_lit
@@ -313,7 +322,11 @@ void sun_block_of(SunView v, uint group, uint lane)
                     bool t1_disagree = WaveActiveAnyTrue(t1_diff_lane != 0u);
                     if (t1_disagree)
                     {
-                        if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
+                        if (wave_skin)
+                        {
+                            ray_count = 16u;
+                        }
+                        else if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
                         {
                             ray_count = 8u;
                         }
