@@ -128,12 +128,17 @@ pub(crate) enum Group {
 /// The sun's raw-compiled programs: three traces (at half, a quarter and an eighth of the rate),
 /// the blur along the rows, and the blur down the columns. Their order gives their bits in
 /// [`Run::made`]; [`Group::hashes`] returns only these.
+///
+/// The two blur passes run their raw PSOs (`shaders/replace/raw/raw.hlsli`) instead of being
+/// skipped: non-SSS pixels pass through untouched for DLSS Ray Reconstruction, while skin/SSS
+/// pixels get a separable depth+normal+material bilateral pre-filter before the game's pre-RR
+/// SSSS pass.
 const SUN: [(&str, Part); 5] = [
     ("ffd9788ba9fec033", Part::Trace),
     ("693d1d787d4a22eb", Part::Trace),
     ("7ec122fc9eedf367", Part::Trace),
-    ("c256ba4a5ae07ebe", Part::SkipFirst),
-    ("58eaf4a171102e0a", Part::SkipLast),
+    ("c256ba4a5ae07ebe", Part::First),
+    ("58eaf4a171102e0a", Part::Last),
 ];
 
 /// Non-replaced sun post-passes skipped in raw mode (no raw `.dxil`, no extra PSO).
@@ -216,13 +221,15 @@ enum Part {
     Packed,
     /// A non-replaced helper pass between traces and blur, skipped in raw mode.
     Skip,
-    /// The sun's blur along the rows (`c256ba4a5ae07ebe`): skipped in raw mode (retains raw PSO).
-    SkipFirst,
-    /// A final blur skipped in raw mode (`58eaf4a171102e0a`, `b1eb5db361c10621`), ending the
-    /// chain (`Chain::Over`). Retains its raw PSO as fallback when post-pass skipping is off.
+    /// The sun's blur along the rows (`c256ba4a5ae07ebe`): runs its raw PSO (skin-only bilateral
+    /// pre-filter + raw passthrough for non-SSS) and pins the chain state for [`Part::Last`] so a
+    /// split-list RR toggle between blur X and blur Y never mixes raw and game blurs.
+    First,
+    /// A final blur skipped in raw mode (`b1eb5db361c10621`), ending the chain (`Chain::Over`).
+    /// Retains its raw PSO as fallback when post-pass skipping is off.
     SkipLast,
-    /// A final blur that is not skipped (`c07823591d4c66c0`), ending the chain and using its raw
-    /// passthrough PSO when raw.
+    /// A final blur that is not skipped (`58eaf4a171102e0a`, `c07823591d4c66c0`), ending the
+    /// chain and using its raw PSO when raw.
     Last,
     /// A non-replaced cleanup pass right after the final blur (`16a299aaa23d8bfb`), skipped when
     /// the chain is raw with post-pass skipping active.
@@ -232,7 +239,7 @@ enum Part {
 impl Part {
     /// Whether this pass can be skipped before binding when its chain runs raw.
     fn skippable(self) -> bool {
-        matches!(self, Part::Skip | Part::SkipFirst | Part::SkipLast | Part::SkipAfter)
+        matches!(self, Part::Skip | Part::SkipLast | Part::SkipAfter)
     }
 
     /// The group and the part of compute program `hash`, and its bit in the group's [`Run::made`]
@@ -265,10 +272,10 @@ struct Run {
     refused: AtomicBool,
     /// How its last chain went ([`AS_BEFORE`], [`RAW`], or [`RAW_PACKED`]), 0 before the first.
     last: AtomicU8,
-    /// Pinned decision of the last [`Part::SkipFirst`] (`c256ba4a`, encoded as [`AS_BEFORE`],
-    /// [`RAW`], or [`RAW_PACKED`]; `0` when none is pending), consumed by [`Part::SkipLast`]
-    /// (`58eaf4a1`) so a split-list RR toggle between blur X and blur Y can never skip X while
-    /// running Y (or vice versa).
+    /// Pinned decision of the last [`Part::First`] (`c256ba4a`, encoded as [`AS_BEFORE`],
+    /// [`RAW`], or [`RAW_PACKED`]; `0` when none is pending), consumed by [`Part::Last`]
+    /// (`58eaf4a1`) so a split-list RR toggle between blur X and blur Y can never run raw X with
+    /// game Y (or vice versa).
     blur_skip: AtomicU8,
     /// The changes between raw and as-before, for the log.
     changes: AtomicU64,
@@ -309,10 +316,10 @@ impl Run {
         self.blur_skip.store(0, Release);
     }
 
-    /// Last chain state for `part`: for [`Part::SkipLast`], honours a pinned
-    /// [`Part::SkipFirst`] decision ahead of `self.last`.
+    /// Last chain state for `part`: for [`Part::Last`], honours a pinned [`Part::First`] decision
+    /// ahead of `self.last`.
     fn last_for(&self, part: Part) -> (bool, bool) {
-        if part == Part::SkipLast {
+        if part == Part::Last {
             let pinned = self.blur_skip.load(Acquire);
             if pinned != 0 {
                 return Self::decode_state(pinned);
@@ -455,25 +462,7 @@ impl Chains {
     }
 
     fn skip_with(&mut self, group: Group, part: Part, run: &Run) -> bool {
-        let before = match group {
-            Group::Sun => self.sun,
-            Group::Lamps => self.lamps,
-        };
-        let skipped = self.try_skip(group, part, |_| run.last_for(part));
-        if part == Part::SkipFirst {
-            if skipped {
-                run.pin_blur(true, true);
-            } else {
-                let (raw, skip_post) = match before {
-                    Chain::Runs { raw, skip_post } => (raw, skip_post),
-                    Chain::Before | Chain::Over { .. } => run.last_for(part),
-                };
-                run.pin_blur(raw, skip_post);
-            }
-        } else if part == Part::SkipLast && skipped {
-            run.clear_blur();
-        }
-        skipped
+        self.try_skip(group, part, |_| run.last_for(part))
     }
 
     fn try_skip(
@@ -520,7 +509,7 @@ impl Chains {
         if part == Part::Packed && raw {
             let _ = run.last.compare_exchange(RAW, RAW_PACKED, Relaxed, Relaxed);
         }
-        if part == Part::SkipFirst {
+        if part == Part::First {
             let chain = match group {
                 Group::Sun => self.sun,
                 Group::Lamps => self.lamps,
@@ -530,7 +519,7 @@ impl Chains {
                 Chain::Before => false,
             };
             run.pin_blur(raw, skip_post);
-        } else if part == Part::SkipLast {
+        } else if part == Part::Last {
             run.clear_blur();
         }
         raw
@@ -610,7 +599,7 @@ impl Chain {
                 (raw, skip_post)
             }
             (_, Part::Trace) => (decide(), true),
-            (_, Part::Skip | Part::SkipFirst | Part::SkipLast | Part::Last | Part::SkipAfter) => {
+            (_, Part::Skip | Part::First | Part::SkipLast | Part::Last | Part::SkipAfter) => {
                 last()
             }
         };
@@ -678,7 +667,7 @@ mod tests {
 
     #[test]
     fn the_programs_have_their_groups_parts_and_a_bit_each() {
-        use Part::{Last, Packed, Skip, SkipAfter, SkipFirst, SkipLast, Trace};
+        use Part::{First, Last, Packed, Skip, SkipAfter, SkipLast, Trace};
         let sun = ["ffd9788ba9fec033", "693d1d787d4a22eb", "7ec122fc9eedf367", "c256ba4a5ae07ebe", "58eaf4a171102e0a"];
         let lamps = [
             "96ccb14ef981fd85",
@@ -696,7 +685,7 @@ mod tests {
             assert_eq!(Group::hashes(group).collect::<Vec<_>>(), hashes);
             found.into_iter().map(|(_, part, _)| part).collect::<Vec<_>>()
         };
-        assert_eq!(of(&sun, Group::Sun), [Trace, Trace, Trace, SkipFirst, SkipLast]);
+        assert_eq!(of(&sun, Group::Sun), [Trace, Trace, Trace, First, Last]);
         assert_eq!(of(&lamps, Group::Lamps), [Trace, Trace, Trace, Trace, SkipLast, Last]);
         assert_eq!((all(Group::Sun), all(Group::Lamps)), (0x1f, 0x3f));
 
@@ -754,21 +743,21 @@ mod tests {
     }
 
     #[test]
-    fn sun_chain_skips_dilate_and_blurs_only_when_raw() {
+    fn sun_chain_skips_dilate_and_runs_raw_blurs_when_raw() {
         use Action::{Run, Skipped};
-        use Part::{Skip, SkipFirst, SkipLast, Trace};
-        let frame = [Trace, Trace, Trace, Skip, Skip, Skip, SkipFirst, SkipLast];
+        use Part::{First, Last, Skip, Trace};
+        let frame = [Trace, Trace, Trace, Skip, Skip, Skip, First, Last];
         assert_eq!(
             run_dispatch(&frame, &[true], (false, false)),
-            [Run(true), Run(true), Run(true), Skipped, Skipped, Skipped, Skipped, Skipped]
+            [Run(true), Run(true), Run(true), Skipped, Skipped, Skipped, Run(true), Run(true)]
         );
         assert_eq!(run_dispatch(&frame, &[false], (true, true)), [Run(false); 8]);
 
-        // Two frames in one list: raw then non-raw; repeated SkipLast does not ask anew.
-        let two = [Trace, Skip, SkipFirst, SkipLast, SkipLast, Trace, Skip, SkipFirst, SkipLast];
+        // Two frames in one list: raw then non-raw; repeated Last does not ask anew.
+        let two = [Trace, Skip, First, Last, Last, Trace, Skip, First, Last];
         assert_eq!(
             run_dispatch(&two, &[true, false], (false, false)),
-            [Run(true), Skipped, Skipped, Skipped, Skipped, Run(false), Run(false), Run(false), Run(false)]
+            [Run(true), Skipped, Run(true), Run(true), Run(true), Run(false), Run(false), Run(false), Run(false)]
         );
     }
 
@@ -813,18 +802,18 @@ mod tests {
     #[test]
     fn split_list_post_passes_follow_last_chain_state() {
         use Action::{Run, Skipped};
-        use Part::{Last, Skip, SkipAfter, SkipFirst, SkipLast, Trace};
-        // Raw unpacked from previous list -> skipped.
-        assert_eq!(run_dispatch(&[Skip, SkipFirst, SkipLast], &[], (true, true)), [Skipped; 3]);
+        use Part::{First, Last, Skip, SkipAfter, SkipLast, Trace};
+        // Raw unpacked from previous list -> Skip/SkipLast/SkipAfter skipped, First/Last run raw.
+        assert_eq!(run_dispatch(&[Skip, First, Last], &[], (true, true)), [Skipped, Run(true), Run(true)]);
         assert_eq!(run_dispatch(&[SkipLast, SkipAfter], &[], (true, true)), [Skipped; 2]);
         assert_eq!(run_dispatch(&[SkipAfter], &[], (true, true)), [Skipped]);
         assert_eq!(
-            run_dispatch(&[SkipFirst, SkipLast, Trace, SkipFirst, SkipLast], &[false], (true, true)),
-            [Skipped, Skipped, Run(false), Run(false), Run(false)]
+            run_dispatch(&[First, Last, Trace, First, Last], &[false], (true, true)),
+            [Run(true), Run(true), Run(false), Run(false), Run(false)]
         );
 
         // Non-raw from previous list -> run normally.
-        assert_eq!(run_dispatch(&[Skip, SkipFirst, SkipLast], &[], (false, false)), [Run(false); 3]);
+        assert_eq!(run_dispatch(&[Skip, First, Last], &[], (false, false)), [Run(false); 3]);
         assert_eq!(run_dispatch(&[SkipLast, SkipAfter], &[], (false, false)), [Run(false); 2]);
         assert_eq!(run_dispatch(&[SkipAfter], &[], (false, false)), [Run(false)]);
 
@@ -835,7 +824,7 @@ mod tests {
     #[test]
     fn the_sun_and_the_lamps_chain_apart() {
         use Action::{Run, Skipped};
-        use Part::{Skip, SkipAfter, SkipFirst, SkipLast, Trace};
+        use Part::{First, Last, Skip, SkipAfter, SkipLast, Trace};
         let mut chains = Chains::default();
         let mut asked = Vec::new();
         let mut dispatch = |group, part| {
@@ -858,14 +847,14 @@ mod tests {
             dispatch(Group::Lamps, Trace),
             dispatch(Group::Sun, Skip),
             dispatch(Group::Lamps, Skip),
-            dispatch(Group::Sun, SkipFirst),
+            dispatch(Group::Sun, First),
             dispatch(Group::Lamps, SkipLast),
-            dispatch(Group::Sun, SkipLast),
+            dispatch(Group::Sun, Last),
             dispatch(Group::Lamps, SkipAfter),
         ];
         assert_eq!(
             went,
-            [Run(true), Run(false), Skipped, Run(false), Skipped, Run(false), Skipped, Run(false)]
+            [Run(true), Run(false), Skipped, Run(false), Run(true), Run(false), Run(true), Run(false)]
         );
         assert_eq!(asked, [Group::Sun, Group::Lamps]);
     }
@@ -912,10 +901,10 @@ mod tests {
     }
 
     #[test]
-    fn split_list_rr_toggle_between_sun_blur_x_and_y_keeps_skip_decision_pinned() {
+    fn split_list_rr_toggle_between_sun_blur_x_and_y_keeps_raw_decision_pinned() {
         use std::sync::atomic::Ordering::Relaxed;
         use Action::{Run as ActRun, Skipped};
-        use Part::{SkipFirst, SkipLast, Trace};
+        use Part::{First, Last, Trace};
 
         let dispatch = |chains: &mut Chains, run: &Run, part: Part, rr_on: bool| -> Action {
             if chains.skip_with(Group::Sun, part, run) {
@@ -928,26 +917,26 @@ mod tests {
             ActRun(raw)
         };
 
-        // Case 1: RR is ON when blur X (SkipFirst) runs on list 1 -> X is skipped.
-        // RR toggles OFF before blur Y (SkipLast) runs on list 2 -> Y must ALSO be skipped.
+        // Case 1: RR is ON when blur X (First) runs on list 1 -> X runs raw.
+        // RR toggles OFF before blur Y (Last) runs on list 2 -> Y must ALSO run raw.
         let run = Run::new();
         let mut list1 = Chains::default();
         let mut list2 = Chains::default();
         assert_eq!(dispatch(&mut list1, &run, Trace, true), ActRun(true));
-        assert_eq!(dispatch(&mut list1, &run, SkipFirst, true), Skipped);
-        // Simulate another list toggling RR off before list 2 reaches SkipLast.
+        assert_eq!(dispatch(&mut list1, &run, First, true), ActRun(true));
+        // Simulate another list toggling RR off before list 2 reaches Last.
         run.last.store(super::AS_BEFORE, Relaxed);
-        assert_eq!(dispatch(&mut list2, &run, SkipLast, false), Skipped);
-        assert_eq!(run.blur_skip.load(Relaxed), 0, "pin is consumed after SkipLast");
+        assert_eq!(dispatch(&mut list2, &run, Last, false), ActRun(true));
+        assert_eq!(run.blur_skip.load(Relaxed), 0, "pin is consumed after Last");
 
         // Case 2: RR is OFF when blur X runs on list 1 -> X runs non-raw.
-        // RR toggles ON before blur Y runs on list 2 -> Y must ALSO run non-raw (never skipped or raw).
+        // RR toggles ON before blur Y runs on list 2 -> Y must ALSO run non-raw.
         let mut list3 = Chains::default();
         let mut list4 = Chains::default();
         assert_eq!(dispatch(&mut list3, &run, Trace, false), ActRun(false));
-        assert_eq!(dispatch(&mut list3, &run, SkipFirst, false), ActRun(false));
+        assert_eq!(dispatch(&mut list3, &run, First, false), ActRun(false));
         run.last.store(super::RAW, Relaxed);
-        assert_eq!(dispatch(&mut list4, &run, SkipLast, true), ActRun(false));
-        assert_eq!(run.blur_skip.load(Relaxed), 0, "pin is consumed after SkipLast runs");
+        assert_eq!(dispatch(&mut list4, &run, Last, true), ActRun(false));
+        assert_eq!(run.blur_skip.load(Relaxed), 0, "pin is consumed after Last runs");
     }
 }
