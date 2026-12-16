@@ -94,6 +94,28 @@ const SUN_TILE_PACK: &[Code] = &[
         words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
         every_host: true,
     },
+    // 6298cb5bfeb38e94 (CS_DepthProcessing, non-HBO sibling of 2f03a2df10503cef):
+    // same material-flag packing bug. `s10` is already masked with 15 or set to 2;
+    // `s16` can carry bit 5. Mask `s16` into `s11` at 0x0c6c (`s_lshl_b32 s11, s16, 4`)
+    // and combine with `s_lshl4_add_u32 s44, s11, s10` at 0x0ca4 (`s_or_b32 s44, s10, s11`).
+    // Both SCC results are dead before `s_lshl_b32 s2, s42, 16` at 0x0cd4; `s11` is
+    // immediately overwritten by `s_load_dwordx8 s[8:15]` at 0x0ca8.
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0x0c6c,
+        to: 0x0c70,
+        words: &[0x870B_8F10], // s_and_b32 s11, s16, 15
+        every_host: true,
+    },
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0x0ca4,
+        to: 0x0ca8,
+        words: &[0x98AC_0A0B], // s_lshl4_add_u32 s44, s11, s10
+        every_host: true,
+    },
 ];
 
 // Only the matching program's feed_code digest depends on this switch.
@@ -1111,33 +1133,47 @@ mod whiskey_sun_tile_tests {
 
     #[test]
     fn packed_tile_writes_are_single_word_scalar_edits() {
-        let mut bytes = Vec::new();
-        for (patch, offset) in SUN_TILE_PACK.iter().zip([0x1330, 0x1354]) {
-            assert_eq!((patch.len, patch.fnv), (7424, 0x7c6d_ae8c_1b0c_607b));
-            assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
-            bytes.extend(patch.words[0].to_le_bytes());
+        let expected = [
+            (7424usize, 0x7c6d_ae8c_1b0c_607bu64, [0x1330usize, 0x1354]),
+            (5376, 0xef59_5edc_73bc_edba, [0x0c6c, 0x0ca4]),
+        ];
+        assert_eq!(SUN_TILE_PACK.len(), expected.len() * 2);
+        for (pair, (len, fnv, offsets)) in SUN_TILE_PACK.chunks_exact(2).zip(expected) {
+            let mut bytes = Vec::new();
+            for (patch, offset) in pair.iter().zip(offsets) {
+                assert_eq!((patch.len, patch.fnv), (len, fnv));
+                assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
+                bytes.extend(patch.words[0].to_le_bytes());
+            }
+            bytes.extend(0xbf81_0000u32.to_le_bytes());
+            let ins = crate::gfx10::decode(&bytes).unwrap();
+            assert_eq!(ins[0].name(), Some("s_and_b32"));
+            assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
+            assert_eq!(ins[2].name(), Some("s_endpgm"));
         }
-        bytes.extend(0xbf81_0000u32.to_le_bytes());
-        let ins = crate::gfx10::decode(&bytes).unwrap();
-        assert_eq!(ins[0].name(), Some("s_and_b32"));
-        assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
-        assert_eq!(ins[2].name(), Some("s_endpgm"));
     }
 
     #[test]
     fn material_bits_cannot_set_unrelated_shadow_flags() {
-        let [mask, pack] = SUN_TILE_PACK else { panic!("expected two edits") };
+        let [mask_hbo, pack_hbo, mask_std, pack_std] = SUN_TILE_PACK else {
+            panic!("expected four edits (DepthProcessingHBO + DepthProcessing)")
+        };
         // SOP2 destination and two scalar source encodings.
         let regs = |w: u32| ((w >> 16) & 127, w & 255, (w >> 8) & 255);
-        let (dst, src, literal) = regs(mask.words[0]);
-        let (out, high, low) = regs(pack.words[0]);
-        assert_eq!((dst, src, literal), (9, 20, 128 + 15));
-        assert_eq!((out, high, low), (46, dst, 8));
-        for any in 0..=255u32 {
-            for all in 0..=15 {
-                let packed = ((any & (literal - 128)) << 4) + all;
-                assert_eq!(packed.min(255), ((any << 4) | all) & 255);
-                assert_eq!(packed & 2, all & 2);
+        for (mask, pack, want_mask, want_pack) in [
+            (mask_hbo, pack_hbo, (9, 20, 128 + 15), (46, 9, 8)),
+            (mask_std, pack_std, (11, 16, 128 + 15), (44, 11, 10)),
+        ] {
+            let (dst, src, literal) = regs(mask.words[0]);
+            let (out, high, low) = regs(pack.words[0]);
+            assert_eq!((dst, src, literal), want_mask);
+            assert_eq!((out, high, low), want_pack);
+            for any in 0..=255u32 {
+                for all in 0..=15 {
+                    let packed = ((any & (literal - 128)) << 4) + all;
+                    assert_eq!(packed.min(255), ((any << 4) | all) & 255);
+                    assert_eq!(packed & 2, all & 2);
+                }
             }
         }
     }

@@ -653,7 +653,7 @@ impl Module {
         match &inst.op {
             Op::Cast(Cast::UiToFp, _) => true,
             Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
-                (*a == *b && !self.may_be_non_finite(*a, next))
+                (*a == *b && self.bounded(*a, next).is_some())
                     || (self.is_nonneg_not_nan(*a, next) && self.is_nonneg_not_nan(*b, next))
             }
             Op::Bin(Bin::Add, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
@@ -665,9 +665,9 @@ impl Module {
                 match (name, args.first().and_then(|&op| self.int_value(op))) {
                     // Saturate (7) is always in [0, 1] even for NaN.
                     ("dx.op.unary.f32", Some(7)) => true,
-                    // FAbs (6), Frc (22), Exp (21) on non-NaN inputs are >= 0.
+                    // FAbs (6), Frc (22), Exp (21) on provably finite inputs are >= 0 and non-NaN.
                     ("dx.op.unary.f32", Some(6 | 21 | 22)) => {
-                        args.get(1).is_some_and(|&a| !self.may_be_non_finite(a, next))
+                        args.get(1).is_some_and(|&a| self.bounded(a, next).is_some())
                     }
                     // Sqrt (24) / Rsqrt (25) of a non-negative non-NaN value is >= 0 (or +Inf).
                     ("dx.op.unary.f32", Some(24 | 25)) => {
@@ -681,7 +681,7 @@ impl Module {
                     // FMad(a, b, c) with a*b >= 0 and c >= 0 (e.g., dot(v, v) = x*x + y*y + z*z).
                     ("dx.op.tertiary.f32", Some(46)) => {
                         if let [_, a, b, c] = args.as_slice() {
-                            let prod_nonneg = (*a == *b && !self.may_be_non_finite(*a, next))
+                            let prod_nonneg = (*a == *b && self.bounded(*a, next).is_some())
                                 || (self.is_nonneg_not_nan(*a, next)
                                     && self.is_nonneg_not_nan(*b, next));
                             prod_nonneg && self.is_nonneg_not_nan(*c, next)
@@ -948,7 +948,7 @@ impl Module {
                         if let [_, a, b, c] = args.as_slice()
                             && let Some(e) = self.min_positive_bound(*c, next)
                         {
-                            let prod_nonneg = (*a == *b && !self.may_be_non_finite(*a, next))
+                            let prod_nonneg = (*a == *b && self.bounded(*a, next).is_some())
                                 || (self.is_nonneg_not_nan(*a, next)
                                     && self.is_nonneg_not_nan(*b, next));
                             if prod_nonneg {

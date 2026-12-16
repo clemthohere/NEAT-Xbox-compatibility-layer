@@ -3582,11 +3582,22 @@ impl Module {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             if ng {
-                                // FMin(nonneg_not_nan, finite_const) is in [0, max(0, const)].
+                                // FMin(nonneg_or_nan, finite_const) is in [0, max(0, const)]
+                                // (IEEE minNum(NaN, k) == k and minNum(+Inf, k) == k, so FAbs/Exp/Frc
+                                // of any input is also safely bounded when clamped above by k).
                                 // FMax(nonpos_not_nan, finite_const) is in [min(0, const), 0].
                                 for &(cand, other_v) in &[(*a, *b), (*b, *a)] {
                                     if let Some(k) = self.float_k(other_v).filter(|k| k.is_finite()) {
-                                        let ok = (code == 36 && self.is_nonneg_not_nan(cand, depth))
+                                        let nonneg_or_nan = self.is_nonneg_not_nan(cand, depth)
+                                            || self.call_args(cand, "dx.op.unary.f32").is_some_and(
+                                                |uargs| {
+                                                    matches!(
+                                                        uargs.first().and_then(|&op| self.int_value(op)),
+                                                        Some(6 | 21 | 22)
+                                                    )
+                                                },
+                                            );
+                                        let ok = (code == 36 && nonneg_or_nan)
                                             || (code == 35 && self.is_nonpos_not_nan(cand, depth));
                                         if ok {
                                             return Some(k.abs().max(1e-30).log2().ceil());
@@ -4199,7 +4210,7 @@ impl Module {
             Op::Bin(Bin::Mul, a, b)
                 if *a == *b
                     && matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float)
-                    && !self.may_be_non_finite(*a, 4) =>
+                    && self.bounded(*a, 4).is_some() =>
             {
                 if !terms.contains(a) {
                     terms.push(*a);
@@ -4217,7 +4228,7 @@ impl Module {
                     && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
             {
                 let [_, a, b, c] = args.as_slice() else { return false };
-                if a == b && !self.may_be_non_finite(*a, 4) {
+                if a == b && self.bounded(*a, 4).is_some() {
                     if !terms.contains(a) {
                         terms.push(*a);
                     }
@@ -4238,7 +4249,7 @@ impl Module {
                     for k in 0..n {
                         let a = args[1 + k];
                         let b = args[1 + n + k];
-                        if a != b || self.may_be_non_finite(a, 4) {
+                        if a != b || self.bounded(a, 4).is_none() {
                             ok = false;
                             break;
                         }
@@ -4522,17 +4533,22 @@ impl Module {
                     }
                 }
             }
-            // Constant waveAnyTrue / waveAllTrue (sound on all stages including PS:
-            // at least one lane executes the instruction).
+            // Constant waveAnyTrue / waveAllTrue: an all-helper pixel wave has zero
+            // active lanes, so `waveAnyTrue(true)` is false and `waveAllTrue(false)`
+            // is true there; guard those two folds on `!self.pixel_stage` (matching
+            // `fold_uniform_wave_reads`). `waveAnyTrue(false) -> false` and
+            // `waveAllTrue(true) -> true` hold even on empty active sets.
             if let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAnyTrue")
                 && self.int_value(op) == Some(113)
                 && let Some((1, k)) = self.int_k(cond)
+                && (k == 0 || !self.pixel_stage)
             {
                 return Some(self.bool(k != 0));
             }
             if let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAllTrue")
                 && self.int_value(op) == Some(114)
                 && let Some((1, k)) = self.int_k(cond)
+                && (k != 0 || !self.pixel_stage)
             {
                 return Some(self.bool(k != 0));
             }
@@ -21489,12 +21505,20 @@ mod pr3145_tests {
             let ptr_o2 = s.m.global("no2", s.t.f32, 3);
             let ptr_o3 = s.m.global("no3", s.t.f32, 3);
             let ptr_o4 = s.m.global("no4", s.t.f32, 3);
-            let x = s.m.load(b, ptr_x);
-            let y = s.m.load(b, ptr_y);
-            let z = s.m.load(b, ptr_z);
+            let raw_x = s.m.load(b, ptr_x);
+            let raw_y = s.m.load(b, ptr_y);
+            let raw_z = s.m.load(b, ptr_z);
             let zero = s.m.f32(0);
             let one = s.m.f32(1.0f32.to_bits());
+            let two = s.m.f32(2.0f32.to_bits());
+            let neg_one = s.m.f32((-1.0f32).to_bits());
             let neg_third = s.m.f32((-0.33f32).to_bits());
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[raw_x]);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[raw_y]);
+            let sat_z = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[raw_z]);
+            let x = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[two, sat_x, neg_one]);
+            let y = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[two, sat_y, neg_one]);
+            let z = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[two, sat_z, neg_one]);
             let x2 = s.m.bin(b, Bin::Mul, x, x);
             let xy2 = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[y, y, x2]);
             let dot = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[z, z, xy2]);
@@ -21505,11 +21529,10 @@ mod pr3145_tests {
                 let sel = s.m.select(b, c, zero, p);
                 s.m.store(b, out, sel);
             }
-            let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
-            let den = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[neg_third, sat, one]);
+            let den = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[neg_third, sat_x, one]);
             let rcp = s.m.bin(b, Bin::SDiv, one, den);
-            let p4 = s.m.bin(b, Bin::Mul, y, rcp);
-            let c4 = s.m.cmp(b, pred::OEQ, y, zero);
+            let p4 = s.m.bin(b, Bin::Mul, raw_y, rcp);
+            let c4 = s.m.cmp(b, pred::OEQ, raw_y, zero);
             let l4 = s.m.select(b, c4, zero, p4);
             s.m.store(b, ptr_o4, l4);
             s.m.terminate(b, Term::Ret);
@@ -21836,6 +21859,109 @@ mod pr3145_tests {
         crate::emit::lower::TEST_HOST_WAVE32.set(before);
         if let Err(e) = result {
             std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    fn simplify_legacy_muls_does_not_clamp_rsqrt_of_unbounded_loads() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.m.set_fast_fp(true);
+        s.m.set_allow_fmad_contract(true);
+        let b = s.entry;
+        let ptr_x = s.m.global("unb_nx", s.t.f32, 3);
+        let ptr_y = s.m.global("unb_ny", s.t.f32, 3);
+        let ptr_z = s.m.global("unb_nz", s.t.f32, 3);
+        let ptr_o1 = s.m.global("unb_no1", s.t.f32, 3);
+        let ptr_o2 = s.m.global("unb_no2", s.t.f32, 3);
+        let ptr_o3 = s.m.global("unb_no3", s.t.f32, 3);
+        let x = s.m.load(b, ptr_x);
+        let y = s.m.load(b, ptr_y);
+        let z = s.m.load(b, ptr_z);
+        let zero = s.m.f32(0);
+        let eps = s.m.f32(1e-4f32.to_bits());
+        let x2 = s.m.bin(b, Bin::Mul, x, x);
+        let abs_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[x]);
+        let xy2 = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[y, y, x2]);
+        let fmad_eps = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[x, x, eps]);
+        let dot = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[z, z, xy2]);
+
+        // Unbounded loads may hold NaN, so x*x, FAbs(x), FMad(x, x, eps), and dot(x, x)
+        // must not be treated as non-negative/non-NaN or finite sums of squares.
+        assert!(!s.m.is_nonneg_not_nan(x2, 4));
+        assert!(!s.m.is_nonneg_not_nan(abs_x, 4));
+        assert!(!s.m.is_nonneg_not_nan(xy2, 4));
+        assert_eq!(s.m.min_positive_bound(fmad_eps, 4), None);
+        let mut terms = Vec::new();
+        assert!(!s.m.collect_finite_square_terms(dot, &mut terms, 6));
+
+        let r = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[dot]);
+        for (v, out) in [(x, ptr_o1), (y, ptr_o2), (z, ptr_o3)] {
+            let p = s.m.bin(b, Bin::Mul, v, r);
+            let c = s.m.cmp(b, pred::OEQ, v, zero);
+            let sel = s.m.select(b, c, zero, p);
+            s.m.store(b, out, sel);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+
+        let fmaxes: usize = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                s.m.call_args(V::Inst(id), "dx.op.binary.f32")
+                    .is_some_and(|a| s.m.int_k(a[0]) == Some((32, 35)))
+            })
+            .count();
+        let oeqs: usize = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Cmp(pred::OEQ, _, _)))
+            .count();
+        assert_eq!(fmaxes, 0, "unbounded dot must not insert FMax(dot, FLT_MIN)");
+        assert_eq!(oeqs, 3, "unbounded normalize must preserve all 3 Oeq0 guards, got {oeqs}");
+    }
+
+    #[test]
+    fn constant_wave_any_all_true_respects_pixel_helper_waves() {
+        for pixel in [false, true] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            s.m.set_pixel_stage(pixel);
+            let b = s.entry;
+            let k_true = s.m.bool(true);
+            let k_false = s.m.bool(false);
+            let k1 = s.m.i32(1);
+            let k0 = s.m.i32(0);
+            let any_t = s.op(b, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[k_true]);
+            let any_f = s.op(b, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[k_false]);
+            let all_t = s.op(b, "waveAllTrue", Attr::NoUnwind, s.t.i1, 114, &[k_true]);
+            let all_f = s.op(b, "waveAllTrue", Attr::NoUnwind, s.t.i1, 114, &[k_false]);
+            for (idx, val) in [any_t, any_f, all_t, all_f].into_iter().enumerate() {
+                let ptr = s.m.global(&format!("wv_{idx}"), s.t.i32, 3);
+                let sel = s.m.select(b, val, k1, k0);
+                s.m.store(b, ptr, sel);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(ALL);
+
+            let any_left: usize = s.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| s.m.call_args(V::Inst(id), "dx.op.waveAnyTrue").is_some())
+                .count();
+            let all_left: usize = s.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| s.m.call_args(V::Inst(id), "dx.op.waveAllTrue").is_some())
+                .count();
+            let want = usize::from(pixel);
+            assert_eq!(
+                any_left, want,
+                "pixel={pixel}: waveAnyTrue(true) must stay on PS and fold on CS"
+            );
+            assert_eq!(
+                all_left, want,
+                "pixel={pixel}: waveAllTrue(false) must stay on PS and fold on CS"
+            );
         }
     }
 }
