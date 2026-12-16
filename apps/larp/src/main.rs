@@ -312,7 +312,11 @@ fn main() -> Result<()> {
     ))]
     std::hint::black_box("WHISKEY-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(build = std::hint::black_box(BUILD_ID), "neat build");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build = std::hint::black_box(BUILD_ID),
+        "neat build"
+    );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
