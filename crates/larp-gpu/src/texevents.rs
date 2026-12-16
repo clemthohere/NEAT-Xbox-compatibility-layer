@@ -3943,6 +3943,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         host: Some(host.clone()),
     };
     feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
+    crate::descriptor::stage::note_published();
 }
 
 /// Where one class of event counts its uploads: textures uploaded, their
