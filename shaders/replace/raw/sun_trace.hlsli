@@ -216,13 +216,16 @@ void sun_block_of(SunView v, uint group, uint lane)
                 // The second pixel takes the first one's layer, as the game's program does.
                 away = sun_surface_fast(v, px, dp, flags, layer, s, movable, glossy, skin);
             }
+            // Non-short-circuiting bitwise uint ops: DXC -HV 2021 -O3 sinks @dx.op.waveAnyTrue
+            // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
+            bool turn_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
+            bool turn_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
+            bool turn_skin = WaveActiveAnyTrue((uint(mine) & uint(skin)) != 0u);
+            wave_movable = (uint(wave_movable) | uint(turn_movable)) != 0u;
+            wave_glossy = (uint(wave_glossy) | uint(turn_glossy)) != 0u;
+            wave_skin = (uint(wave_skin) | uint(turn_skin)) != 0u;
             if (turn == 0u)
             {
-                // Non-short-circuiting bitwise uint ops: DXC -HV 2021 -O3 sinks @dx.op.waveAnyTrue
-                // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
-                wave_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
-                wave_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
-                wave_skin = WaveActiveAnyTrue((uint(mine) & uint(skin)) != 0u);
                 if (wave_movable)
                 {
                     // Characters/movables occupy a small screen fraction and have short
@@ -243,6 +246,9 @@ void sun_block_of(SunView v, uint group, uint lane)
             float3 base_u = (mine && !away) ? sun_noise(v, px, slice, shift) : float3(0.5f, 0.5f, 0.5f);
             bool hit_m = false;
             bool first_faces = false;
+#if !SUN_AWAY_ALONE
+            bool opens = false;
+#endif
 
             // Single ray loop handles Turn 0 probe + extra rays (immediately while `s` is in registers),
             // and Turn 1's (1 + extra_rays) rays with a single inlined RayQuery call site.
@@ -265,9 +271,9 @@ void sun_block_of(SunView v, uint group, uint lane)
                     uint open_lane = (turn == 0u)
                         ? (uint(mine) & uint(!layer) & uint(trace_me))
                         : (uint(mine) & uint(layer ? sun_faces(s, r) : trace_me));
-                    bool opens = WaveActiveAnyTrue(open_lane != 0u);
-                    trace_me = mine && (layer || opens);
+                    opens = WaveActiveAnyTrue(open_lane != 0u);
                 }
+                trace_me = mine && (layer || opens);
 #endif
                 bool reached = false;
                 if (trace_me)

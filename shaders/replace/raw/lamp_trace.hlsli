@@ -168,9 +168,10 @@ struct LampView
     uint page_counter_slot;
     uint page_counter_shift;
     uint vtable_out_slot;
+    uint class_table_out_slot;
+    uint atlas_history_slot;
     uint atlas_final_slot;
     uint tile_flags_slot;
-    int2 tile_flags_max;
     uint prev_vtable_slot;
     uint prev_bounds_slot;
     uint prev_bounds_shift;
@@ -330,8 +331,9 @@ float3 lamp_shading(LampView v, uint2 pixel, uint kind, float3 normal, float4 co
         float2 e = cover.yz * 2.0f - 1.0f;
         float3 w = along * e.x + beside * e.y;
         float3 shape = lamp_block4(scbv, 5u).xyz;
-        float3 low = shape.y * (w * -rsqrt(dot(w, w)) - axis) + axis;
-        float3 high = (axis - low) * exp2(shape.z * log2(clamp(length(e) * shape.x, 0.0f, 1.0f))) + low;
+        float3 low = shape.y * (w * -rsqrt(max(dot(w, w), 1e-12f)) - axis) + axis;
+        float rad = clamp(length(e) * shape.x, 0.0f, 1.0f);
+        float3 high = (axis - low) * ((rad > 0.0f) ? exp2(shape.z * log2(rad)) : 0.0f) + low;
         bent = lamp_unit(amount * (lamp_unit(high) - normal) + normal);
     }
     return (blends != 0u) ? lamp_unit((mixed - bent) * weight + bent) : bent;
@@ -339,31 +341,40 @@ float3 lamp_shading(LampView v, uint2 pixel, uint kind, float3 normal, float4 co
 
 // Per-pixel surface setup with conservative opaque back-face early-reject.
 // Returns true if strictly back-facing opaque (vis = 0, skip remaining G-buffer loads & RayQuery).
-bool lamp_surface(LampView v, LampLight l, uint2 pixel, float dist, out LampPixel s)
+bool lamp_surface(LampView v, LampLight l, uint2 pixel, float dist, out LampPixel s, out bool movable, out bool glossy, out bool skin)
 {
     s = (LampPixel)0;
+    movable = false;
+    glossy = false;
+    skin = false;
 
     float2 at = v.texel * (0.5f + float2(pixel)) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
     float3 pos = dist * lamp_ahead(v, at);
 
     Texture2D<float4> normal_tex = ResourceDescriptorHeap[v.normal_slot];
-    float3 normal = lamp_octahedral12(normal_tex.Load(int3(pixel, 0)).yzw);
+    float4 norm_raw = normal_tex.Load(int3(pixel, 0));
+    glossy = (norm_raw.x > 0.75f);
+    float3 normal = lamp_octahedral12(norm_raw.yzw);
     Texture2D<float4> kind_tex = ResourceDescriptorHeap[v.kind_slot];
     uint kind_raw = uint(255.0f * kind_tex.Load(int3(pixel, 0)).w);
     uint kind = 31u & kind_raw;
+    skin = (kind == 19u) || (kind == 20u);
     bool has_thin_back = ((0x101c18fcu >> kind) & 1u) != 0u;
     bool back_possible = has_thin_back || (kind == 27u) || (kind == 29u);
     bool is_fibre = (kind == 21u) || (kind == 22u);
 
+    Texture2D<float4> stencil_tex = ResourceDescriptorHeap[v.stencil_slot];
+    uint stencil = asuint(stencil_tex.Load(int3(pixel, 0)).y);
+    movable = ((stencil & 3u) == 1u) || ((stencil & 7u) == 2u) || ((stencil & 8u) != 0u) || ((stencil & 64u) != 0u) || skin;
+
     // Conservative opaque back-face reject: entire area light lies behind surface tangent plane and back == 0.
+    // `movable`/`glossy`/`skin` are read above so back-facing moving/character contours still trigger elevated spp.
     float3 to_center = l.centre - pos;
     if (!back_possible && !is_fibre && (dot(normal, to_center) <= -l.light_extent))
     {
         return true;
     }
 
-    Texture2D<float4> stencil_tex = ResourceDescriptorHeap[v.stencil_slot];
-    uint stencil = asuint(stencil_tex.Load(int3(pixel, 0)).y);
     uint cls = 7u & stencil;
     Texture2D<float4> rough_tex = ResourceDescriptorHeap[v.rough_slot];
     float4 rough = rough_tex.Load(int3(pixel, 0));
@@ -463,12 +474,21 @@ bool lamp_surface(LampView v, LampLight l, uint2 pixel, float dist, out LampPixe
     s.cls = cls;
     s.material = material;
     s.tmin_add = tmin_add;
-    s.lod_scale = l.lod_size * rsqrt(dot(to_center, to_center));
+    s.lod_scale = l.lod_size * rsqrt(max(dot(to_center, to_center), 1e-12f));
     return false;
 }
 
+// Load one 128x128x8 STBN slice per pixel per frame so Cranley-Patterson shifted Sobol
+// preserves 2D spatial blue noise and 8-frame inter-frame temporal STBN anti-correlation.
+float3 lamp_noise(LampView v, LampLight l, uint2 pixel)
+{
+    Buffer<float4> noise_buf = ResourceDescriptorHeap[v.noise_slot];
+    uint noise = asuint(noise_buf.Load(lamp_noise_index(pixel, l.index, v.frame)).x);
+    return 0.00390625f * (0.5f + float3((noise >> 8u) & 255u, noise & 255u, (noise >> 16u) & 255u));
+}
+
 // Single unified ray trace helper: one RayQuery and one shadow_rays_body call site for both fixed and heap TLAS.
-LampRayHit lamp_trace_ray(LampView v, LampLight l, LampPixel s, uint2 pixel, uint sample_frame)
+LampRayHit lamp_trace_ray(LampView v, LampLight l, LampPixel s, float3 base_u, uint r_idx)
 {
     LampRayHit res;
     res.lit = true;
@@ -479,16 +499,26 @@ LampRayHit lamp_trace_ray(LampView v, LampLight l, LampPixel s, uint2 pixel, uin
         return res;
     }
 
-    Buffer<float4> noise_buf = ResourceDescriptorHeap[v.noise_slot];
-    uint noise = asuint(noise_buf.Load(lamp_noise_index(pixel, l.index, sample_frame)).x);
-    float u2 = 0.00390625f * (0.5f + float(noise & 255u));
-    float u1 = 0.00390625f * (0.5f + float((noise >> 8u) & 255u));
-    float u3 = 0.00390625f * (0.5f + float((noise >> 16u) & 255u));
+    // Exact 16-point 2D Sobol (0,4,2)-net scaled by 1/16: every power-of-2 prefix
+    // (1, 2, 4, 8, 16) is an unbiased stratified (0,m,2)-net on the area light.
+    // Because base_u is an odd half-integer / 256 and sob * 0.0625 is an even multiple / 256,
+    // u.xy can never equal 0.5 (so `q.x` and `q.y` in reset_light_point are guaranteed non-zero).
+    static const uint2 SOBOL16[16] = {
+        uint2( 0u,  0u), uint2( 8u,  8u), uint2( 4u, 12u), uint2(12u,  4u),
+        uint2( 2u, 10u), uint2(10u,  2u), uint2( 6u,  6u), uint2(14u, 14u),
+        uint2( 1u, 15u), uint2( 9u,  7u), uint2( 5u,  3u), uint2(13u, 11u),
+        uint2( 3u,  5u), uint2(11u, 13u), uint2( 7u,  9u), uint2(15u,  1u)
+    };
+    uint2 sob = SOBOL16[r_idx & 15u];
+    float3 u = frac(base_u + float3(float(sob.x), float(sob.y), float(sob.x)) * 0.0625f);
+    float u1 = u.x;
+    float u2 = u.y;
+    float u3 = u.z;
 
     float offset = max(min(0.0500000007450580596923828125f, max(s.slope * (1.0f + u3), s.off_min)) + s.off_add, s.thick);
     float3 origin = s.pos + s.normal * offset;
     float3 to_point = reset_light_point(l.shape, l.centre - origin, l.axis_a, l.axis_b, l.size, u1, u2);
-    float d2 = dot(to_point, to_point);
+    float d2 = max(dot(to_point, to_point), 1e-12f);
     float reach = sqrt(d2);
     float3 direction = to_point * rsqrt(d2);
     float ndotl = dot(s.normal, direction);
@@ -508,7 +538,8 @@ LampRayHit lamp_trace_ray(LampView v, LampLight l, LampPixel s, uint2 pixel, uin
             if (s.curve != 0u)
             {
                 float3 k = asfloat(lamp_load3_fast(v.curves_slot, v.curves_shift, s.curve * 48u + 36u));
-                depth = exp2(k.x * log2(1.0f - s.back)) * (k.z - k.y) + k.y;
+                float rem = saturate(1.0f - s.back);
+                depth = ((rem > 0.0f) ? exp2(k.x * log2(rem)) : 0.0f) * (k.z - k.y) + k.y;
             }
             origin = s.pos - s.normal * depth;
             offset = -depth;
@@ -695,12 +726,10 @@ LampView lamp_load_view(uint T0, uint T1, LampBlock lamp_cbv)
     v.page_counter_slot = min(pc_raw, 999999u);
     v.page_counter_shift = lamp_shift_u(pc_raw);
     v.vtable_out_slot = lamp_tex_slot(T1, 640u);
+    v.class_table_out_slot = lamp_tex_slot(T1, 544u);
+    v.atlas_history_slot = lamp_tex_slot(T1, 576u);
     v.atlas_final_slot = lamp_tex_slot(T1, 608u);
     v.tile_flags_slot = lamp_tex_slot(T1, 672u);
-    uint tf_w, tf_h;
-    RWTexture2D<float4> tf_tex = ResourceDescriptorHeap[v.tile_flags_slot];
-    tf_tex.GetDimensions(tf_w, tf_h);
-    v.tile_flags_max = int2(max(WaveReadLaneFirst(tf_w), 1u) - 1u, max(WaveReadLaneFirst(tf_h), 1u) - 1u);
 
     v.prev_vtable_slot = lamp_tex_slot(T1, 320u);
     uint pb_raw = lamp_slot_u(T1, 128u);
@@ -788,23 +817,17 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
 
     RWTexture2D<float4> tile_flags = ResourceDescriptorHeap[v.tile_flags_slot];
     RWTexture2D<float4> vtable_out = ResourceDescriptorHeap[v.vtable_out_slot];
+    RWTexture2D<float4> class_table_out = ResourceDescriptorHeap[v.class_table_out_slot];
 
-    // 5-tap incoming moving-tile flag read (center + 4 cardinal neighbors, clamped) by lane 0.
+    // Single-tile incoming moving-tile flag read (avoids concurrent RW races across workgroups
+    // and cross-light vtable atlas bleed from reading neighboring lights' cells).
     uint old_flag = 0u;
-    uint neigh_flags = 0u;
     if (WaveIsFirstLane())
     {
-        int2 c = int2(vt_coord);
-        int2 m = v.tile_flags_max;
-        old_flag = asuint(tile_flags[uint2(clamp(c, 0, m))].x);
-        neigh_flags = old_flag
-            | asuint(tile_flags[uint2(clamp(c + int2(-1, 0), 0, m))].x)
-            | asuint(tile_flags[uint2(clamp(c + int2( 1, 0), 0, m))].x)
-            | asuint(tile_flags[uint2(clamp(c + int2( 0,-1), 0, m))].x)
-            | asuint(tile_flags[uint2(clamp(c + int2( 0, 1), 0, m))].x);
+        old_flag = asuint(tile_flags[vt_coord].x);
     }
     old_flag = WaveReadLaneFirst(old_flag);
-    bool tile_moving = ((WaveReadLaneFirst(neigh_flags) & 2u) != 0u) || l.light_moved || v.global_reset;
+    bool tile_moving = ((old_flag & 2u) != 0u) || l.light_moved || v.global_reset;
 
     // Non-short-circuiting bitwise uint ops: DXC -HV 2021 -O3 sinks @dx.op.waveAnyTrue
     // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
@@ -814,6 +837,7 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
         {
             tile_flags[vt_coord] = asfloat(old_flag & 16u).xxxx;
             vtable_out[vt_coord] = asfloat(0u).xxxx;
+            class_table_out[vt_coord] = asfloat(0u).xxxx;
         }
         return;
     }
@@ -829,8 +853,14 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
     float vis0 = (in0 && !surf0) ? 1.0f : 0.0f;
     float vis1 = (in1 && !surf1) ? 1.0f : 0.0f;
     bool wave_hit_moved = false;
+    bool wave_movable = false;
+    bool wave_glossy = false;
+    bool wave_skin = false;
     bool did_pass1 = false;
-    uint extra_rays = 0u;
+    bool disagree = false;
+    bool turn0_was_lit = false;
+    uint probe_rays = (LAMP_TILES <= 2u) ? 2u : 1u;
+    uint extra_rays = probe_rays - 1u;
 
     // Unified 2-turn loop: one RayQuery and one shadow_rays_body site in the compiled DXIL.
     [loop] for (uint turn = 0u; turn < 2u; turn++)
@@ -844,12 +874,38 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
         {
             LampPixel s = (LampPixel)0;
             bool away = true;
+            bool movable = false;
+            bool glossy = false;
+            bool skin = false;
             if (mine)
             {
-                away = lamp_surface(v, l, px, dist, s);
+                away = lamp_surface(v, l, px, dist, s, movable, glossy, skin);
+            }
+            // Non-short-circuiting bitwise uint ops: DXC -HV 2021 -O3 sinks @dx.op.waveAnyTrue
+            // into &&/|| short-circuit arms, miscompiling wave votes over divergent lanes.
+            bool turn_movable = WaveActiveAnyTrue((uint(mine) & uint(movable)) != 0u);
+            bool turn_glossy = WaveActiveAnyTrue((uint(mine) & uint(glossy)) != 0u);
+            bool turn_skin = WaveActiveAnyTrue((uint(mine) & uint(skin)) != 0u);
+            wave_movable = (uint(wave_movable) | uint(turn_movable)) != 0u;
+            wave_glossy = (uint(wave_glossy) | uint(turn_glossy)) != 0u;
+            wave_skin = (uint(wave_skin) | uint(turn_skin)) != 0u;
+
+            if (turn == 0u)
+            {
+                if (wave_movable)
+                {
+                    probe_rays = 8u;
+                    extra_rays = 7u;
+                }
+                else if (tile_moving)
+                {
+                    probe_rays = 4u;
+                    extra_rays = 3u;
+                }
             }
 
-            uint ray_count = (turn == 0u) ? 1u : (1u + extra_rays);
+            uint ray_count = (turn == 0u) ? probe_rays : (1u + extra_rays);
+            float3 base_u = (mine && !away) ? lamp_noise(v, l, px) : float3(0.5f, 0.5f, 0.5f);
             float sum = 0.0f;
             bool hit_m = false;
 
@@ -858,22 +914,64 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
                 bool reached = false;
                 if (mine && !away)
                 {
-                    LampRayHit rh = lamp_trace_ray(v, l, s, px, v.frame + (r_idx << 1u));
+                    LampRayHit rh = lamp_trace_ray(v, l, s, base_u, r_idx);
                     reached = rh.lit;
                     hit_m = hit_m || rh.hit_moved;
                 }
                 sum += reached ? 1.0f : 0.0f;
 
-                if ((turn == 0u) && (r_idx == 0u))
+                if ((turn == 0u) && (r_idx == (probe_rays - 1u)))
                 {
                     wave_hit_moved = WaveActiveAnyTrue(hit_m);
-                    float v0_probe = mine ? (reached ? 1.0f : 0.0f) : vis0;
-                    bool any_lit0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe > 0.5f)) != 0u);
-                    bool any_dark0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe < 0.5f)) != 0u);
-                    if (any_lit0 && any_dark0)
+                    float v0_probe = mine ? sum : (vis0 * float(probe_rays));
+                    bool any_lit0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe > 0.0f)) != 0u);
+                    bool any_dark0 = WaveActiveAnyTrue((uint(in0) & uint(v0_probe < float(probe_rays))) != 0u);
+                    disagree = (uint(any_lit0) & uint(any_dark0)) != 0u;
+                    turn0_was_lit = any_lit0;
+                    if (disagree)
                     {
-                        extra_rays = 3u;
-                        ray_count = 4u;
+                        if (wave_skin)
+                        {
+                            extra_rays = 15u;
+                            ray_count = 16u;
+                        }
+                        else if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
+                        {
+                            extra_rays = 7u;
+                            ray_count = 8u;
+                        }
+                        else if (ray_count < 4u)
+                        {
+                            extra_rays = 3u;
+                            ray_count = 4u;
+                        }
+                    }
+                }
+                else if ((turn == 1u) && !disagree && (ray_count < (wave_skin ? 16u : 8u)) && (r_idx == (probe_rays - 1u)))
+                {
+                    // If Turn 0 falsely agreed unanimously on a sparse grazing edge,
+                    // let Turn 1 catch the disagreement and escalate instead of outputting low-spp noise.
+                    bool t1_hit_moved = WaveActiveAnyTrue(hit_m);
+                    wave_hit_moved = (uint(wave_hit_moved) | uint(t1_hit_moved)) != 0u;
+                    float v1_probe = mine ? sum : (vis1 * float(probe_rays));
+                    uint t1_diff_lane = turn0_was_lit
+                        ? (uint(in1) & uint(v1_probe < float(probe_rays)))
+                        : (uint(in1) & uint(v1_probe > 0.0f));
+                    bool t1_disagree = WaveActiveAnyTrue(t1_diff_lane != 0u);
+                    if (t1_disagree)
+                    {
+                        if (wave_skin)
+                        {
+                            ray_count = 16u;
+                        }
+                        else if (tile_moving || wave_hit_moved || wave_movable || wave_glossy)
+                        {
+                            ray_count = 8u;
+                        }
+                        else if (ray_count < 4u)
+                        {
+                            ray_count = 4u;
+                        }
                     }
                 }
             }
@@ -889,22 +987,15 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
         if (turn == 0u)
         {
             vis0 = vis;
-            // 4-neighbor depth continuity check for p1 (executed uniformly in all 32 lanes).
+            // Direct p0-vs-p1 depth continuity check (avoids cross-silhouette bleed from 4-peer scan).
             float inv1 = surf1 ? (1.0f / dist1) : 0.0f;
-            bool similar = false;
-            [unroll] for (uint o = 0u; o < 4u; o++)
-            {
-                uint peer = (lane & ~3u) | ((lane & 3u) ^ o);
-                float other_d = WaveReadLaneAt(dist0, peer);
-                bool other_surf = WaveReadLaneAt(surf0, peer);
-                bool match = (surf1 == other_surf) && (!surf1 || (0.1f > abs((-other_d) * inv1 + 1.0f)));
-                similar = similar || match;
-            }
+            bool similar = (surf1 == surf0) && (!surf1 || (0.1f > abs((-dist0) * inv1 + 1.0f)));
             bool any_lit0 = WaveActiveAnyTrue((uint(in0) & uint(vis0 > 0.0f)) != 0u);
             bool any_dark0 = WaveActiveAnyTrue((uint(in0) & uint(vis0 < 1.0f)) != 0u);
-            bool disagree = (uint(any_lit0) & uint(any_dark0)) != 0u;
+            disagree = (uint(any_lit0) & uint(any_dark0)) != 0u;
+            turn0_was_lit = any_lit0;
             bool any_dissimilar1 = WaveActiveAnyTrue((uint(in1) & uint(!similar)) != 0u);
-            bool need_pass1 = (uint(disagree) | uint(any_dissimilar1)) != 0u;
+            bool need_pass1 = (uint(disagree) | uint(any_dissimilar1) | uint(tile_moving) | uint(wave_movable)) != 0u;
             if (!need_pass1)
             {
                 uint prev_vt = 4294967295u;
@@ -945,6 +1036,7 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
             uint prev_vt = lamp_prev_value_fast(v, l, !moving_reset, tile);
             uint cval = any_lit0 ? 255u : 0u;
             vtable_out[vt_coord] = asfloat(lamp_constant(true, cval, any_lit0 ? 1.0f : 0.0f, prev_vt, 32u)).xxxx;
+            class_table_out[vt_coord] = asfloat(0u).xxxx;
         }
         return;
     }
@@ -960,11 +1052,14 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
             uint prev_vt = lamp_prev_value_fast(v, l, !moving_reset, tile);
             uint cval = any_lit ? 255u : 0u;
             vtable_out[vt_coord] = asfloat(lamp_constant(true, cval, any_lit ? 1.0f : 0.0f, prev_vt, 64u)).xxxx;
+            class_table_out[vt_coord] = asfloat(0u).xxxx;
         }
         return;
     }
 
-    // Paged tile: allocate one 8x8 page and write full 8-bit linear visibility directly to atlas_final.
+    // Paged tile: allocate one 8x8 page and write full 8-bit linear visibility directly to atlas_final,
+    // plus mirrored 6-bit history + class=0 to atlas_history (T1 + 576) and page_id to class_table_out (T1 + 544)
+    // so toggling RR off does not read stale non-RR history.
     RWByteAddressBuffer counter = ResourceDescriptorHeap[v.page_counter_slot];
     uint page_id = 0u;
     if (WaveIsFirstLane())
@@ -979,18 +1074,27 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
         {
             uint prev_max;
             counter.InterlockedMax(lamp_at(v.page_counter_shift, 4u), page_id, prev_max);
-            vtable_out[vt_coord] = asfloat(256u + page_id).xxxx;
+            uint page_word = 256u + page_id;
+            vtable_out[vt_coord] = asfloat(page_word).xxxx;
+            class_table_out[vt_coord] = asfloat(page_word).xxxx;
         }
         uint page_row = page_id / v.atlas_cols;
         uint page_col = page_id - page_row * v.atlas_cols;
         uint2 page_xy = uint2(page_col << 3u, page_row << 3u);
         uint2 loc0 = p0 - tile_origin;
         uint2 loc1 = p1 - tile_origin;
-        uint b0 = uint(mad(clamp(vis0, 0.0f, 1.0f), 255.0f, 0.5f));
-        uint b1 = uint(mad(clamp(vis1, 0.0f, 1.0f), 255.0f, 0.5f));
+        float cv0 = clamp(vis0, 0.0f, 1.0f);
+        float cv1 = clamp(vis1, 0.0f, 1.0f);
+        uint b0 = uint(mad(cv0, 255.0f, 0.5f));
+        uint b1 = uint(mad(cv1, 255.0f, 0.5f));
+        uint h0 = uint(mad(cv0, 63.0f, 0.5f)) << 2u;
+        uint h1 = uint(mad(cv1, 63.0f, 0.5f)) << 2u;
         RWTexture2D<float4> atlas = ResourceDescriptorHeap[v.atlas_final_slot];
+        RWTexture2D<float4> atlas_hist = ResourceDescriptorHeap[v.atlas_history_slot];
         atlas[page_xy + loc0] = asfloat(b0).xxxx;
         atlas[page_xy + loc1] = asfloat(b1).xxxx;
+        atlas_hist[page_xy + loc0] = asfloat(h0).xxxx;
+        atlas_hist[page_xy + loc1] = asfloat(h1).xxxx;
     }
     else
     {
@@ -1000,6 +1104,7 @@ void lamp_tile(LampView v, LampLight l, uint2 tile, uint lane)
         {
             uint prev_vt = lamp_prev_value_fast(v, l, !moving_reset, tile);
             vtable_out[vt_coord] = asfloat(lamp_constant(false, 0u, sum_vis / max(in_cnt, 1.0f), prev_vt, 64u)).xxxx;
+            class_table_out[vt_coord] = asfloat(0u).xxxx;
         }
     }
 }
@@ -1040,12 +1145,16 @@ void main(uint3 gid : SV_GroupID)
     {
         if (WaveIsFirstLane())
         {
+            RWTexture2D<float4> tile_flags = ResourceDescriptorHeap[v.tile_flags_slot];
             RWTexture2D<float4> vtable_out = ResourceDescriptorHeap[v.vtable_out_slot];
+            RWTexture2D<float4> class_table_out = ResourceDescriptorHeap[v.class_table_out_slot];
             [unroll] for (uint t = 0u; t < LAMP_TILES; t++)
             {
                 uint2 tile = base_tile + uint2(t & 1u, t >> 1u);
                 uint2 vt_coord = uint2(light.vtable_base + int2(tile));
+                tile_flags[vt_coord] = asfloat(0u).xxxx;
                 vtable_out[vt_coord] = asfloat(255u).xxxx;
+                class_table_out[vt_coord] = asfloat(0u).xxxx;
             }
         }
         return;

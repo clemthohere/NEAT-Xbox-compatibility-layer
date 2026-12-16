@@ -52,20 +52,23 @@ float3 reset_light_point(uint shape, float3 to_light, float3 a, float3 b, float2
     float3 c = cross(a, b);
     // The square to the unit disk, concentric (shapes 0 and 1).
     bool wide = abs(q.x) > abs(q.y);
-    float turn = wide ? (0.785398185253143310546875f * (q.y / q.x)) : (1.57079637050628662109375f - 0.785398185253143310546875f * (q.x / q.y));
+    float turn = wide
+        ? (0.785398185253143310546875f * (q.y / q.x))
+        : ((q.y != 0.0f) ? (1.57079637050628662109375f - 0.785398185253143310546875f * (q.x / q.y)) : 0.0f);
     float2 disk = (wide ? q.x : q.y) * float2(cos(turn), sin(turn));
     float3 p;
     if (shape == 0u)
     {
         // A sphere: a direction in its cone, met with the plane through its centre.
         float d2 = dot(to_light, to_light);
-        float d = sqrt(d2);
+        float d = sqrt(max(1e-12f, d2));
         float3 n = to_light / d;
         float3 up = (abs(n.z) < 0.9900000095367431640625f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
         float3 t = normalize(cross(up, n));
         float3 s = cross(n, t);
-        float2 e = sqrt(size.x * size.x / max(9.9999997473787516355514526367188e-05f, d2)) * disk;
-        float3 w = n * sqrt(1.0f - dot(e, e)) + t * e.x + s * e.y;
+        float sin2 = min(size.x * size.x / max(1e-4f, d2), 1.0f);
+        float2 e = sqrt(sin2) * disk;
+        float3 w = n * sqrt(max(0.0f, 1.0f - dot(e, e))) + t * e.x + s * e.y;
         p = w * (d / max(9.9999997473787516355514526367188e-05f, dot(w, n)));
     }
     else if (shape == 1u)
@@ -77,19 +80,21 @@ float3 reset_light_point(uint shape, float3 to_light, float3 a, float3 b, float2
     {
         // A tube along `a`: the angle along it uniform in its sine, then across it.
         float3 v = to_light - (0.5f * size.y) * a;
-        float v2 = dot(v, v);
+        float v2 = max(dot(v, v), 1e-12f);
         float t0 = dot(a, v);
-        float h2 = v2 - t0 * t0;
+        float h2 = max(v2 - t0 * t0, 1e-12f);
         float t1 = t0 + size.y;
         float s0 = t0 * rsqrt(v2);
-        float s1 = t1 * rsqrt(t1 * t1 + h2);
+        float s1 = t1 * rsqrt(max(t1 * t1 + h2, 1e-12f));
         float s = s0 + u2 * (s1 - s0);
-        float3 w = (v - a * t0) * (rsqrt(h2) * sqrt(1.0f - s * s)) + a * s;
-        float3 n = normalize(a * dot(w, a) - w);
+        float3 w = (v - a * t0) * (rsqrt(h2) * sqrt(max(0.0f, 1.0f - s * s))) + a * s;
+        float3 n_raw = a * dot(w, a) - w;
+        float3 n = n_raw * rsqrt(max(dot(n_raw, n_raw), 1e-12f));
         float den = dot(n, w);
-        float at = dot(v + size.x * n, n) / den;
+        float at = (9.9999997473787516355514526367188e-05f < abs(den)) ? (dot(v + size.x * n, n) / den) : -1.0f;
         bool met = (9.9999997473787516355514526367188e-05f < abs(den)) && (0.0f <= at);
-        p = w * (met ? at : -1.0f) + normalize(cross(w, a)) * (q.y * size.x);
+        float3 wa = cross(w, a);
+        p = w * (met ? at : -1.0f) + (wa * rsqrt(max(dot(wa, wa), 1e-12f))) * (q.y * size.x);
     }
     else
     {
@@ -145,7 +150,8 @@ float reset_ray(ResetPixel s, uint table, uint light, uint2 pixel, uint frame, u
             {
                 uint curves = reset_slot(table, 1440u);
                 float3 k = asfloat(uint3(reset_load(curves, s.curve * 48u + 36u), reset_load(curves, s.curve * 48u + 40u), reset_load(curves, s.curve * 48u + 44u)));
-                depth = exp2(k.x * log2(1.0f - s.back)) * (k.z - k.y) + k.y;
+                float rem = saturate(1.0f - s.back);
+                depth = ((rem > 0.0f) ? exp2(k.x * log2(rem)) : 0.0f) * (k.z - k.y) + k.y;
             }
             origin = s.pos - s.normal * depth;
             offset = -depth;

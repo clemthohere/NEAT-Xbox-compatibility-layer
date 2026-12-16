@@ -8308,24 +8308,13 @@ void comp_main()
                     _33231 = _31745;
                     _33232 = asuint(_32614);
                 }
-                uint _33258;
-                if (countbits(WaveActiveBallot(!(WaveReadLaneAt(_33228, firstbitlow(WaveActiveBallot(true).x)) == _33228)).x) != 0u)
-                {
-                    _33258 = 0u;
-                }
-                else
-                {
-                    _33258 = ((_33229 == _33228) && (((countbits(WaveActiveBallot(!(WaveReadLaneAt(_33229, firstbitlow(WaveActiveBallot(true).x)) == _33229)).x) != 0u) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
-                }
-                uint _33284;
-                if (countbits(WaveActiveBallot(!(WaveReadLaneAt(_33231, firstbitlow(WaveActiveBallot(true).x)) == _33231)).x) != 0u)
-                {
-                    _33284 = 0u;
-                }
-                else
-                {
-                    _33284 = ((_33227 == _33231) && (((countbits(WaveActiveBallot(!(WaveReadLaneAt(_33227, firstbitlow(WaveActiveBallot(true).x)) == _33227)).x) != 0u) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
-                }
+                uint _33258_first = firstbitlow(WaveActiveBallot(true).x);
+                bool _33258_u0 = countbits(WaveActiveBallot(WaveReadLaneAt(_33228, _33258_first) != _33228).x) == 0u;
+                bool _33258_u1 = countbits(WaveActiveBallot(WaveReadLaneAt(_33229, _33258_first) != _33229).x) == 0u;
+                uint _33258 = ((uint(_33258_u0) & uint(_33258_u1) & uint(_33229 == _33228)) != 0u) ? 4294967295u : 0u;
+                bool _33284_u0 = countbits(WaveActiveBallot(WaveReadLaneAt(_33231, _33258_first) != _33231).x) == 0u;
+                bool _33284_u1 = countbits(WaveActiveBallot(WaveReadLaneAt(_33227, _33258_first) != _33227).x) == 0u;
+                uint _33284 = ((uint(_33284_u0) & uint(_33284_u1) & uint(_33227 == _33231)) != 0u) ? 4294967295u : 0u;
                 uint _33291 = WaveActiveMin((_33231 < _33227) ? _33231 : _33227);
                 float _33293 = WaveActiveSum(asfloat(_33232));
                 float _33295 = WaveActiveSum(asfloat(_33230));

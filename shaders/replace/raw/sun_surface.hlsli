@@ -338,8 +338,9 @@ float3 sun_shading(SunView v, uint2 pixel, uint kind, float3 normal, float4 cove
         float2 e = cover.yz * 2.0f + (-1.0f);
         float3 w = along * e.x + beside * e.y;
         float3 shape = sun_block4(sun_block(v.title, 2112u), 80u).xyz;
-        float3 low = shape.y * (w * -rsqrt(w.z * w.z + (w.x * w.x + w.y * w.y)) - axis) + axis;
-        float3 high = (axis - low) * exp2(shape.z * log2(clamp(sqrt(e.x * e.x + e.y * e.y) * shape.x, 0.0f, 1.0f))) + low;
+        float3 low = shape.y * (w * -rsqrt(max(dot(w, w), 1e-12f)) - axis) + axis;
+        float rad = clamp(sqrt(e.x * e.x + e.y * e.y) * shape.x, 0.0f, 1.0f);
+        float3 high = (axis - low) * ((rad > 0.0f) ? exp2(shape.z * log2(rad)) : 0.0f) + low;
         bent = sun_unit(amount * (sun_unit(high) - normal) + normal);
     }
     return (blends != 0u) ? sun_unit((mixed - bent) * weight + bent) : bent;

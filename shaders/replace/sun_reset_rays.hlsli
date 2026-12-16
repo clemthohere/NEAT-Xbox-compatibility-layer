@@ -217,7 +217,8 @@ float sun_ray(SunPixel s, SunLight sun, uint table, uint slice, uint2 shift, Sam
             {
                 uint curves = sun_slot(table, 640u);
                 float3 k = asfloat(uint3(sun_load(curves, s.curve * 48u + 36u), sun_load(curves, s.curve * 48u + 40u), sun_load(curves, s.curve * 48u + 44u)));
-                depth = exp2(k.x * log2(1.0f - s.back)) * (k.z - k.y) + k.y;
+                float rem = saturate(1.0f - s.back);
+                depth = ((rem > 0.0f) ? exp2(k.x * log2(rem)) : 0.0f) * (k.z - k.y) + k.y;
             }
             origin = s.pos - s.normal * depth;
         }
