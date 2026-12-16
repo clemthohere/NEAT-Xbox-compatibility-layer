@@ -49,7 +49,7 @@ fn main() {
         .into_iter()
         .filter_map(|key| env::var(key).ok())
         .find(|v| !v.is_empty())
-        .unwrap_or_else(|| "clemthohere/whiskey-multithread".to_owned());
+        .unwrap_or_else(|| "clemthohere/NEAT-Xbox-compatibility-layer".to_owned());
     if !repo.is_empty() {
         let (owner, project) = repo.split_once('/').expect("Expected GitHub owner/repo");
         for part in [owner, project] {

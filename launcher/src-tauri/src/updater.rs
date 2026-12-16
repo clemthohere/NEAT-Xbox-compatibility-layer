@@ -847,15 +847,15 @@ mod tests {
         let text = format!("# release sums\n{hash}  neat-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
         assert_eq!(
-            verified_digest(&text, "clemthohere/whiskey-multithread", "0.2.5").unwrap(),
+            verified_digest(&text, "clemthohere/NEAT-Xbox-compatibility-layer", "0.2.5").unwrap(),
             hash
         );
         let star = format!("{} *dist/neat-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
         assert_eq!(parse_checksum("badhash  neat-win64.zip", ASSET_NAME), None);
-        assert!(verified_digest("badhash  neat-win64.zip", "clemthohere/whiskey-multithread", "0.2.5").is_err());
+        assert!(verified_digest("badhash  neat-win64.zip", "clemthohere/NEAT-Xbox-compatibility-layer", "0.2.5").is_err());
         let bad_sig = format!("{text}# RSA-SHA256 {}\n", "00".repeat(384));
-        assert!(verified_digest(&bad_sig, "clemthohere/whiskey-multithread", "0.2.5").is_err());
+        assert!(verified_digest(&bad_sig, "clemthohere/NEAT-Xbox-compatibility-layer", "0.2.5").is_err());
     }
 
     #[test]

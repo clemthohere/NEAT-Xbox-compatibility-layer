@@ -198,7 +198,7 @@ if ($SkipBuild) {
             $updateRepo = $Matches[1]
         }
     }
-    if (-not $updateRepo) { $updateRepo = "clemthohere/whiskey-multithread" }
+    if (-not $updateRepo) { $updateRepo = "clemthohere/NEAT-Xbox-compatibility-layer" }
     Write-Host "NEAT release feed is $updateRepo"
 
     # neat-launcher.exe: the web UI, then the Tauri program that embeds it.
