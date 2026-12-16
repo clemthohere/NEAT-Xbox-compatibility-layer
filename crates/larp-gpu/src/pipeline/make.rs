@@ -703,7 +703,7 @@ impl Pending {
     }
 
     /// Whether it is a compute pipeline.
-    fn computes(&self) -> bool {
+    pub(crate) fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
@@ -940,6 +940,50 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Whether background pipeline workers are active for non-blocking prewarm.
+pub(crate) fn can_prewarm() -> bool {
+    workers()
+}
+
+/// `LARP_QUAD_PREWARM` (`super::prewarm_quad`): queues the quad mask
+/// variant `q` in the background before any draw asks for it, and keeps it
+/// under the drawn-preload RAM floor (`TIER_DRAWN`) so the title's first
+/// screen-door fade finds it compiled instead of popping whole. Never waits
+/// and never compiles synchronously when background workers are disabled.
+pub(crate) fn prewarm(q: &Arc<Pending>) -> bool {
+    if !workers()
+        || q.base.is_none()
+        || q.computes()
+        || q.made.get().is_some()
+        || q.warmed.load(Ordering::Relaxed)
+        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || super::skipped_shader(&q.shaders).is_some()
+        || q.shaders.is_empty()
+    {
+        return false;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.made.get().is_some()
+        || q.warmed.load(Ordering::Relaxed)
+        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    // Mark TIER_DRAWN under QUEUE lock before push so Queue::push places it in
+    // `preload_drawn` and workers always observe the tier before make().
+    q.mark_preload_drawn();
+    if let Some(new) = queue.push(q, QUEUED) {
+        if new {
+            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        for work in Work::wake_targets(QUEUED) {
+            work.signal().notify_one();
+        }
+        return true;
+    }
+    false
 }
 
 /// Non-blocking peek: returns the host pipeline only if already compiled,
