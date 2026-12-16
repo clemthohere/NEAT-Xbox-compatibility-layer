@@ -35,14 +35,6 @@ NEAT native RR path (automatic while RR is active):
 - **A launcher that stays out of your way:** Pick a 1-click **Medium**, **High**, or **Ultra** Series X preset—or tweak all 81 engine settings while seeing their *actual* console default values instead of opaque `"Auto"` labels. Pre-compile shaders and pipelines offline with the game closed, let NEAT auto-prune old caches under a 12 GiB default cap, and close the launcher automatically on Play to free up RAM. If a GPU driver crash ever happens, NEAT tells you the real DXGI error code instead of guessing "out of VRAM."
 - **Easy upgrade:** Upgrading from recent VODKA (`v0.7.2+`) or Whiskey builds keeps your existing shader cache—**no full shader rebuild**.
 
-### Visual comparison: NEAT vs. VODKA v0.7.6 (1:1 native 4K crops)
-
-<p align="center">
-  <img width="100%" alt="NEAT vs. VODKA v0.7.6 — 1:1 native 4K crops (driveway sun/palm shadows, motel overhang/foliage, pool reflections) with 8x amplified difference" src="https://github.com/user-attachments/assets/7988345a-6ed6-4d75-97aa-682be3c917fa" />
-  <br>
-  <sub><em>3840×2160 native backbuffer 1:1 crops (Series X, Hardware DXR, DLSS Performance + Ray Reconstruction, Frame Generation off): <strong>NEAT</strong> (left) vs. <strong>VODKA v0.7.6</strong> (middle) vs. 8× amplified <code>|diff|</code> (right).</em></sub>
-</p>
-
 ---
 
 ## Quick start
