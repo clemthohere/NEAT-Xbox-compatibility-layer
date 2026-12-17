@@ -2285,7 +2285,7 @@ fn told(address: u64) {
     if crate::mips::is_handle(address) {
         crate::descriptor::stage::mips_changed(&[address]);
     } else {
-        crate::descriptor::stage::changed(address, address + 1);
+        crate::descriptor::stage::placed_texture_changed(address);
     }
 }
 

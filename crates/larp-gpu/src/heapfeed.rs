@@ -354,9 +354,29 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// Maximum announcement size buffered into cached RAM for coalescing before
-/// upload staging (`heapfeed` small-write coalescer).
+/// The legacy threshold and the largest snapshot supported by window replay.
 const SMALL_MAX: usize = 4096;
+const MID_MAX: usize = 16 << 10;
+const _: () = assert!(MID_MAX <= u16::MAX as usize && SMALL_MAX <= MID_MAX);
+
+/// The largest announcement taken by the small-write coalescer: [`MID_MAX`],
+/// or [`SMALL_MAX`] with `LARP_HEAPFEED_COALESCE=0`;
+/// `LARP_HEAPFEED_SMALL_MAX=<bytes>` sets it within those two.
+fn small_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        if !crate::optimization("LARP_HEAPFEED_COALESCE") {
+            return SMALL_MAX;
+        }
+        small_max_from(std::env::var("LARP_HEAPFEED_SMALL_MAX").ok().as_deref())
+    })
+}
+
+/// [`small_max`] from `LARP_HEAPFEED_SMALL_MAX`'s value (switch on).
+fn small_max_from(var: Option<&str>) -> usize {
+    var.and_then(|v| v.trim().parse::<usize>().ok()).map_or(MID_MAX, |v| v.clamp(SMALL_MAX, MID_MAX))
+}
+
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
@@ -384,6 +404,18 @@ fn coalesce_gap() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(COALESCE_GAP)
     })
+}
+
+fn parallel_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_HEAP_DIRECT_STRIPES")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+fn fast_feed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_HEAP_FAST_DRAIN")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
 }
 
 fn coalesce_on() -> bool {
@@ -607,11 +639,11 @@ fn assemble_block_with<'a, W: SmallEntry>(
         return;
     }
     // Split windows share the whole address-sorted group. Only a small
-    // write starting within SMALL_MAX bytes of the window can reach it
+    // write starting within MID_MAX bytes of the window can reach it
     // from the left. Keep the full group for retries and queue sequencing.
     debug_assert!(group.is_sorted_by_key(|w| w.at()));
-    debug_assert!(group.iter().all(|w| w.len() as usize <= SMALL_MAX));
-    let floor = span_start.saturating_sub(SMALL_MAX as u64);
+    debug_assert!(group.iter().all(|w| w.len() as usize <= MID_MAX));
+    let floor = span_start.saturating_sub(MID_MAX as u64);
     let first = if group.first().is_some_and(|w| w.at() < floor) {
         group.partition_point(|w| w.at() < floor)
     } else {
@@ -1013,7 +1045,13 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
+        // Buffered direct fallbacks can straddle an in-place write. Never
+        // bridge those gaps with a later snapshot of unrelated title bytes.
+        let max_gap = if self.cards_own.is_empty() || check_active || (self.direct != 0 && parallel_direct()) {
+            0
+        } else {
+            coalesce_gap()
+        };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -1143,7 +1181,7 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        if coalesce_on() && byte_len <= small_max() {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
@@ -1232,8 +1270,12 @@ impl Feed {
         if self.direct == 0 {
             return Ok(false);
         }
-        // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
+        // Keep consecutive copy-only announcements in cached scratch.
+        // A candidate in-place write must still pass the full stripe test
+        // AFTER pending uploads have been flushed and marked.
+        if parallel_direct() && !self.pending_small.is_empty() && !direct::may(from - start, to - start) {
+            return Ok(false);
+        }
         self.flush_pending(made)?;
         if !direct::may(from - start, to - start) {
             return Ok(false);
@@ -1292,7 +1334,7 @@ const SHARDS_MADE: usize = 8;
 struct Shard {
     staging: Staging,
     queued: Vec<Queued>,
-    /// Small announcements (`<= SMALL_MAX`) snapshotted into cached RAM under
+    /// Small announcements (`<= small_max()`) snapshotted into cached RAM under
     /// this shard's uncontended lock, then coalesced across all shards at
     /// `send()` time into a handful of large sequential `CopyBufferRegion`s.
     pending_small: Vec<ShardedSmallWrite>,
@@ -1312,6 +1354,9 @@ struct SubmitCoalescer {
     writes: Vec<ShardedSmallWrite>,
     overlap_writes: Vec<ShardedSmallWrite>,
     scratch_pool: Vec<Vec<u8>>,
+    // Swap the metadata alongside the bytes. Grow/merge the submission's
+    // flat array only after all recording workers have their locks back.
+    write_pool: Vec<Vec<ShardedSmallWrite>>,
     blocks: Vec<CoalescedBlock>,
     block_buf: Vec<u8>,
     skip_ranges: Vec<(usize, usize)>,
@@ -1326,6 +1371,7 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     writes: Vec::new(),
     overlap_writes: Vec::new(),
     scratch_pool: Vec::new(),
+    write_pool: Vec::new(),
     blocks: Vec::new(),
     block_buf: Vec::new(),
     skip_ranges: Vec::new(),
@@ -1800,6 +1846,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
     let coalesce = coalesce_on();
+    let small_max = small_max();
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
@@ -1815,7 +1862,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 // cached-RAM scratch buffer under its uncontended lock — zero
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
-                if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
+                if coalesce && byte_len <= small_max && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
                     let scratch_off = append_taken(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
                     let seq = next_seq();
@@ -1897,9 +1944,14 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
 /// `number` with all shards held briefly and released immediately; large writes
 /// are merged into `feed_queued` in [`SEQ`] order, while small writes are moved
 /// into `sc` to be coalesced completely outside the shard locks.
-/// Returns `(generation, small_min_at, small_max_end)`.
-fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64) {
+/// Returns the old generation's writers and the small-write envelope.
+fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (BatchWriters, u64, u64) {
+    let fast = fast_feed();
     let shards = shards();
+    let mut writers = BatchWriters::default();
+    if fast && sc.write_pool.len() < shards.len() {
+        sc.write_pool.resize_with(shards.len(), Vec::new);
+    }
     if sc.scratch_pool.len() < shards.len() {
         sc.scratch_pool.resize_with(shards.len(), Vec::new);
     }
@@ -1907,13 +1959,13 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
     let mut small_min = u64::MAX;
     let mut small_max = 0u64;
     let mut sources = usize::from(!feed_queued.is_empty());
-    let generation = {
+    {
         let mut held: [Option<std::sync::MutexGuard<'static, Shard>>; MAX_SHARDS] =
             [const { None }; MAX_SHARDS];
         for (slot, shard) in held.iter_mut().zip(shards.iter()) {
             *slot = Some(shard.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        let generation = next_generation();
+        writers.generation = next_generation();
         let extra: usize = held[..shards.len()]
             .iter()
             .flatten()
@@ -1936,6 +1988,9 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 ..
             } = &mut **guard;
             if !queued.is_empty() {
+                // Every unlocked upload registers under this shard lock
+                // and publishes its queue entry before releasing the lock.
+                writers.shards |= 1 << idx;
                 take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
                 feed_queued.extend(queued.drain(..));
                 if queued.capacity() > 4096 {
@@ -1946,19 +2001,34 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                if fast {
+                    std::mem::swap(pending_small, &mut sc.write_pool[idx]);
+                } else {
+                    sc.writes.append(pending_small);
+                }
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
                 *pending_max_end = 0;
             }
+            // Generation already advanced with ALL locks held. A new
+            // announcement here belongs to the next submission.
+            if fast {
+                *slot = None;
+            }
         }
-        generation
-    };
+    }
+    if fast && small_min < small_max {
+        sc.writes.reserve(sc.write_pool.iter().map(Vec::len).sum());
+        for writes in &mut sc.write_pool {
+            sc.writes.append(writes);
+            clear_submit_batch(writes);
+        }
+    }
     if sources > 1 {
         feed_queued.sort_unstable_by_key(|q| q.seq);
     }
-    (generation, small_min, small_max)
+    (writers, small_min, small_max)
 }
 
 /// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`] order.
@@ -2016,7 +2086,7 @@ fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
 }
 
-/// Only submissions past the spin and yield phases register here.
+/// Only submissions past the bounded spin register here.
 struct WriterWaiters(AtomicUsize);
 
 static WRITER_WAITERS: WriterWaiters = WriterWaiters(AtomicUsize::new(0));
@@ -2052,9 +2122,57 @@ impl WriterWaiters {
     }
 }
 
-/// With the locks released: waits until every writer of `generation` has
-/// finished copying its bytes into upload memory.
-fn writers_done(generation: usize) {
+#[derive(Default)]
+struct BatchWriters {
+    generation: usize,
+    shards: u32,
+}
+
+impl BatchWriters {
+    /// Once the cut releases the shards no new writer can enter the old
+    /// generation. Host submissions serialize cuts, so each acquire of
+    /// zero is final. Small writes were copied under the shard mutex.
+    fn wait(&self, counters: &[ShardWriting], waiters: &WriterWaiters) -> Option<std::time::Instant> {
+        let mut mask = self.shards;
+        let mut since = None;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let writing = &counters[index].0[self.generation];
+            if writing.load(Ordering::Acquire) != 0 {
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                    if writing.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                }
+                // Park on this writer instead of repeatedly yielding the
+                // high-priority submit thread and polling all eight shards.
+                if writing.load(Ordering::Acquire) != 0 {
+                    since.get_or_insert_with(std::time::Instant::now);
+                    waiters.wait(writing);
+                }
+            }
+        }
+        since
+    }
+}
+
+/// With locks released, publish no copy until every source is complete.
+fn writers_done(writers: BatchWriters) {
+    let since = if fast_feed() {
+        writers.wait(&SHARD_WRITING, &WRITER_WAITERS)
+    } else {
+        wait_all_writers(writers.generation)
+    };
+    if let Some(since) = since {
+        let elapsed = since.elapsed();
+        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
+        waited_long(elapsed);
+    }
+}
+
+fn wait_all_writers(generation: usize) -> Option<std::time::Instant> {
     let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
     let mut spins = 0u32;
     let busy = || {
@@ -2080,11 +2198,7 @@ fn writers_done(generation: usize) {
             }
         }
     }
-    if let Some(since) = since {
-        let elapsed = since.elapsed();
-        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
-        waited_long(elapsed);
-    }
+    since
 }
 
 const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
@@ -2394,6 +2508,70 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
+// Same granularity as the mapping's COPY and DIRECT marks. These locks
+// order only overlapping CPU memcpys. The marks, epoch and cut continue
+// to order all writes against GPU reads, independently of these locks.
+const DIRECT_STRIPE: usize = 64 << 10;
+type DirectGuards<'a> = smallvec::SmallVec<[std::sync::MutexGuard<'a, ()>; 4]>;
+
+// Fixed power-of-2 stripe lock table so a larger subsequent fed heap can
+// never panic out-of-bounds. Every stripe index maps into `0..DIRECT_BUCKETS`
+// via bitmask and locks are acquired in ascending bucket order (deadlock-free).
+const DIRECT_BUCKETS: usize = 64;
+
+fn lock_stripes(
+    locks: &[Mutex<()>],
+    ranges: impl Iterator<Item = (usize, usize)>,
+) -> DirectGuards<'_> {
+    let mut mask = 0u64;
+    let n = locks.len();
+    debug_assert!(n > 0);
+    if n <= 64 {
+        for (offset, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let first = offset / DIRECT_STRIPE;
+            let end = (offset + len).div_ceil(DIRECT_STRIPE);
+            if end - first >= n {
+                mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                break;
+            }
+            for s in first..end {
+                mask |= 1u64 << (s % n);
+            }
+        }
+        let mut guards = DirectGuards::new();
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            guards.push(locks[b].lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        return guards;
+    }
+    let mut guards = DirectGuards::new();
+    let mut next = 0;
+    for (offset, len) in ranges {
+        let first = (offset / DIRECT_STRIPE).max(next);
+        let end = (offset + len).div_ceil(DIRECT_STRIPE).min(n);
+        for lock in &locks[first..end] {
+            guards.push(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        next = end;
+    }
+    guards
+}
+
+/// Acquire in announcement order under FEED. No writer reacquires FEED
+/// before releasing its stripes, and direct::written drains WC stores first.
+fn direct_order(start: usize, _end: usize, pieces: &InPlace) -> DirectGuards<'static> {
+    if !parallel_direct() {
+        return smallvec::smallvec![direct::write_order()];
+    }
+    static LOCKS: [Mutex<()>; DIRECT_BUCKETS] = [const { Mutex::new(()) }; DIRECT_BUCKETS];
+    lock_stripes(&LOCKS, pieces.iter().map(|&(from, _, len)| (from - start, len)))
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -2441,7 +2619,8 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let heap_end = heap.end;
+        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap_end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
@@ -2492,12 +2671,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         let direct = if in_place.is_empty() {
             None
         } else {
-            Some((direct::write_order(), direct::writing(in_place.len())))
+            Some((direct_order(start, heap_end, &in_place), direct::writing(in_place.len())))
         };
         drop(feed);
         held.finish();
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
-        // held but serialized against each other in announcement order.
+        // held. Overlapping writes are serialized in announcement order.
         if let Some((order, direct_epoch)) = direct {
             for &(from, dst, len) in &in_place {
                 take(from, dst, len);
@@ -3646,7 +3825,14 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-    let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
+    // fill publishes the mapping before RANGE. A mapped heap never
+    // admitted a sharded writer. Its in-place uploads still fence at cut.
+    let (writers, small_min, small_max) = if fast_feed() && guard.direct != 0 {
+        debug_assert!(sc.writes.is_empty());
+        (BatchWriters::default(), u64::MAX, 0)
+    } else {
+        take_all(number, &mut queued, &mut sc)
+    };
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
@@ -3657,7 +3843,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
         drop(made);
-        writers_done(generation);
+        writers_done(writers);
         SPARE.set(queued);
         return;
     };
@@ -3775,7 +3961,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     drop(sc);
     drop(made);
-    writers_done(generation);
+    writers_done(writers);
     if queued.is_empty() {
         CHUNKS.set(chunks);
         SPARE.set(queued);
@@ -4393,6 +4579,74 @@ mod coalesce_tests {
                 assert_eq!(bytes.as_ptr(), scratches[1][start - 2..].as_ptr());
             }
         }
+    }
+
+    #[test]
+    fn mid_sized_threshold_defaults_on_and_clamps_to_the_small_and_mid_bounds() {
+        assert_eq!(small_max_from(None), MID_MAX);
+        assert_eq!(small_max_from(Some("garbage")), MID_MAX);
+        assert_eq!(small_max_from(Some(" 8192 ")), 8192);
+        assert_eq!(small_max_from(Some("1")), SMALL_MAX);
+        assert_eq!(small_max_from(Some("1000000")), MID_MAX);
+        // Every length the coalescer can be given fits a sharded write's `u16`.
+        assert!(u16::try_from(small_max_from(Some("65536"))).is_ok());
+    }
+
+    #[test]
+    fn mid_sized_writes_coalesce_and_replay_byte_exact_in_announcement_order() {
+        // Shard 0 holds an 8 KiB and a 12 KiB snapshot, shard 1 a small one
+        // that lands inside the first, announced last: it must win.
+        let heap_start = 0x3000_0000usize;
+        let big_a: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let big_b: Vec<u8> = (0..12288u32).map(|i| (i % 239) as u8 ^ 0x5A).collect();
+        let small = vec![0xEEu8; 64];
+        let mut shard0 = big_a.clone();
+        shard0.extend_from_slice(&big_b);
+        let scratches = vec![shard0, small.clone()];
+        let mut writes = vec![
+            ShardedSmallWrite { at: 0, seq: 1, scratch_off: 0, len: 8192, shard: 0 },
+            // 1 KiB gap outside `cards_own`: bridged from title memory.
+            ShardedSmallWrite { at: 8192 + 1024, seq: 2, scratch_off: 8192, len: 12288, shard: 0 },
+            ShardedSmallWrite { at: 4096, seq: 3, scratch_off: 0, len: 64, shard: 1 },
+        ];
+        let cards_own = vec![(heap_start + (1 << 20), heap_start + (2 << 20))];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, heap_start, &cards_own, COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 1, "three mid and small writes make one copy");
+        let block = blocks[0];
+        assert_eq!((block.start, block.end), (0, 8192 + 1024 + 12288));
+        let mut buf = vec![0; (block.end - block.start) as usize];
+        let group = &mut writes[block.first..block.first + block.count];
+        let (seq, bytes) = GroupSequence::default().overlap_bytes(&block, group, &scratches, &mut buf, |at, dst| {
+            dst.iter_mut().enumerate().for_each(|(i, b)| *b = ((at as usize + i) % 7) as u8 | 0x80);
+        });
+        let bytes = bytes.unwrap_or(&buf);
+        assert_eq!(seq, 3);
+        let mut want = vec![0u8; bytes.len()];
+        want[..8192].copy_from_slice(&big_a);
+        for (i, b) in want[8192..9216].iter_mut().enumerate() {
+            *b = ((8192 + i) % 7) as u8 | 0x80;
+        }
+        want[9216..].copy_from_slice(&big_b);
+        want[4096..4160].copy_from_slice(&small);
+        assert_eq!(bytes, &want[..]);
+    }
+
+    #[test]
+    fn mid_sized_write_reaches_across_a_split_window_from_more_than_4k_back() {
+        let mut writes = [
+            SmallWrite { at: 0, len: MID_MAX as u32, scratch_off: 0 },
+            SmallWrite { at: 12000, len: 8, scratch_off: MID_MAX as u32 },
+        ];
+        let mut scratch = vec![0x37; MID_MAX + 8];
+        scratch[MID_MAX..].fill(0x52);
+        let mut out = Vec::new();
+        assemble_block(8192, MID_MAX as u64, &mut writes, &scratch, &mut out, |_, _| {
+            panic!("a snapshot covers every byte of this window")
+        });
+        let mut expected = vec![0x37; 8192];
+        expected[3808..3816].fill(0x52);
+        assert_eq!(out, expected);
     }
 
     #[test]
@@ -5078,6 +5332,61 @@ mod tests {
     }
 
     #[test]
+    fn direct_writers_lock_shared_stripes_once_and_leave_disjoint_ranges_free() {
+        let locks = [const { Mutex::new(()) }; 6];
+        let span = DIRECT_STRIPE;
+        let ranges = [(0, 4), (32, span - 32), (2 * span - 1, 2), (5 * span, 1)];
+        let guards = lock_stripes(&locks, ranges.into_iter());
+        assert_eq!(guards.len(), 4);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in [0, 1, 2, 5] {
+                    assert!(locks[i].try_lock().is_err());
+                }
+                assert!(locks[3].try_lock().is_ok() && locks[4].try_lock().is_ok());
+                let disjoint = lock_stripes(&locks, [(3 * span, 2 * span)].into_iter());
+                assert_eq!(disjoint.len(), 2);
+            }).join().unwrap();
+        });
+        drop(guards);
+        assert!(locks.iter().all(|lock| lock.try_lock().is_ok()));
+    }
+
+    #[test]
+    fn only_contributing_shards_in_the_cut_generation_delay_a_batch() {
+        let counters = [const { ShardWriting([const { AtomicUsize::new(0) }; 2]) }; 8];
+        let waiters = WriterWaiters(AtomicUsize::new(0));
+        let batch = BatchWriters { generation: 1, shards: 0b1000_0001 };
+        // A different generation and a shard outside this cut both stay busy.
+        counters[0].0[0].store(1, Ordering::Relaxed);
+        counters[4].0[1].store(1, Ordering::Relaxed);
+        counters[7].0[1].store(1, Ordering::Relaxed);
+        let copied = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let submit = scope.spawn(|| {
+                batch.wait(&counters, &waiters);
+                copied.load(Ordering::Relaxed)
+            });
+            let start = std::time::Instant::now();
+            while waiters.0.load(Ordering::Acquire) == 0 && start.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            let registered = waiters.0.load(Ordering::Acquire);
+            copied.store(true, Ordering::Relaxed);
+            waiters.finish(&counters[7].0[1], crate::fence::wake_address);
+            let start = std::time::Instant::now();
+            while !submit.is_finished() && start.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            let independent = submit.is_finished();
+            waiters.finish(&counters[4].0[1], crate::fence::wake_address);
+            waiters.finish(&counters[0].0[0], crate::fence::wake_address);
+            assert_eq!(registered, 1);
+            assert!(independent && submit.join().unwrap());
+        });
+    }
+
+    #[test]
     fn every_copy_taken_has_its_bytes_once_writers_done_returns() {
         const WRITERS: usize = 6;
         const EACH: usize = 400;
@@ -5121,7 +5430,7 @@ mod tests {
                         let taken: Vec<Taken> = held.iter_mut().flat_map(|q| std::mem::take(&mut **q)).collect();
                         (taken, generation)
                     };
-                    writers_done(generation);
+                    writers_done(BatchWriters { generation, shards: (1 << WRITERS) - 1 });
                     for c in &taken {
                         // SAFETY: an upload of `LEN` bytes, kept for the test.
                         let bytes = unsafe { std::slice::from_raw_parts(c.dst as *const u8, LEN) };

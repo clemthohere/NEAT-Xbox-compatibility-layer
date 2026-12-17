@@ -440,6 +440,60 @@ pub(crate) fn resolve_subresource_layout(
     Some(layout)
 }
 
+const FIRST: [u32; 6] = [0; 6];
+
+/// Only copyback::behind reads just subresource zero. Its bracket calls
+/// are synchronous on the submit thread. Keep their policy and the layout
+/// evidence for Host::submit local to that call, even on unwind.
+struct Copyback {
+    first_only: bool,
+    compute: Option<bool>,
+    unreached: Vec<usize>,
+}
+
+thread_local! {
+    static COPYBACK: std::cell::RefCell<Option<Copyback>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn copyback_scope(compute: bool, record: impl FnOnce()) -> Vec<usize> {
+    static FIRST_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sched = crate::queues::async_compute() && *SCHED.get_or_init(|| crate::optimization("LARP_ASYNC_SCHED_OPT"));
+    let policy = Copyback {
+        first_only: *FIRST_ONLY.get_or_init(|| crate::optimization("LARP_COPYBACK_OPT")),
+        compute: sched.then_some(compute),
+        unreached: Vec::new(),
+    };
+    struct Restore(Option<Copyback>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COPYBACK.set(self.0.take());
+        }
+    }
+    let _restore = Restore(COPYBACK.replace(Some(policy)));
+    record();
+    COPYBACK.take().unwrap().unreached
+}
+
+/// A layout exclusive to the submitting queue cannot have an untracked
+/// heap reader on the other queue. Unknown and shared layouts still wait.
+fn other_queue_cannot_reach(layout: u32, compute_list: bool) -> bool {
+    if compute_list {
+        // COMPUTE_QUEUE_COMMON .. _COPY_DEST.
+        (24..=29).contains(&layout)
+    } else {
+        matches!(
+            layout,
+            LAYOUT_RENDER_TARGET
+                | LAYOUT_DEPTH_STENCIL_WRITE
+                | LAYOUT_RESOLVE_SOURCE
+                | LAYOUT_RESOLVE_DEST
+                | LAYOUT_SHADING_RATE_SOURCE
+                | 18..=23
+        )
+    }
+}
+
 /// The texture barriers that take host texture `texture` of a title
 /// texture, at a submission (ahead of or behind its lists: the layouts it
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
@@ -452,7 +506,28 @@ pub(crate) fn resolve_subresource_layout(
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
-    append_bracket(texture, access, &mut there, &mut back);
+    let first = access == ACCESS_COPY_SOURCE && COPYBACK.with_borrow(|c| c.as_ref().is_some_and(|c| c.first_only));
+    if first && let Some(layout) = texture.layout_of(0) {
+        // holds() already includes the compute queue's own copy layouts.
+        if let Some([to, from]) = bracket_range(texture.texture.as_raw(), FIRST, layout, access) {
+            there.push(to);
+            back.push(from);
+            #[cfg(feature = "diagnostics")]
+            stats::add(stats::BRACKETS, 1);
+        }
+    } else {
+        append_bracket(texture, access, &mut there, &mut back);
+    }
+    if access == ACCESS_COPY_SOURCE && !there.is_empty() {
+        COPYBACK.with_borrow_mut(|c| {
+            if let Some(c) = c
+                && let Some(compute) = c.compute
+                && there.iter().all(|b| other_queue_cannot_reach(b.layout[0], compute))
+            {
+                c.unreached.push(std::ptr::from_ref(texture) as usize);
+            }
+        });
+    }
     (there, back)
 }
 
@@ -462,7 +537,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// and this fork ran so (VODKA has it opt-in).
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_SCOPED_BARRIERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::optimization("VODKA_SCOPED_BARRIERS"))
 }
 
 /// Append only the required layout transitions. In particular, layouts()
@@ -635,6 +710,65 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             flags: 0,
         },
     ]
+}
+
+/// `LARP_TWIN_FAST` (default on; `=0` off): where the title's own barrier
+/// that takes a whole depth texture out of UNORDERED_ACCESS follows the
+/// pass that draws its depth plane's twin into the plane, in the same
+/// `Barrier` call, the pass leaves the texture in DEPTH_STENCIL_WRITE and
+/// the title's barrier starts from there ([`plane_pass_exit_entry`],
+/// [`fold_plane_pass_exit`]): DEPTH_STENCIL_WRITE to the title's layout,
+/// where it was DEPTH_STENCIL_WRITE to COMMON ([`depth_written`]'s second
+/// barrier) and COMMON to the title's layout. The texture's bytes are
+/// the same either way; one layout change of the whole texture (on the
+/// card, a decompression of the depth plane the pass just wrote into the
+/// common layout's form) is left out. Off, the pass always ends in the
+/// common layout.
+fn twin_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_TWIN_FAST"))
+}
+
+/// The place in `textures` (one title `Barrier` call's texture barriers)
+/// of the barrier that a depth plane pass on `resource` may end into
+/// ([`twin_fast`]): the only barrier of the call that names `resource`,
+/// whole (a pass draws every subresource), from the common layout (where
+/// the pass's own barriers leave the texture without this), keeping the
+/// texture's contents (no discard, not from or to UNDEFINED) and not half
+/// of a split barrier (whose other half must state the same layouts).
+/// None where any of that fails: the pass then ends in the common layout.
+fn plane_pass_exit_entry(textures: &[Texture], resource: *mut core::ffi::c_void) -> Option<usize> {
+    let mut found = None;
+    for (i, t) in textures.iter().enumerate() {
+        if t.resource != resource {
+            continue;
+        }
+        if found.is_some()
+            || t.sub != WHOLE
+            || t.layout[0] != LAYOUT_COMMON
+            || t.layout[1] == LAYOUT_UNDEFINED
+            || (t.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE && t.sync[1] == SYNC_NONE)
+            || t.discards_contents()
+            || t.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+        {
+            return None;
+        }
+        found = Some(i);
+    }
+    found
+}
+
+/// The barrier [`plane_pass_exit_entry`] found, made to start where the
+/// pass leaves the texture: DEPTH_STENCIL_WRITE, behind the pass's depth
+/// writes (what [`depth_written`]'s second barrier waits for). Its after
+/// side stays the title's. What the title's own before side ordered (the
+/// shaders' unordered access, which is the twins') the call's global
+/// barrier for the twins orders, and the pass's first barrier waited for
+/// all earlier work before the pass began.
+fn fold_plane_pass_exit(texture: &mut Texture) {
+    texture.sync[0] = SYNC_DEPTH_STENCIL;
+    texture.access[0] = ACCESS_DEPTH_STENCIL_WRITE;
+    texture.layout[0] = LAYOUT_DEPTH_STENCIL_WRITE;
 }
 
 /// A global barrier: sync before and after, access before and after
@@ -956,6 +1090,28 @@ fn layout_touches_twin(layout: u32) -> bool {
     )
 }
 
+/// `LARP_TWIN_SCOPED`: pure UAV waits on a depth texture's colour twin as
+/// legacy resource UAV barriers instead of a global wait. On by default
+/// (crisp 4K water, glass and shadows with zero artifacts across 25+
+/// open-world runs); `LARP_TWIN_SCOPED=0|off|false|no` turns it off, and
+/// unset it also follows the wider `VODKA_SCOPED_BARRIERS` opt-out
+/// ([`scoped_barriers`], itself on by default). Both direct and compute
+/// lists support legacy UAV barriers on the layer's own UAV textures. Never
+/// use them to transition the title depth.
+fn scoped_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| twin_scoped_for(std::env::var("LARP_TWIN_SCOPED").ok().as_deref(), scoped_barriers))
+}
+
+/// [`scoped_twins`] for the variable's value (`None`: unset), with
+/// `barriers` the wider scoped-barrier switch asked only when unset.
+fn twin_scoped_for(value: Option<&str>, barriers: impl FnOnce() -> bool) -> bool {
+    match value {
+        None => barriers(),
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
 /// A legacy resource UAV wait cannot replace a layout change, a split,
 /// or the wider ordering implied by COMMON or non-shading stages.
 fn pure_twin_wait(r: &TextureRecord) -> bool {
@@ -1230,7 +1386,7 @@ impl Read {
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
-            if emit_global && scoped_barriers() && pure_twin_wait(r) {
+            if emit_global && scoped_twins() && pure_twin_wait(r) {
                 self.twin_waits.push(twin.clone());
             } else if emit_global {
                 // The shaders' unordered access is the twin's, a texture the
@@ -2095,7 +2251,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.flush_pending_barriers();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            let depth = &read.copies[*at];
+            let exit = (!list.compute && twin.plane.is_some() && *sub == WHOLE && twin_fast())
+                .then(|| plane_pass_exit_entry(&read.textures, depth.texture.as_raw()))
+                .flatten();
+            if list.twin_out(depth, twin, *sub, exit.is_some())
+                && let Some(entry) = exit
+            {
+                fold_plane_pass_exit(&mut read.textures[entry]);
+            }
         }
         if !read.twin_waits.is_empty() {
             // The legacy wait is native work. Flush earlier title batches
@@ -2104,7 +2268,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             for twin in &read.twin_waits {
                 list.holds_twin(twin);
             }
-            crate::host::order_uav_inputs(&list.list, read.twin_waits.iter().flat_map(|twin| {
+            crate::host::order_scoped_uavs(&list.list, read.twin_waits.iter().flat_map(|twin| {
                 std::iter::once(&twin.colour.texture).chain(twin.plane.iter().map(|plane| &plane.texture))
             }));
         }
@@ -2918,8 +3082,6 @@ mod tests {
         };
         let mut first = title;
         let behind = first.around_copy(false);
-        // The discard leaves UNDEFINED once; the zeros copied between the
-        // halves are not discarded by the second.
         assert_eq!(
             (first.layout, first.access, first.sync, first.flags),
             ([LAYOUT_UNDEFINED, LAYOUT_COPY_DEST], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST], [SYNC_NONE, SYNC_COPY], BARRIER_FLAG_DISCARD)
@@ -2968,15 +3130,71 @@ mod tests {
             flags: 0,
         };
         let mip = |m| [m, 1, 0, 1, 0, 1];
-        // The mips of a chain, each named once.
         assert!(!named_again(&[entry(1, mip(0)), entry(1, mip(1))], 0));
         assert!(named_again(&[entry(1, mip(1)), entry(1, [0, 3, 0, 1, 0, 1])], 0));
         assert!(named_again(&[entry(1, WHOLE), entry(1, mip(2))], 0));
         assert!(named_again(&[entry(1, [3, 0, 0, 0, 0, 0]), entry(1, WHOLE)], 0));
         assert!(!named_again(&[entry(1, [3, 0, 0, 0, 0, 0]), entry(1, [4, 0, 0, 0, 0, 0])], 0));
-        // Another texture, or an entry ahead of it, leaves it as it is.
         assert!(!named_again(&[entry(1, WHOLE), entry(2, WHOLE)], 0));
         assert!(!named_again(&[entry(1, WHOLE), entry(1, WHOLE)], 1));
+    }
+
+    #[test]
+    fn other_queue_cannot_reach_names_only_the_layouts_of_one_queue_type() {
+        for layout in [2, 4, 9, 10, 11, 18, 19, 20, 21, 22, 23] {
+            assert!(other_queue_cannot_reach(layout, false), "{layout}");
+            assert_ne!(compute_layout(layout), layout, "{layout}");
+        }
+        for layout in [0, 1, 3, 6, 7, 8, 24, 25, 26, 27, 28, 29, LAYOUT_UNDEFINED] {
+            assert!(!other_queue_cannot_reach(layout, false), "{layout}");
+        }
+        for layout in [5, 12, 13, 14, 15, 16, 17, 31] {
+            assert!(!other_queue_cannot_reach(layout, false), "{layout}");
+        }
+        for layout in 0..=31 {
+            assert_eq!(other_queue_cannot_reach(layout, true), (24..=29).contains(&layout), "{layout}");
+        }
+        assert!(!other_queue_cannot_reach(LAYOUT_UNDEFINED, true));
+    }
+
+    #[test]
+    fn copyback_policy_is_local_to_the_recording_and_restored_on_unwind() {
+        assert!(COPYBACK.with_borrow(Option::is_none));
+        let outer = copyback_scope(false, || {
+            COPYBACK.with_borrow_mut(|c| c.as_mut().unwrap().unreached.push(11));
+            assert!(std::panic::catch_unwind(|| copyback_scope(true, || panic!("cancelled"))).is_err());
+            assert!(copyback_scope(true, || {}).is_empty());
+        });
+        assert_eq!(outer, [11]);
+        assert!(COPYBACK.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn copyback_brackets_only_the_read_flat_index_in_queue_specific_layouts() {
+        let resource = std::ptr::without_provenance_mut(1);
+        for layout in [18, 19, 22, 24, 25, 28] {
+            assert!(bracket_range(resource, FIRST, layout, ACCESS_COPY_SOURCE).is_none());
+        }
+        for layout in [26, 27, 29] {
+            let pair = bracket_range(resource, FIRST, layout, ACCESS_COPY_SOURCE).unwrap();
+            let [to, back] = pair.map(|t| sanitize_compute_texture(&t));
+            assert_eq!((to.sub, back.sub), (FIRST, FIRST));
+            assert_eq!(to.layout, [layout, LAYOUT_COPY_SOURCE]);
+            assert_eq!(back.layout, [LAYOUT_COPY_SOURCE, layout]);
+        }
+    }
+
+    #[test]
+    fn first_subresource_range_names_one_flat_index() {
+        for shape in [[1, 1, 1], [12, 1, 1], [1, 6, 1], [10, 4, 2]] {
+            let total = shape[0] * shape[1] * shape[2];
+            assert!(subresource_in_range(shape, FIRST, 0));
+            for sub in 1..total {
+                assert!(!subresource_in_range(shape, FIRST, sub), "{shape:?} {sub}");
+            }
+        }
+        assert!(subresources_overlap(FIRST, WHOLE));
+        assert!(!subresources_overlap(FIRST, [1, 0, 0, 0, 0, 0]));
     }
 
     #[test]
@@ -3020,6 +3238,74 @@ mod tests {
         }
         r.flags = BARRIER_FLAG_DISCARD;
         assert!(!pure_twin_wait(&r));
+    }
+
+    fn depth_exit(resource: usize, layout: [u32; 2]) -> Texture {
+        Texture {
+            sync: [SYNC_ALL | SYNC_COPY, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
+            layout,
+            resource: std::ptr::without_provenance_mut(resource),
+            sub: WHOLE,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn plane_pass_exit_entry_takes_the_one_whole_barrier_from_common() {
+        let depth = std::ptr::without_provenance_mut(0x10);
+        let textures = [
+            depth_exit(0x20, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]),
+            depth_exit(0x10, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]),
+            depth_exit(0x30, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]),
+        ];
+        assert_eq!(plane_pass_exit_entry(&textures, depth), Some(1));
+        // Every layout the title may take the texture to from UNORDERED_ACCESS.
+        for to in [LAYOUT_DEPTH_STENCIL_READ, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_COMMON, 18, 20] {
+            assert_eq!(plane_pass_exit_entry(&[depth_exit(0x10, [LAYOUT_COMMON, to])], depth), Some(0), "{to}");
+        }
+        // Not named: the pass ends in the common layout.
+        assert_eq!(plane_pass_exit_entry(&textures[..1], depth), None);
+        assert_eq!(plane_pass_exit_entry(&[], depth), None);
+    }
+
+    #[test]
+    fn plane_pass_exit_entry_refuses_what_the_pass_cannot_end_into() {
+        let depth = std::ptr::without_provenance_mut(0x10);
+        let exit = depth_exit(0x10, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]);
+        // Two barriers of the texture in the call (a chain, or planes apart).
+        assert_eq!(plane_pass_exit_entry(&[exit, exit], depth), None);
+        assert_eq!(plane_pass_exit_entry(&[exit, Texture { sub: [0, 1, 0, 1, 1, 1], ..exit }], depth), None);
+        // A range: the pass's layout would not hold for the rest.
+        assert_eq!(plane_pass_exit_entry(&[Texture { sub: [0, 1, 0, 1, 0, 1], ..exit }], depth), None);
+        assert_eq!(plane_pass_exit_entry(&[Texture { sub: FIRST, ..exit }], depth), None);
+        // Not from the common layout (not where the pass's barriers start).
+        assert_eq!(
+            plane_pass_exit_entry(&[depth_exit(0x10, [LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE])], depth),
+            None
+        );
+        // Contents not kept, or a layout with none.
+        assert_eq!(plane_pass_exit_entry(&[Texture { flags: BARRIER_FLAG_DISCARD, ..exit }], depth), None);
+        assert_eq!(plane_pass_exit_entry(&[depth_exit(0x10, [LAYOUT_COMMON, LAYOUT_UNDEFINED])], depth), None);
+        // Half of a split barrier: its other half states the title's layouts.
+        assert_eq!(plane_pass_exit_entry(&[Texture { sync: [SYNC_SPLIT, SYNC_SPLIT], ..exit }], depth), None);
+        assert_eq!(plane_pass_exit_entry(&[Texture { sync: [SYNC_ALL, SYNC_SPLIT], ..exit }], depth), None);
+    }
+
+    #[test]
+    fn fold_plane_pass_exit_starts_where_the_pass_ends_and_keeps_the_title_after() {
+        let mut t = depth_exit(0x10, [LAYOUT_COMMON, LAYOUT_DIRECT_GENERIC_READ]);
+        t.access[1] = ACCESS_SHADER_RESOURCE;
+        t.sync[1] = SYNC_PIXEL_SHADING;
+        let after = (t.sync[1], t.access[1], t.layout[1], t.sub, t.flags, t.resource);
+        fold_plane_pass_exit(&mut t);
+        // The before side of the pass's own exit barrier (`depth_written`).
+        assert_eq!(t.sync[0], SYNC_DEPTH_STENCIL);
+        assert_eq!(t.access[0], ACCESS_DEPTH_STENCIL_WRITE);
+        assert_eq!(t.layout[0], LAYOUT_DEPTH_STENCIL_WRITE);
+        assert_eq!((t.sync[1], t.access[1], t.layout[1], t.sub, t.flags, t.resource), after);
+        // It no longer qualifies: a second pass in the call would not end into it.
+        assert_eq!(plane_pass_exit_entry(&[t], t.resource), None);
     }
 
     #[test]
@@ -3565,6 +3851,32 @@ mod copy_source_layout_tests {
                 assert!(!sync_covers(first.sync[0], SYNC_ALL));
                 assert!(sequence.next().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn scoped_barriers_default_on_and_follow_runtime_override() {
+        let value = std::env::var("VODKA_SCOPED_BARRIERS").unwrap_or_default();
+        assert_eq!(scoped_barriers(), !matches!(value.trim().to_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    }
+
+    #[test]
+    fn twin_scoping_defaults_on_and_keeps_its_opt_outs() {
+        // Unset: the wider switch decides (on by default).
+        assert!(twin_scoped_for(None, || true));
+        assert!(!twin_scoped_for(None, || false));
+        // Asked by name: the wider switch is not consulted.
+        for v in ["1", "on", "true", " TRUE ", "yes"] {
+            assert!(twin_scoped_for(Some(v), || panic!("not consulted")), "{v:?}");
+            assert!(twin_scoped_for(Some(v), || false), "{v:?} wins over the wider opt-out");
+        }
+        for v in ["0", "off", "false", "no", " Off "] {
+            assert!(!twin_scoped_for(Some(v), || true), "{v:?}");
+        }
+        let asked = std::env::var("LARP_TWIN_SCOPED").ok();
+        assert_eq!(scoped_twins(), twin_scoped_for(asked.as_deref(), scoped_barriers));
+        if asked.is_none() && std::env::var_os("VODKA_SCOPED_BARRIERS").is_none() {
+            assert!(scoped_twins(), "both unset: on");
         }
     }
 

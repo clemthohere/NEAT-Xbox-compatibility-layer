@@ -2521,14 +2521,17 @@ fn host_texture(
     }
     // Not resident: to the paging queue before anything else sees it; if
     // that is refused, made again resident, as before.
+    let mut ticket = None;
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE
         && !pooled.get()
         && let Ok(Some(t)) = &made
-        && !crate::residency::enqueue(&host.device, t)
     {
-        drop(made);
-        heap_flags.set(D3D12_HEAP_FLAG_NONE);
-        made = make(&casts);
+        ticket = crate::residency::enqueue(&host.device, t);
+        if ticket.is_none() {
+            drop(made);
+            heap_flags.set(D3D12_HEAP_FLAG_NONE);
+            made = make(&casts);
+        }
     }
     match made {
         Ok(Some(t)) => {
@@ -2538,6 +2541,9 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
+            if let Some(ticket) = ticket {
+                ticket.publish();
+            }
             Some((t, casts.into_boxed_slice()))
         }
         made => {
@@ -3130,7 +3136,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// none): a staged view of a placed texture there
 /// (`crate::descriptor::stage`) is made again at its next use.
 fn object_changed(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::placed_texture_changed(address);
 }
 
 /// The kind of texture object [`object_at`] found.

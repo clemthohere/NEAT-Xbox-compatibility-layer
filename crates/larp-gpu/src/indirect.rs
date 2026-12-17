@@ -44,12 +44,19 @@ use crate::host::{HostList, host};
 // Build once when compiling the clamp. The shader writes exactly the records
 // draw.rs executes, with the same group bases and scratch stride.
 fn clamp_source(parts: u32) -> String {
+    clamp_source_with(parts, headroom())
+}
+
+fn clamp_source_with(parts: u32, headroom: u32) -> String {
     format!(
         "static const uint SPLIT = {parts}u;\n\
-         static const uint BUDGET = {BUDGET}u;\n\
+         static const uint BUDGET = {}u;\n\
+         static const uint RECORD_WORK = {}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint PART = {PART}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
+        BUDGET << headroom,
+        RECORD_WORK << headroom,
         PART_BYTES / 4
     )
 }
@@ -114,7 +121,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             InterlockedMax(budget[8], given.x, was);
         }
-        eff_count = 0;
+        // Dispatch-uniform check mode has no group charge or outputs.
+        return;
     }
     // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
     // rectangle-list indirect argument expansion (3 vertices/rect -> 6
@@ -182,7 +190,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             want = uint2(0, 0);
         }
         uint count = want.x;
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        uint instances = min(want.y, RECORD_WORK / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
@@ -258,21 +266,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedOr(budget[0], 0, before);
             bool all_fit = false;
             while (before < BUDGET) {
-                uint next;
-                if (total_cost <= BUDGET - before) {
-                    next = before + total_cost;
-                    all_fit = true;
-                } else {
-                    all_fit = false;
-                    next = before;
-                    for (uint j = 0; j < n; j++) {
-                        uint c = costs[j];
-                        if (c > 0 && next < BUDGET) {
-                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
-                        }
-                    }
-                }
-                if (next == before) break;
+                // Nonnegative costs saturate at the same total in any
+                // order. Resolve individual fits once, after winning CAS.
+                all_fit = total_cost <= BUDGET - before;
+                uint next = all_fit ? before + total_cost : BUDGET;
                 uint prev;
                 InterlockedCompareExchange(budget[0], before, next, prev);
                 if (prev == before) break;
@@ -558,6 +555,45 @@ pub(crate) fn records(
 /// #904). Keep the work limit independent of the number of split records.
 pub(crate) const BUDGET: u32 = 1 << 27;
 
+/// The most vertex instances one draw record runs (its instances are cut
+/// there so `count * instances` fits in `u32`).
+const RECORD_WORK: u32 = 1 << 26;
+
+/// `LARP_INDIRECT_HEADROOM` at most: 2^30 a list, 2^29 a record, still
+/// leaving headroom below `u32::MAX` for the group-level charge addition.
+const MOST_HEADROOM: u32 = 3;
+
+/// NEAT default for [`headroom`]: conservative `0` (2^27 list budget) unless
+/// the user explicitly opts in with `LARP_INDIRECT_HEADROOM=1..3`.
+const DEFAULT_HEADROOM: u32 = 0;
+
+/// `LARP_INDIRECT_HEADROOM=N` (default 0, at most 3): scales the list's
+/// indirect budget and per-record work bound by 2^N for extended draw distance.
+pub(crate) fn headroom() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_headroom(std::env::var("LARP_INDIRECT_HEADROOM").ok().as_deref());
+        if n > 0 {
+            tracing::info!(
+                headroom = n,
+                budget = BUDGET << n,
+                record_work = RECORD_WORK << n,
+                "indirect: list budget and record bound raised (LARP_INDIRECT_HEADROOM)"
+            );
+        }
+        n
+    })
+}
+
+fn parse_headroom(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(DEFAULT_HEADROOM, |n| n.min(MOST_HEADROOM))
+}
+
+/// The list's indirect budget in force ([`BUDGET`] times 2^[`headroom`]).
+pub(crate) fn budget() -> u32 {
+    BUDGET << headroom()
+}
+
 /// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
 /// mode). Six parts cover 49,151 full-rate tiles, including native 5120x2160.
 /// Larger requests fall back to one part. The GPU can write the count after
@@ -574,7 +610,7 @@ const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
 /// redirected full-resolution water resolve, into a
-/// device-local scratch buffer ([`record_clamp_at`]). Each of the [`SPLIT`]
+/// device-local scratch buffer ([`ClampInput::record`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
 /// records set to zero groups. Returns the buffer and its starting offset.
 pub(crate) fn bound_split(
@@ -583,10 +619,10 @@ pub(crate) fn bound_split(
     hash: &str,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
-    validate_layout(spec, src.1, None)?;
+    let input = ClampInput::new(src, None, spec, split_flags(hash))?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, split_flags(hash)).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, input).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -636,14 +672,15 @@ pub(crate) fn expand_rect_draw(
         _ => return None,
     };
     let spec = (kind, stride, records);
-    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     if records == 0 {
+        validate_layout(spec, src.1, count.map(|(_, off)| off))?;
         return Some((src.0.clone(), src.1, dst_stride));
     }
+    let input = ClampInput::new(src, count, spec, how)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
     let (dst, at) = list.indirect_slot(dst_bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at, dst_stride))
+    clamp_into_at(list, c, (&dst, at), budget, input).then_some((dst, at, dst_stride))
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
@@ -867,10 +904,10 @@ pub(crate) fn bound_guarded(
     count: Option<(&ID3D12Resource, u64)>,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, stride, records);
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let input = ClampInput::new(src, count, spec, 0)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+    let (dst, at) = list.indirect_slot(input.bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, input).then_some((dst, at))
 }
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
@@ -897,11 +934,8 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-        Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
-    };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    let Some((src_gpu, args_offset)) = clamp_address(base, src_offset, bytes) else { return false };
+    if !budget.is_multiple_of(4) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
@@ -938,152 +972,184 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// the scratch stays common, nothing orders the clamp's write after earlier
 /// work (the title's barrier, widened, orders the record it reads), and one
 /// global barrier orders it before the fetch.
-#[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
     c: &Clamp,
-    (dst, at): (&ID3D12Resource, u64),
+    dst: (&ID3D12Resource, u64),
     budget: u64,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    spec: (u32, u32, u32),
-    how: u32,
+    input: ClampInput,
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, Some(list), (dst, at), budget, src, count, spec, how);
-    if recorded {
-        crate::barriers::clamp_after(list, dst);
-    }
-    recorded
-}
-
-/// Records the clamp, the records written from `dst_at` bytes into `dst`,
-/// with no barrier and no transition ([`record_passes`]). `how`:
-/// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
-/// with nothing recorded, if the layout or the addresses do not fit the
-/// clamp.
-#[allow(clippy::too_many_arguments)]
-fn record_clamp_at(
-    c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
-    host_list: Option<&HostList>,
-    (dst, dst_at): (&ID3D12Resource, u64),
-    budget: u64,
-    (src, src_offset): (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    (kind, stride, records): (u32, u32, u32),
-    how: u32,
-) -> bool {
-    let Some(bytes) = validate_layout(
-        (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
-    ) else {
-        return false;
-    };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    // Flush queued enhanced barriers BEFORE dispatching the clamp shader
+    // (f4a371c) and preserve NEAT's work-graph classifier inside `record`.
+    if !input.record(c, &list.list, Some(list), dst, budget) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
-    };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
-    };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    // Flush any queued enhanced barriers (such as the title's widened
-    // UAV -> EXECUTE_INDIRECT|COMPUTE_SHADING barrier) BEFORE recording the
-    // clamp dispatch so `src_args` and `count_buf` never race prior GPU writes.
-    if let Some(list) = host_list {
-        list.note_gpu_work();
-    }
-    // The classifier reads a real GPU count. With no count, t1 aliases t0
-    // and the original expansion (which ignores it) is required.
-    if matches!(how, RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)
-        && has_count == 1 && (1..=65535 * 64).contains(&records)
-        && let Some(list) = host_list
-        && c.graph.as_ref().is_some_and(|graph| graph.classify(list, || {
-            // SAFETY: same root and validated addresses as record_passes.
-            unsafe {
-                l.SetComputeRootSignature(&c.root);
-                l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                l.SetComputeRootShaderResourceView(1, src_gpu);
-                l.SetComputeRootShaderResourceView(2, count_gpu);
-                l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-                l.SetComputeRootUnorderedAccessView(4, budget);
-            }
-        }))
-    {
-        return true;
-    }
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    crate::barriers::clamp_after(list, dst.0);
     true
 }
 
-/// One pass of the clamp: the source, count (or table) and destination
-/// GPU addresses, its constants, and its records.
-type Pass = (u64, u64, u64, [u32; 6], u32);
+/// Keep the root at the base when the shader's 32-bit offset spans the
+/// entire range. Otherwise move the root to the first word.
+fn clamp_address(base: u64, offset: u64, bytes: u64) -> Option<(u64, u32)> {
+    if !base.is_multiple_of(4) {
+        return None;
+    }
+    let end = offset.checked_add(bytes)?;
+    base.checked_add(end)?;
+    if end <= u64::from(u32::MAX) {
+        Some((base, offset as u32))
+    } else {
+        Some((base + offset, 0))
+    }
+}
 
-/// Records `passes` into `l`, the passes alone (the caller orders them,
-/// [`clamp_into_at`]).
-fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
-    // Diagnostics: counted.
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, scratch destination, and budget buffers. `src` and `count` stay
-    // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
-    // scratch destination stays `COMMON`, as the host copies do.
-    unsafe {
-        let mut bound = false;
-        for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
-            if records == 0 {
-                continue;
-            }
-            if !bound {
-                l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
-                l.SetComputeRootUnorderedAccessView(4, budget);
-                bound = true;
-            }
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.Dispatch(records.div_ceil(RECORDS_PER_GROUP), 1, 1);
+/// Resolve one pass's layout and SRVs once, before taking list scratch.
+struct ClampInput {
+    src_gpu: u64,
+    count_gpu: u64,
+    constants: [u32; 6],
+    bytes: u64,
+}
+
+impl ClampInput {
+    fn new(
+        (src, offset): (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        spec: (u32, u32, u32),
+        how: u32,
+    ) -> Option<Self> {
+        use windows::core::Interface;
+        let (kind, stride, records) = spec;
+        let bytes = validate_layout(spec, offset, count.map(|(_, off)| off))?;
+        if records == 0 {
+            return None;
         }
+        // SAFETY: a live D3D12 buffer resource.
+        let base = unsafe { src.GetGPUVirtualAddress() };
+        let (src_gpu, args_offset) = clamp_address(base, offset, bytes)?;
+        let (count_gpu, count_offset) = if let Some((buf, off)) = count {
+            let count_base = if buf.as_raw() == src.as_raw() {
+                base
+            } else {
+                // SAFETY: the count buffer is live for this pass.
+                unsafe { buf.GetGPUVirtualAddress() }
+            };
+            clamp_address(count_base, off, 4)?
+        } else {
+            (src_gpu, 0)
+        };
+        let flags = how | u32::from(count.is_some());
+        let constants = [kind, stride, records, args_offset, flags, count_offset];
+        Some(Self { src_gpu, count_gpu, constants, bytes })
+    }
+
+    fn record(
+        self,
+        c: &Clamp,
+        l: &ID3D12GraphicsCommandList,
+        host_list: Option<&HostList>,
+        (dst, at): (&ID3D12Resource, u64),
+        budget: u64,
+    ) -> bool {
+        // SAFETY: a live scratch buffer.
+        let Some(dst_gpu) = (unsafe { dst.GetGPUVirtualAddress() }).checked_add(at) else {
+            return false;
+        };
+        if !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+            return false;
+        }
+        // Flush any queued enhanced barriers (such as the title's widened
+        // UAV -> EXECUTE_INDIRECT|COMPUTE_SHADING barrier) BEFORE recording the
+        // clamp dispatch so `src_args` and `count_buf` never race prior GPU writes.
+        if let Some(list) = host_list {
+            list.note_gpu_work();
+        }
+        let records = self.constants[2];
+        let flags = self.constants[4];
+        let how = flags & !1u32;
+        let has_count = flags & 1u32;
+        if matches!(how, RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)
+            && has_count == 1 && (1..=65535 * 64).contains(&records)
+            && let Some(list) = host_list
+            && c.graph.as_ref().is_some_and(|graph| graph.classify(list, || {
+                // SAFETY: same root and validated addresses as record_passes.
+                unsafe {
+                    l.SetComputeRootSignature(&c.root);
+                    l.SetComputeRoot32BitConstants(0, 6, self.constants.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(1, self.src_gpu);
+                    l.SetComputeRootShaderResourceView(2, self.count_gpu);
+                    l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                    l.SetComputeRootUnorderedAccessView(4, budget);
+                }
+            }))
+        {
+            return true;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+        // SAFETY: an open list, our root signature and pipeline, live
+        // source, count, scratch and budget buffers. The caller orders
+        // the writes before the indirect fetch.
+        unsafe {
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            l.SetComputeRootUnorderedAccessView(4, budget);
+            l.SetComputeRoot32BitConstants(0, 6, self.constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, self.src_gpu);
+            l.SetComputeRootShaderResourceView(2, self.count_gpu);
+            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.Dispatch(self.constants[2].div_ceil(RECORDS_PER_GROUP), 1, 1);
+        }
+        true
     }
 }
 
 #[cfg(test)]
 mod guarded_tests {
     use super::*;
+
+    #[test]
+    fn clamp_roots_rebase_only_ranges_crossing_the_shader_offset_limit() {
+        let base = 0x4000;
+        let boundary = 1u64 << 32;
+        assert_eq!(clamp_address(base, boundary - 16, 12), Some((base, 0xfffffff0)));
+        assert_eq!(clamp_address(base, boundary - 12, 12), Some((base + boundary - 12, 0)));
+        assert_eq!(clamp_address(base, boundary + 4, 4), Some((base + boundary + 4, 0)));
+        assert_eq!(clamp_address(base + 1, 0, 4), None);
+        assert_eq!(clamp_address(base, u64::MAX - 3, 4), None);
+        assert_eq!(clamp_address(u64::MAX - 7, 4, 4), None);
+    }
+
+    #[test]
+    fn headroom_defaults_to_zero_and_is_bounded() {
+        assert_eq!(parse_headroom(None), DEFAULT_HEADROOM);
+        assert_eq!(DEFAULT_HEADROOM, 0);
+        assert_eq!(parse_headroom(Some("")), DEFAULT_HEADROOM);
+        assert_eq!(parse_headroom(Some("x")), DEFAULT_HEADROOM);
+        assert_eq!(parse_headroom(Some("0")), 0);
+        assert_eq!(parse_headroom(Some("2")), 2);
+        assert_eq!(parse_headroom(Some("9")), MOST_HEADROOM);
+        let most = clamp_source_with(SPLIT, MOST_HEADROOM);
+        assert!(most.contains(&format!("static const uint BUDGET = {}u;", BUDGET << MOST_HEADROOM)));
+        assert!(most.contains(&format!("static const uint RECORD_WORK = {}u;", RECORD_WORK << MOST_HEADROOM)));
+        assert!(u64::from(BUDGET << MOST_HEADROOM) * 2 <= u64::from(u32::MAX) + 1);
+    }
+
+    #[test]
+    fn aggregate_charge_matches_lane_saturation_even_on_budget_retries() {
+        for shift in 0..=MOST_HEADROOM {
+            let budget = BUDGET << shift;
+            let work = RECORD_WORK << shift;
+            for costs in [[0; 64], [1; 64], [work; 64], std::array::from_fn(|i| if i % 3 == 0 { work / 8 } else { 0 })] {
+                let total = costs.iter().fold(0u32, |sum, &c| (sum + c).min(budget + 1));
+                for before in [0, 1, budget / 2, budget - 64, budget - 1, budget] {
+                    let next = if total <= budget - before { before + total } else { budget };
+                    let by_lane = costs.iter().fold(before, |at, &c| (at + c).min(budget));
+                    assert_eq!(next, by_lane);
+                }
+            }
+        }
+    }
 
     #[test]
     fn guarded_is_sorted_and_unique() {
@@ -1396,17 +1462,13 @@ mod tests {
             list.CopyBufferRegion(&budget, 0, &upload, PART_BYTES, BUDGET_BYTES);
             list.ResourceBarrier(&[transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, uav)]);
             // One clamp group only. The generated indirect records are never executed.
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                None,
-                (&dst, 0),
-                budget.GetGPUVirtualAddress(),
+            let input = ClampInput::new(
                 (&upload, 0),
                 None,
                 (2, PART_BYTES as u32, 1),
-                split_flags("2dc364df5d3278b8")
-            ));
+                split_flags("2dc364df5d3278b8"),
+            ).unwrap();
+            assert!(input.record(&clamp, &list, None, (&dst, 0), budget.GetGPUVirtualAddress()));
             list.ResourceBarrier(&[
                 transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(&budget, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),

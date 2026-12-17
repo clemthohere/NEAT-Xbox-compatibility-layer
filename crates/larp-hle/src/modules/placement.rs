@@ -490,47 +490,8 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// `THREAD_POWER_THROTTLING_STATE` (Windows 11 `SetThreadInformation` class 3).
-#[repr(C)]
-struct ThreadPowerThrottlingState {
-    version: u32,
-    control_mask: u32,
-    state_mask: u32,
-}
-
-fn disable_ecoqos_enabled_from(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-fn disable_ecoqos_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| disable_ecoqos_enabled_from(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref()))
-}
-
-/// Clears Windows 11 EcoQoS execution-speed throttling on a performance-critical
-/// title or frame thread so hybrid Thread Director never parks it in low-power states.
-fn disable_thread_ecoqos(thread: *mut c_void) {
-    if !disable_ecoqos_enabled() {
-        return;
-    }
-    const THREAD_POWER_THROTTLING: u32 = 3;
-    let state = ThreadPowerThrottlingState { version: 1, control_mask: 1, state_mask: 0 };
-    let set_info = host!(
-        "kernel32.dll",
-        "SetThreadInformation": extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32
-    );
-    let _ = set_info(
-        thread,
-        THREAD_POWER_THROTTLING,
-        (&raw const state).cast(),
-        std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
-    );
-}
-
-/// Binds `thread` to [`bound_to`]'s processors, if any, and disables EcoQoS
-/// throttling (`LARP_DISABLE_ECOQOS`, default on).
+/// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    disable_thread_ecoqos(thread);
     let Some(mut mask) = bound_to() else { return };
     let layer = LAYER_MASK.load(Relaxed) as usize;
     if matches!(side, Side::Layer) && layer != 0 {
@@ -699,6 +660,39 @@ fn ensure_title_audio(priority: i32, register: impl FnOnce() -> Option<ProAudio>
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+    full_speed(current_thread());
+}
+
+fn ecoqos_opt_out(asked: Option<&str>) -> bool {
+    !asked
+        .map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no", "allow"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+}
+
+/// Whether title and layer frame threads opt out of Windows 11 EcoQoS one by
+/// one (`LARP_DISABLE_ECOQOS`, default on; `=0` leaves them to process state).
+fn ecoqos_disabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ecoqos_opt_out(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref()))
+}
+
+fn full_speed(thread: *mut c_void) {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    if !ecoqos_disabled() {
+        return;
+    }
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: `thread` is the calling thread's pseudo-handle or a live `CreateThread` handle.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32);
+    }
 }
 
 /// [`title_thread`] for the title's main thread, also named ([`name_title`]).
@@ -781,6 +775,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+    full_speed(current_thread());
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -836,8 +831,11 @@ pub extern "system" fn CreateThread(
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if bind_before_start {
+    } else if !bind_before_start {
+        full_speed(thread);
+    } else {
         bind(thread, Side::Title);
+        full_speed(thread);
         if flags & CREATE_SUSPENDED == 0 {
             host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
         }
@@ -1548,10 +1546,14 @@ pub(crate) mod tests {
 
     #[test]
     fn ecoqos_struct_layout_and_switch_parse() {
-        assert_eq!(std::mem::size_of::<super::ThreadPowerThrottlingState>(), 12);
-        assert!(super::disable_ecoqos_enabled_from(None));
-        assert!(super::disable_ecoqos_enabled_from(Some("1")));
-        assert!(!super::disable_ecoqos_enabled_from(Some("0")));
-        assert!(!super::disable_ecoqos_enabled_from(Some("off")));
+        assert_eq!(
+            std::mem::size_of::<windows_sys::Win32::System::Threading::THREAD_POWER_THROTTLING_STATE>(),
+            12
+        );
+        assert!(super::ecoqos_opt_out(None));
+        assert!(super::ecoqos_opt_out(Some("1")));
+        assert!(!super::ecoqos_opt_out(Some("0")));
+        assert!(!super::ecoqos_opt_out(Some("off")));
+        assert!(!super::ecoqos_opt_out(Some("allow")));
     }
 }

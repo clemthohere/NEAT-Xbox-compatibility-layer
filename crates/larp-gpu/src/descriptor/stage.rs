@@ -1075,7 +1075,6 @@ fn buffer_seq_isolated(raw: Option<&str>) -> bool {
 /// the count of buffer changes ([`BUFFER_SEQ`]), which placed texture
 /// changes do not move; with `LARP_BUFFER_SEQ_ISOLATE=0`, [`seq`] as before.
 /// (`crate::draw`'s buffer memo still keys on [`seq`]; it may move here.)
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn buffer_seq() -> u64 {
     static ISOLATE: OnceLock<bool> = OnceLock::new();
     if *ISOLATE.get_or_init(|| buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref())) {

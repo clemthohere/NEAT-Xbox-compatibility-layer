@@ -164,12 +164,14 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Keys from superseded placements only. As in slotfree, allow three submit
-/// frames for lists recorded before a reset to reach the queues. The host
-/// must still drain those queues before changing any shader-visible slot.
+/// Keys from superseded placements only. Allow `slotfree::wait_frames()` submit
+/// frames for lists recorded before a reset to reach the queues, then wait until
+/// every submission started before that point has completed (`finished >= started`).
 #[derive(Default)]
 struct ResetViews {
     after: u64,
+    after_submission: u64,
+    captured: bool,
     keys: HashSet<u64>,
 }
 
@@ -177,13 +179,20 @@ impl ResetViews {
     fn add(&mut self, layout: &mut Layout, placement: u64, frame: u64) {
         if layout.placement < placement && !layout.released.is_empty() {
             self.keys.extend(layout.released.drain(..));
-            // Rapid successive resets share a pass after the last one's grace period.
-            self.after = self.after.max(frame.saturating_add(3));
+            self.after = self.after.max(frame.saturating_add(crate::slotfree::wait_frames()));
+            self.captured = false;
         }
     }
 
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after || started != finished {
+        if self.keys.is_empty() || frame < self.after {
+            return None;
+        }
+        if !self.captured {
+            self.after_submission = started;
+            self.captured = true;
+        }
+        if finished < self.after_submission {
             return None;
         }
         Some(std::mem::take(self).keys)
@@ -198,8 +207,20 @@ pub(crate) fn reset_due() -> bool {
     after != 0 && crate::frame::current() >= after
 }
 
-/// Under the submission lock after settling. Another reset may have
-/// extended the wait since reset_due, so recheck while taking the keys.
+fn overdue(after: u64, frame: u64) -> bool {
+    after != 0 && frame >= after.saturating_add(8)
+}
+
+pub(crate) fn reset_overdue() -> bool {
+    static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let after = RESET_AFTER.load(Acquire);
+    let frame = crate::frame::current();
+    overdue(after, frame)
+        || (after != 0 && frame >= after && !*DEFER.get_or_init(|| crate::optimization("LARP_DEFER_POOL_RESET")))
+}
+
+/// Under the submission lock. Another reset may have extended the wait
+/// since reset_due, so recheck while taking the keys.
 pub(crate) fn reset_views() -> Option<HashSet<u64>> {
     let mut g = state();
     let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
@@ -419,12 +440,13 @@ pub(crate) fn reserved_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
 }
 
 /// Mappings to send ahead of the next submission's lists ([`send`]): each
-/// resource, its heap, the heap's tile ranges (first, count) its tiles go
-/// to in order, and its tiles.
+/// resource, its heap, the pre-split tile starts/counts (so the submit lock
+/// never allocates), and its tiles.
 struct Mapping {
     resource: ID3D12Resource,
     heap: ID3D12Heap,
-    ranges: Vec<(u32, u32)>,
+    starts: Vec<u32>,
+    counts: Vec<u32>,
     tiles: u32,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -432,6 +454,10 @@ unsafe impl Send for Mapping {}
 
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
+
+fn split(ranges: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+    ranges.iter().copied().unzip()
+}
 
 /// The heap tiles `tiles` names, as ranges of tiles next to each other.
 fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
@@ -460,7 +486,8 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
-    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), ranges: ranges(&tiles[..count as usize]), tiles: count };
+    let (starts, counts) = split(&ranges(&tiles[..count as usize]));
+    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), starts, counts, tiles: count };
     MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(mapping);
     MAPPINGS_DUE.store(true, Release);
     true
@@ -481,8 +508,6 @@ pub(crate) fn send(host: &crate::host::Host) {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
-            let starts: Vec<u32> = m.ranges.iter().map(|r| r.0).collect();
-            let counts: Vec<u32> = m.ranges.iter().map(|r| r.1).collect();
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
@@ -494,10 +519,10 @@ pub(crate) fn send(host: &crate::host::Host) {
                     Some(first.as_ptr()),
                     Some(size.as_ptr()),
                     &m.heap,
-                    starts.len() as u32,
+                    m.starts.len() as u32,
                     None,
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
+                    Some(m.starts.as_ptr()),
+                    Some(m.counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
             }
@@ -1772,24 +1797,28 @@ mod reset_tests {
     #[test]
     fn reset_views_require_both_recording_grace_and_completed_submissions() {
         let mut reset = ResetViews::default();
+        let w = crate::slotfree::wait_frames();
         reset.add(&mut layout(1, 42), 2, 10);
-        assert!(reset.take(12, (50, 50)).is_none());
-        assert!(reset.take(13, (60, 59)).is_none());
-        assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
-        assert!(reset.take(15, (61, 61)).is_none());
+        assert!(reset.take(10 + w - 1, (50, 50)).is_none());
+        // First eligible call captures `started` (60) and waits if submissions are still in flight.
+        assert!(reset.take(10 + w, (60, 59)).is_none());
+        assert_eq!(reset.take(10 + w, (60, 60)), Some(HashSet::from([42])));
+        assert!(reset.take(10 + w + 1, (61, 61)).is_none());
     }
 
     #[test]
     fn reset_views_ignore_current_ranges_and_wait_for_the_latest_reset() {
         let mut reset = ResetViews::default();
+        let w = crate::slotfree::wait_frames();
         let mut active = layout(2, 22);
         reset.add(&mut active, 2, 10);
         assert!(reset.keys.is_empty());
         assert_eq!(active.released, [22]);
         reset.add(&mut layout(1, 11), 2, 10);
         reset.add(&mut active, 3, 12);
-        assert!(reset.take(14, (60, 60)).is_none());
-        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, 22])));
+        assert!(reset.take(12 + w - 1, (60, 60)).is_none());
+        assert!(reset.take(12 + w, (60, 59)).is_none());
+        assert_eq!(reset.take(12 + w, (60, 60)), Some(HashSet::from([11, 22])));
     }
 }
 

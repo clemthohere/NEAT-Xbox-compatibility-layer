@@ -60,26 +60,27 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT` (on by default, `=0` off): whether the fed heap is
+/// `LARP_HEAP_DIRECT` (on by default, `=0|off|false|no` off): whether the fed heap is
 /// requested in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts
 /// without GPU upload heaps fall back to the copy queue regardless. With
-/// `LARP_REBAR_FAST_PATH` set and this unset, that profile decides, as
-/// before. Read once.
-///
-/// On by default: in a same-build A/B (4K, frame generation, a quiet
-/// street) it took the submit thread's work a frame from 10.8 to 8.5 ms and
-/// the graphics queue's waits for the copy queue to about none, with each
-/// submission seeing the bytes the queued copy would have given it.
+/// `LARP_REBAR_FAST_PATH` set and this unset, that profile decides. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::explicit_bool_env("LARP_HEAP_DIRECT").unwrap_or_else(|| {
-            if std::env::var_os("LARP_REBAR_FAST_PATH").is_some() {
-                crate::rebar_fast_path().heap_direct
-            } else {
-                true
-            }
-        })
+        match std::env::var("LARP_HEAP_DIRECT").ok() {
+            Some(v) => requested(Some(&v)),
+            None if std::env::var_os("LARP_REBAR_FAST_PATH").is_some() => crate::rebar_fast_path().heap_direct,
+            None => true,
+        }
+    })
+}
+
+/// On unless `value` turns it off (`0`, `off`, `false`, `no`; any case).
+/// `1`, `on`, `true` and `auto` (the old opt-in spellings) stay on.
+fn requested(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
     })
 }
 
@@ -348,13 +349,19 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
     WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `wait_written`'s busy budget before it falls back to 1 ms sleeps.
+const WAIT_SPINS: u32 = 256;
+const WAIT_YIELDS: u32 = 16;
+
 /// Waits until the writes in place of `epoch` (decided before its cut) have
 /// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
 /// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// not held. The spin and yield budgets stay short (a write in place is a
+/// small memcpy) so a submit cut does not burn a P-core while a preempted
+/// writer waits to get back on a core.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
-    for _ in 0..2_000 {
+    for _ in 0..WAIT_SPINS {
         if writing.load(Acquire) == 0 {
             return;
         }
@@ -362,7 +369,7 @@ pub(super) fn wait_written(epoch: u64) {
     }
     let mut yields = 0u32;
     while writing.load(Acquire) != 0 {
-        if yields < 256 {
+        if yields < WAIT_YIELDS {
             yields += 1;
             std::thread::yield_now();
         } else {
@@ -520,6 +527,17 @@ mod tests {
             }
         }
         assert!(seen_by_waiting_call > 0);
+    }
+
+    #[test]
+    fn direct_is_on_by_default_and_keeps_its_opt_out() {
+        assert!(super::requested(None), "unset: on");
+        for value in ["auto", "1", "on", " TRUE ", "yes"] {
+            assert!(super::requested(Some(value)), "{value}");
+        }
+        for value in ["0", "off", " false ", "OFF", "no", " No "] {
+            assert!(!super::requested(Some(value)), "{value}");
+        }
     }
 
     #[test]

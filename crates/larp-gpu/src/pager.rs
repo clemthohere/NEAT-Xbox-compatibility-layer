@@ -393,15 +393,24 @@ fn bg_worker() -> bool {
                     q = BG_WORK.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            struct FinishBg {
+                items: usize,
+                bytes: u64,
+            }
+            impl Drop for FinishBg {
+                fn drop(&mut self) {
+                    let mut q = bg();
+                    q.busy -= 1;
+                    q.bytes = q.bytes.saturating_sub(self.bytes);
+                    BG_ITEMS.fetch_sub(self.items, Ordering::AcqRel);
+                    if q.batches.is_empty() && q.busy == 0 {
+                        BG_IDLE.notify_all();
+                    }
+                }
+            }
+            let _finish = FinishBg { items, bytes };
             finish_decommits(Some(batch));
             BG_DONE.fetch_add(1, Relaxed);
-            let mut q = bg();
-            q.busy -= 1;
-            q.bytes = q.bytes.saturating_sub(bytes);
-            BG_ITEMS.fetch_sub(items, Ordering::AcqRel);
-            if q.batches.is_empty() && q.busy == 0 {
-                BG_IDLE.notify_all();
-            }
         });
         if let Err(error) = &spawned {
             tracing::warn!(%error, "streamed memory: no background decommitter; pages are decommitted where given back");
@@ -690,6 +699,7 @@ fn close_current_arena_locked(_lifecycle: &std::sync::MutexGuard<'_, ()>) {
     };
     drop(prev);
     wait_pending_decommits();
+    flush_bg_decommits();
 }
 
 fn clear_arena() {
@@ -1921,8 +1931,6 @@ pub unsafe fn free_map(map: *mut u8) {
     notify_freed(freed_budget, freed_slots);
 }
 
-/// What the GPU blocks a release unmapped still owe the layer once the
-/// allocator's lock and the title's are let go: the placed textures taken
 /// Ranges whose loose shadow windows go (`crate::shadow::unmapped`) once
 /// the allocator's and title's locks are dropped.
 #[derive(Default)]

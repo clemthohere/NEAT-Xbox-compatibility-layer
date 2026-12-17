@@ -1049,6 +1049,7 @@ impl AutoHid {
             self.id = id;
             self.presses = HidPresses::default();
             self.hid_previous = None;
+            self.hid_recent = 0;
         }
         // The HID pad's own press edge, and whether one is within the window.
         let hid_pressed = report.as_ref().is_some_and(|r| hid_press(self.hid_previous, &r.1));
@@ -1108,9 +1109,11 @@ impl AutoHid {
 }
 
 fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> PadState {
+    let has_host = pads.iter().any(Option::is_some);
     let physical = merged(pads);
     match (mode, hid) {
         (_, None) => physical,
+        (playstation::Mode::Auto, Some(ps)) if !has_host => ps,
         (playstation::Mode::Auto, Some(ps)) => merged(&[Some(physical), Some(ps)]),
         (_, Some(ps)) => with_keys(physical, &ps),
     }

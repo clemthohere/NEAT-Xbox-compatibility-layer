@@ -627,6 +627,7 @@ pub(crate) struct Part {
 /// (said once).
 pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    let _stage = crate::critical::stage(crate::critical::Stage::Detile);
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
