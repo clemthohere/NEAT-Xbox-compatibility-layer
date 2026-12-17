@@ -151,14 +151,16 @@ if ($SkipBuild) {
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
-    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
+    # pnpm builds the launcher's web UI: check for it (or corepack/npx) before the long fat-LTO
     # build rather than failing after it (#128).
     $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
         'pnpm'
     } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
         'corepack', 'pnpm'
+    } elseif (Get-Command npx -ErrorAction SilentlyContinue) {
+        'npx', '--yes', 'pnpm'
     } else {
-        throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
+        throw "pnpm not found on PATH, and neither corepack nor npx is available. Install pnpm or Node.js before building a release."
     })
     $pnpmArgs = @($pnpm | Select-Object -Skip 1)
     # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
