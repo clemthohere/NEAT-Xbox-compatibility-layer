@@ -4,12 +4,12 @@
 
 First public release of **NEAT** (`neat.exe` + `neat-launcher.exe`), built on [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6) and [Whiskey](https://github.com/nerofrizzy/Whiskey).
 
-### Ray tracing, raw shadows & visual fixes
+### RTX ray tracing reimplementation, raw shadows & visual fixes
 
-- **Raw shadows straight into DLSS Ray Reconstruction (`-12` passes/frame):** Compact raw sun (`~23 KB`) and lamp (`~27 KB`) traces skip 5 sun and 7 unpacked lamp blur/dilate passes while RR is active, with zero-restart live fallback when toggling RR or switching to FSR/XeSS.
+- **Reimplemented ray tracing for NVIDIA RTX hardware:** Replaced console-style non-opaque per-triangle shader callback walks across 18 RT shaders (V-buffer, gather, and screen-probe programs) with two opaque hardware `RayQuery` traversals on RTX RT cores (`facing_walk.hlsli`, with exact fallback for two-sided surfaces and boundary ties), and reimplemented the RT geometric normal pool (`u254`) across `rt.rs` and all 6 `RaytraceVBuffer_*` shaders using packed 16-bit octahedral unit normals (`4 B/tri` vs `36 B/tri` raw vertices, cutting the default pool **9× from `512 MiB` to `64 MiB`**, 1-dword unpack, `-3,288` HLSL lines).
+- **Raw shadows straight into DLSS Ray Reconstruction (`-12` passes/frame):** Compact, hand-written RTX Wave32 raw sun (`~23 KB`) and lamp (`~27 KB`) `RayQuery` traces replace the 260–350 KB console-translated traces and skip 5 sun + 7 unpacked lamp blur/dilate passes while RR is active, with zero-restart live fallback when toggling RR or switching to FSR/XeSS.
 - **Foliage, skin & moving-shadow fidelity:** Per-triangle vertex-UV alpha-tested leaf sun shadows on Near Shadow TLAS (`0xE5`) and Far TLAS (`0xA0`), Cranley-Patterson Sobol16 single-slice STBN with 16-spp skin penumbrae and skin/SSS-only bilateral sun pre-filter before pre-RR SSSS (`001cc92`), 8-spp moving/glossy sun edges, 4-spp lamp penumbrae, and removal of dark-tile ramp ghosting and silhouette halos.
 - **Reflection, RR & barrier stability fixes:** Fixed RR/SR shadow flashing caused by stale cross-list `layout_of_now` G-buffer rejections (`c551434`), fixed 8×8 reflection squares by flushing queued barriers before indirect clamp dispatches (`f4a371c`), stopped zeroing non-discard `UNDEFINED->UAV` transitions while syncing `around_copy` (`7fb9fc1`), hardened RR material specular/layout guides and poolheap live-switch isolation (`0b50429`), and fixed DXC `#9221` wave ballots, Wave32 hair/tiling/volumetric siblings, Ultra `TemporalResolve1` LDS caches, and `NaN -> 9.22e18` firefly finiteness bounds (`c460325`–`326e4a7`).
-- **9× smaller RT geometric normal pool (`u254`) & opaque `facing_walk`:** Packed octahedral normals (`4 B/tri`, `512 MiB -> 64 MiB` default pool) and two-query opaque RTX hardware sorting across 18 RT shaders.
 - **Configurable Ultra GI reflection range:** Choose `Medium` (`0.75–1.0`), `Wide` (`0.90–1.0`), `Max` (`0.95–1.0`), or a custom range directly from the launcher (`LARP_GI_ULTRA_RANGE`).
 
 ### CPU, frame pacing & streaming

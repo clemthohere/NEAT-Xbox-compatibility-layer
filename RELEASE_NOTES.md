@@ -6,11 +6,12 @@ NEAT sends compact, hardware-traced rays **straight into NVIDIA DLSS Ray Reconst
 
 ## Highlights
 
-- **Cleaner RT shadows, foliage & reflections:**
-  - Compact raw sun (`~23 KB`) and lamp (`~27 KB`) traces feed DLSS Ray Reconstruction directly (`-12` post-passes/frame) with live zero-restart fallback when toggling RR or switching to FSR/XeSS.
+- **RTX ray tracing reimplementation, raw shadows & visual fixes:**
+  - **Reimplemented ray tracing for NVIDIA RTX hardware:** Replaced non-opaque per-triangle shader callback walks across 18 RT shaders (V-buffer, gather, screen-probe) with two opaque hardware `RayQuery` traversals on RTX RT cores (`facing_walk.hlsli`, with exact fallback for two-sided surfaces and boundary ties), and reimplemented the RT geometric normal pool (`u254`) with packed 16-bit octahedral normals (`4 B/tri`, cutting the default pool **9× from `512 MiB` to `64 MiB`**, `-3,288` HLSL lines).
+  - Compact, hand-written RTX Wave32 raw sun (`~23 KB`) and lamp (`~27 KB`) `RayQuery` traces replace the 260–350 KB console-translated traces and feed DLSS Ray Reconstruction directly (`-12` post-passes/frame) with live zero-restart fallback when toggling RR or switching to FSR/XeSS.
   - Real per-triangle vertex-UV alpha-tested leaf shadows on Near (`0xE5`) and Far (`0xA0`) shadow TLASes, Sobol16 16-spp skin penumbrae + skin/SSS-only bilateral sun pre-filter, 8-spp moving/glossy sun edges, and 4-spp lamp penumbrae.
   - Fixes RR/SR shadow flashing on cross-list G-buffer transitions, 8×8 reflection squares on indirect clamp dispatches, non-discard `UNDEFINED->UAV` barrier zeroing, DXC `#9221` wave-ballot miscompilations, and `NaN` firefly bounds.
-  - 9× smaller RT geometric normal pool (`512 MiB -> 64 MiB`), two-query opaque RTX `facing_walk` sorting across 18 RT shaders, and configurable Ultra GI reflection range (`Medium` / `Wide` / `Max` / custom).
+  - Configurable Ultra GI reflection range (`Medium` / `Wide` / `Max` / custom).
 - **Smoother driving & lower CPU stalls:**
   - Full [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6) PIX-driven CPU prep overhaul, driving texture streaming fix (`#1896`), subrender fixes (`#2784`), startup NVIDIA DXCache warm-mapping, and SMT/hybrid audio placement (`#416`).
   - Topology-aware dual-CCD core split (`LARP_CORES=split`), ordered async submit-ahead (`larp-submit-ahead`), and direct ReBAR VRAM upload heap enabled by default.
