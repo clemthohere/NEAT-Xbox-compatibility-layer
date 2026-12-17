@@ -294,7 +294,8 @@ const CONCRETE_TITLE_DEFAULTS: Record<string, string> = {
   hdr: 'off',
   frame_rate: '30',
   upscaler: 'dlss',
-  upscaler_mode: 'performance',
+  // The engine's scale when unset: Quality (2/3) on both consoles since v0.2.0 (dlss.rs default_scale).
+  upscaler_mode: 'quality',
   upscaler_sharpening: '0.2',
   ray_reconstruction: 'off',
   frame_generation: 'off',
@@ -1097,7 +1098,8 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const raw = settingValue('upscaler_mode')
-  const current = raw === 'default' ? 'performance' : raw
+  // Unset/'default' is the engine's own scale: Quality (2/3) on Series X and Series S (dlss.rs default_scale).
+  const current = raw === 'default' ? 'quality' : raw
   const opts: [string, string][] = choices.map(c => [c, formatChoiceLabel(c)] as [string, string])
   return `
     <div class="select-wrap">
@@ -1574,7 +1576,7 @@ function renderTitleSettingRow(def: Definition): string {
   } else {
     cellClass += ' wide'
     const knownConcreteDefaults: Record<string, string> = {
-      upscaler_mode: 'performance',
+      upscaler_mode: 'quality',
       draw_scale: '100%',
       crowd_density: '100%',
       traffic_density: '100%',
