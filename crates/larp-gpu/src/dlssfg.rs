@@ -375,6 +375,11 @@ pub(crate) fn dlss_wanted() -> bool {
     }
 }
 
+/// Whether any layer frame generator (DLSS-G or FSR FG) is currently requested.
+pub(crate) fn any_wanted() -> bool {
+    !crate::xefg::on() && wanted().1 != 0
+}
+
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting

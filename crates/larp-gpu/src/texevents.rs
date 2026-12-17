@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -1829,29 +1829,105 @@ pub(crate) const NONE_THERE: u32 = u32::MAX - 1;
 
 /// Frames between looks at the memory of textures that lack levels.
 const WATCH_FRAMES: u64 = 8;
-/// Textures looked at in one pass, at most.
-const WATCH_MOST: usize = 256;
+/// Textures looked at in one pass: at least (or all, if fewer lack levels)...
+const WATCH_MOST_MIN: usize = 256;
+/// ...and at most, half the backlog in between ([`watch_batch`]).
+const WATCH_MOST_MAX: usize = 1024;
+/// A pass's time on the drain, at most (microseconds): a large backlog of
+/// textures that lack levels cannot stall a submission.
+const WATCH_BUDGET_US: u64 = 500;
 
-/// The starts of the entries whose last read lacked levels ([`filled_watch`]).
-static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// The entries whose last read lacked levels ([`filled_watch`]): their
+/// starts, each with the frame it was first found lacking, and where the
+/// last pass stopped.
+struct LackingWatch {
+    entries: BTreeMap<u64, u64>,
+    cursor: Option<u64>,
+}
+
+impl LackingWatch {
+    const fn new() -> Self {
+        Self { entries: BTreeMap::new(), cursor: None }
+    }
+
+    fn insert(&mut self, address: u64, frame: u64) -> usize {
+        self.entries.entry(address).or_insert(frame);
+        self.entries.len()
+    }
+
+    fn complete(&mut self, address: u64, frame: u64) -> Option<(u64, usize)> {
+        let first = self.entries.remove(&address)?;
+        if self.entries.is_empty() {
+            self.cursor = None;
+        }
+        Some((frame.saturating_sub(first), self.entries.len()))
+    }
+
+    fn take_batch(&self, most: usize) -> Vec<(u64, bool)> {
+        let want = most.min(self.entries.len());
+        let mut out = Vec::with_capacity(want);
+        if want == 0 {
+            return out;
+        }
+        match self.cursor {
+            Some(last) => {
+                use std::ops::Bound::{Excluded, Included, Unbounded};
+                out.extend(self.entries.range((Excluded(last), Unbounded)).take(want).map(|(&a, _)| (a, false)));
+                let rest = want - out.len();
+                out.extend(self.entries.range((Unbounded, Included(last))).take(rest).map(|(&a, _)| (a, true)));
+            }
+            None => out.extend(self.entries.keys().take(want).map(|&a| (a, false))),
+        }
+        out
+    }
+
+    fn commit_scan(&mut self, last: Option<u64>, done: &[u64]) -> usize {
+        for address in done {
+            self.entries.remove(address);
+        }
+        if self.entries.is_empty() {
+            self.cursor = None;
+        } else if let Some(last) = last {
+            self.cursor = Some(last);
+        }
+        self.entries.len()
+    }
+}
+
+fn watch_batch(lacking: usize) -> usize {
+    if lacking <= 2 * WATCH_MOST_MIN {
+        lacking.min(WATCH_MOST_MIN)
+    } else {
+        (lacking / 2).clamp(WATCH_MOST_MIN, WATCH_MOST_MAX)
+    }
+}
+
+static LACKING: Mutex<LackingWatch> = Mutex::new(LackingWatch::new());
+/// Mirror of the count [`LACKING`] watches (always updated while holding
+/// `LACKING` so concurrent `insert` and `commit_scan` cannot clobber it to 0).
+static LACKING_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Since the start: reads that lacked levels, slots made again for a change
 /// of the first level with bytes, reads again for levels come since.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn lacking() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+fn lacking() -> std::sync::MutexGuard<'static, LackingWatch> {
     LACKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// After `late`'s read ([`read_late`]), whose texture noted `before` as its
 /// first level with bytes at the read before: one that lacks levels is
 /// watched, and if the level its views start at changed, the slots showing
-/// it are made again at the drain that sends this copy (the view's kept
-/// copies end, `crate::descriptor::stage::left`).
+/// it are made again at the drain that sends this copy (`placed_mip_changed`
+/// ends both staged SRVs and kept copies).
 fn filled_read(late: &Late, before: u32) {
     let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
     let now = late.hosted.present.load(Relaxed);
     if now != held {
-        lacking().insert(late.address);
+        {
+            let mut l = lacking();
+            let total = l.insert(late.address, crate::frame::current());
+            LACKING_COUNT.store(total as u64, Relaxed);
+        }
         let n = FILLED[0].fetch_add(1, Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(
@@ -1864,19 +1940,25 @@ fn filled_read(late: &Late, before: u32) {
                 "textures: a read found levels without bytes; its views start at the first level with bytes (LARP_FILLED_LEVELS; said at powers of two)"
             );
         }
+    } else if LACKING_COUNT.load(Relaxed) > 0 {
+        let mut l = lacking();
+        if l.complete(late.address, crate::frame::current()).is_some() {
+            LACKING_COUNT.store(l.entries.len() as u64, Relaxed);
+        }
     }
     if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
         return;
     }
     let slots = slots_showing_batch(&[late.address]);
-    crate::descriptor::stage::left(late.address, late.address + 1);
+    crate::descriptor::stage::placed_mip_changed(late.address);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
     with_queue(|q| q.remakes.extend(slots));
 }
 
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
-/// lacked levels are looked at again, and one with more levels there now
-/// is read again, as an event of the same view would ([`placed`]).
+/// lacked levels are looked at again, a batch at a time from where the last
+/// pass stopped ([`LackingWatch`]), and one with more levels there now is
+/// read again, as an event of the same view would ([`placed`]).
 fn filled_watch() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
@@ -1884,9 +1966,22 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let addresses = {
+        let l = lacking();
+        l.take_batch(watch_batch(l.entries.len()))
+    };
+    if addresses.is_empty() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let over_budget = || began.elapsed().as_micros() as u64 >= WATCH_BUDGET_US;
     let mut done = Vec::new();
-    for address in addresses {
+    let mut last_looked = None;
+    for (i, (address, _wrapped)) in addresses.into_iter().enumerate() {
+        if i > 0 && i % 16 == 0 && over_budget() {
+            break;
+        }
+        last_looked = Some(address);
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
         else {
             done.push(address);
@@ -1914,12 +2009,15 @@ fn filled_watch() {
             let shards = texture_shards();
             with_queue(|q| q.enqueue(late, frame, shards));
         });
-    }
-    if !done.is_empty() {
-        let mut l = lacking();
-        for address in done {
-            l.remove(&address);
+        // A read queued is the heavier path: look at the budget at once.
+        if over_budget() {
+            break;
         }
+    }
+    {
+        let mut l = lacking();
+        let left = l.commit_scan(last_looked, &done);
+        LACKING_COUNT.store(left as u64, Relaxed);
     }
 }
 
@@ -2902,43 +3000,61 @@ pub(crate) fn due() -> Vec<u64> {
 }
 
 /// Slots that show a texture whose memory the title released: the
-/// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+/// A slot that shows a texture whose memory the title released.
+struct Lingering {
+    number: u64,
+    since: u64,
+    stamp: u64,
+    handle: u64,
+    hosted: Arc<Hosted>,
+}
+
+impl Lingering {
+    /// Two-phase retirement: stamps once `wait` frames have passed since `since`
+    /// and `can_stamp` (nothing queued ahead on submit-ahead), then ends once
+    /// that stamped submission has finished on the GPU.
+    fn step(&mut self, frame: u64, started: u64, finished: u64, wait: u64, can_stamp: bool) -> bool {
+        if self.stamp == 0 && can_stamp && self.since.saturating_add(wait) <= frame {
+            self.stamp = started.saturating_add(1).max(self.number);
+        }
+        self.stamp != 0 && self.number <= finished && self.stamp <= finished
+    }
+}
+
+static LINGER: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames a slot keeps a released texture: the title's own wait between a
-/// range's last view and its free (`g_frame_render_counter + 2`).
+/// Frames a slot keeps a released texture at the least.
 const LINGER_FRAMES: u64 = 2;
 
-/// The slot at `handle` shows `hosted`, whose memory the title released
-/// (the drain ahead of submission `number`, `Host::texture_drain`). The
-/// console's slot goes on naming that memory until the title writes the
-/// slot again, and a list that picks the slot by index reads the old
-/// texture till then. So the host slot keeps the texture (the layer's own
-/// copy): until it is made from a record ([`hold`] takes the released
-/// texture for what the slot shows, and a record of the same texture is
-/// held on it until its copy runs before every reader), or else until
-/// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+fn linger_frames_for(buffers: u64) -> u64 {
+    buffers.max(3).max(LINGER_FRAMES)
+}
+
+fn linger_frames() -> u64 {
+    linger_frames_for(crate::slotfree::swap_buffers())
+}
+
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(Lingering {
+        number,
+        since: crate::frame::current(),
+        stamp: 0,
+        handle,
+        hosted,
+    });
     LINGERING.fetch_add(1, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
-/// submission finished), with the texture each showed: the drain makes
-/// each null if it still shows it and its linger is still over then
-/// ([`linger_over`]). One held on its released texture stays
-/// until its hold ends (the flip makes it), and so does one the title freed
-/// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
-/// made from a record since is not among them.
+/// submission finished), with the texture each showed.
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    let (started, wait, can_stamp) = (crate::host::started(), linger_frames(), crate::slotfree::may_stamp());
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2948,13 +3064,12 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
+            let one = &mut all[i];
+            if one.step(frame, started, finished, wait, can_stamp)
+                && !holding.as_ref().is_some_and(|h| h.contains_key(&one.handle))
+                && !freed_held(&one.handle)
             {
-                let (_, _, handle, hosted) = all.swap_remove(i);
+                let Lingering { handle, hosted, .. } = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
                 i += 1;

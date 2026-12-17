@@ -169,31 +169,26 @@ struct AliasBarrier {
     access: [D3D12_BARRIER_ACCESS; 2],
 }
 
-/// Before the copy writes `to` (write after read): the draws that sampled
-/// it earlier, in this list or in one before it in the same batch of lists
-/// (a coalesced `ExecuteCommandLists` syncs nothing between its lists),
-/// finish their reads first.
-const ALIAS_BEFORE_COPY: AliasBarrier = AliasBarrier {
-    sync: [D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY],
-    access: [D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST],
-};
+/// Shading sync scope legal on `compute` vs direct lists:
+/// `D3D12_BARRIER_SYNC_ALL_SHADING` is illegal on compute command lists, which
+/// only accept `D3D12_BARRIER_SYNC_COMPUTE_SHADING`.
+const fn alias_barriers_for(compute: bool) -> [AliasBarrier; 2] {
+    let shading = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+    [
+        AliasBarrier {
+            sync: [shading, D3D12_BARRIER_SYNC_COPY],
+            access: [D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST],
+        },
+        AliasBarrier {
+            sync: [D3D12_BARRIER_SYNC_COPY, shading],
+            access: [D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE],
+        },
+    ]
+}
 
-/// After the copy writes `to` (read after write): the draws that sample it
-/// next wait for the copy, and see its bytes.
-const ALIAS_AFTER_COPY: AliasBarrier = AliasBarrier {
-    sync: [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL_SHADING],
-    access: [D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE],
-};
-
-/// The barriers [`alias`] records on `to` around a copy: (before, after).
-/// W5A: neither was recorded, so a draw could sample `to` while the copy
-/// wrote it (and a copy overwrite it while an earlier draw still sampled
-/// it): format-aliased views flickered between old, new and torn texels.
-/// The write-after-read barrier is recorded at the list's first copy as
-/// well as at a copy again: the list may follow another in the same
-/// coalesced batch that sampled `to`, and it costs one barrier per alias
-/// copy, which are rare.
-const ALIAS_BARRIERS: [AliasBarrier; 2] = [ALIAS_BEFORE_COPY, ALIAS_AFTER_COPY];
+/// The barriers [`alias`] records on `to` around a copy on direct lists: (before, after).
+#[cfg(test)]
+const ALIAS_BARRIERS: [AliasBarrier; 2] = alias_barriers_for(false);
 
 /// `barrier` on every subresource of `texture`, in the common layout.
 fn alias_texture_barrier(texture: &ID3D12Resource, barrier: AliasBarrier) -> D3D12_TEXTURE_BARRIER {
@@ -369,7 +364,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // then the write-after-read barrier on `to`; the read-after-write one
     // follows the copy ([`ALIAS_BARRIERS`]).
     list.flush_pending_barriers();
-    let [before_copy, after_copy] = ALIAS_BARRIERS;
+    let [before_copy, after_copy] = alias_barriers_for(list.compute);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
@@ -789,6 +784,9 @@ mod w5a_tests {
         assert_eq!(before.access, [D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST]);
         assert_eq!(after.sync, [before.sync[1], before.sync[0]]);
         assert_eq!(after.access, [before.access[1], before.access[0]]);
+        let [c_before, c_after] = alias_barriers_for(true);
+        assert_eq!(c_before.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY]);
+        assert_eq!(c_after.sync, [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING]);
     }
 
     #[test]

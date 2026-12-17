@@ -946,22 +946,6 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
-/// A mode-only caller can supply the explicit frame-rate override. Use
-/// the settings parser's range and the clock's nearest-microsecond rule.
-#[allow(dead_code)]
-fn override_interval_us(fps: Option<&str>) -> u32 {
-    match fps.and_then(|s| s.trim().parse::<u32>().ok()) {
-        Some(n @ 1..=1000) => (1_000_000 + n / 2) / n,
-        _ => 0,
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn reflex_mode(mode: u32) -> bool {
-    let fps = std::env::var("LARP_FRAME_RATE").ok();
-    reflex_mode_with_limit(mode, override_interval_us(fps.as_deref()))
-}
-
 /// `fg`: DLSS frame generation is on. The driver then neither optimizes from
 /// the title's markers, which follow its 60 Hz simulation and held the
 /// generated output with it, nor gets a limit (`crate::reflex`).
@@ -982,11 +966,12 @@ fn reflex_options(mode: u32, interval_us: u32, switch: Option<&str>, fg: bool) -
 /// Send both fields together, including an interval-only change. The limit
 /// caps the frames presented, generated ones included, so with DLSS-G the
 /// caller gives 0 (`crate::reflex`). The caller serializes changes to the
-/// driver's mode.
-pub(crate) fn reflex_mode_with_limit(mode: u32, interval_us: u32) -> bool {
+/// driver's mode and passes the snapshotted `fg` state.
+pub(crate) fn reflex_mode_with_limit(mode: u32, interval_us: u32, fg: bool) -> bool {
     let Some(api) = api() else { return false };
-    let switch = std::env::var("LARP_REFLEX_FRAME_LIMIT").ok();
-    let options = reflex_options(mode, interval_us, switch.as_deref(), crate::dlssfg::dlss_wanted());
+    static SWITCH: OnceLock<Option<String>> = OnceLock::new();
+    let switch = SWITCH.get_or_init(|| std::env::var("LARP_REFLEX_FRAME_LIMIT").ok());
+    let options = reflex_options(mode, interval_us, switch.as_deref(), fg);
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.reflex_set_options)(&options) };
     said("slReflexSetOptions", result);
@@ -1270,17 +1255,6 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
-
-    #[test]
-    fn reflex_frame_rate_override_matches_the_live_clock_rounding() {
-        use super::override_interval_us;
-        for (fps, us) in [(" 60 ", 16_667), ("40", 25_000), ("30", 33_333), ("1000", 1000)] {
-            assert_eq!(override_interval_us(Some(fps)), us);
-        }
-        for fps in [None, Some("0"), Some("1001"), Some("default")] {
-            assert_eq!(override_interval_us(fps), 0);
-        }
-    }
 
     #[test]
     fn reflex_interval_changes_preserve_mode_and_markers() {

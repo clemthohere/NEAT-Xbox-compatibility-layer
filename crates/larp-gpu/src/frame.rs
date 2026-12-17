@@ -219,6 +219,7 @@ impl FrameClock {
         self.configured_fps = configured;
         let Some(fps) = configured.or(title).filter(|&f| f > 0) else {
             self.live = None;
+            crate::reflex::frame_limit(Duration::ZERO);
             return;
         };
         let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);

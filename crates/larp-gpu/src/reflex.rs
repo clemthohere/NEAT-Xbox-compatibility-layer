@@ -182,15 +182,15 @@ fn default_on(asked: Option<&str>) -> bool {
         .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|k| v.eq_ignore_ascii_case(k)))
 }
 
-/// The limit to give now: none while DLSS frame generation goes through
-/// Streamline, whose Reflex limit caps the frames *presented*, generated ones
-/// included. Given the title's 60 Hz interval it held the output at 60 (X4:
+/// The limit to give now: none while DLSS or FSR frame generation is active,
+/// because a Reflex frame limit caps the frames *presented* (generated ones
+/// included). Given the title's 60 Hz interval it held the output at 60 (X4:
 /// 15 rendered, X3: 20); the flip clock (`crate::frame`) already paces the
 /// title's own frames. Turning generation on or off changes it, so the
 /// options are given again ([`stale`]).
-fn limit_now() -> u32 {
+fn limit_now_for(fg: bool) -> u32 {
     let limit = LIMIT_US.load(Relaxed);
-    if limit != 0 && fg_now() { 0 } else { limit }
+    if limit != 0 && (fg || crate::dlssfg::any_wanted()) { 0 } else { limit }
 }
 
 /// DLSS frame generation through Streamline: given with the options, which
@@ -202,9 +202,9 @@ fn fg_now() -> bool {
 /// [`fg_now`] as last given to Streamline.
 static GIVEN_FG: AtomicBool = AtomicBool::new(false);
 
-/// Whether the frame generation given differs from now while on.
-fn fg_stale(wanted: u8) -> bool {
-    wanted != Mode::Off as u8 && crate::streamline::active() && GIVEN_FG.load(Relaxed) != fg_now()
+/// Whether the frame generation given differs from `fg` while on.
+fn fg_stale_for(wanted: u8, fg: bool) -> bool {
+    wanted != Mode::Off as u8 && crate::streamline::active() && GIVEN_FG.load(Relaxed) != fg
 }
 
 /// The driver's `minimum_interval_us` for a pacer interval.
@@ -298,9 +298,11 @@ fn wanted_now() -> u8 {
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
+    let fg = fg_now();
     let wanted = wanted_now();
-    if stale(GIVEN.load(Relaxed), wanted, GIVEN_LIMIT_US.load(Relaxed), limit_now()) || fg_stale(wanted) {
-        give(wanted);
+    let limit = limit_now_for(fg);
+    if stale(GIVEN.load(Relaxed), wanted, GIVEN_LIMIT_US.load(Relaxed), limit) || fg_stale_for(wanted, fg) {
+        give();
     }
     if !ACTIVE.load(Relaxed) {
         return None;
@@ -321,12 +323,16 @@ pub(crate) fn presenting_frame() -> u64 {
 
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
-fn give(wanted: u8) {
+fn give() {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    let limit = limit_now();
+    // Snapshot fg, wanted, and limit once under the lock so a concurrent FG
+    // or Reflex toggle cannot leave GIVEN_FG out of sync with the options sent.
+    let fg = fg_now();
+    let wanted = wanted_now();
+    let limit = limit_now_for(fg);
     let given_before = GIVEN.load(Relaxed);
-    if !stale(given_before, wanted, GIVEN_LIMIT_US.load(Relaxed), limit) && !fg_stale(wanted) {
+    if !stale(given_before, wanted, GIVEN_LIMIT_US.load(Relaxed), limit) && !fg_stale_for(wanted, fg) {
         return;
     }
     let on = wanted != Mode::Off as u8;
@@ -335,8 +341,8 @@ fn give(wanted: u8) {
         // no markers (DLSS-G, which needs them, asks for on). When on, also
         // push live frame-rate cap changes (`limit`) to Streamline Reflex.
         if given_before != wanted || on {
-            GIVEN_FG.store(fg_now(), Relaxed);
-            let given = crate::streamline::reflex_mode_with_limit(u32::from(wanted), limit);
+            let given = crate::streamline::reflex_mode_with_limit(u32::from(wanted), limit, fg);
+            GIVEN_FG.store(fg, Relaxed);
             if !given {
                 tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
             } else if given_before != wanted {

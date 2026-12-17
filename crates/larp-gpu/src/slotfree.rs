@@ -80,7 +80,7 @@ const FRAMES: u64 = 3;
 
 /// The swap chain's buffers, as `crate::host`'s private `buffers` reckons
 /// them: Streamline's count while it owns the swap chain (and XeFG does not),
-/// else `LARP_SWAP_BUFFERS` (2 to 4, 3 when unset or unreadable).
+/// else `LARP_SWAP_BUFFERS` (2 to 4, 2 when unset or unreadable).
 pub(crate) fn swap_buffers() -> u64 {
     if !crate::xefg::on() && crate::streamline::active() {
         u64::from(crate::streamline::buffers())
@@ -91,7 +91,7 @@ pub(crate) fn swap_buffers() -> u64 {
 }
 
 fn plain_swap_buffers(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(3).clamp(2, 4) as u64
+    raw.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(2).clamp(2, 4) as u64
 }
 
 /// Frames a freed slot waits before its stamp for `buffers` swap-chain
@@ -103,12 +103,9 @@ const fn frames_for(buffers: u64) -> u64 {
 
 /// Frames a freed slot waits before its stamp ([`frames_for`] the swap
 /// chain's buffers).
-fn wait_frames() -> u64 {
+pub(crate) fn wait_frames() -> u64 {
     frames_for(swap_buffers())
 }
-
-/// The name `crate::submitahead` gives its worker thread.
-const SUBMIT_AHEAD_THREAD: &str = "larp-submit-ahead";
 
 /// Whether a stamp taken now can name every submission that may still pick
 /// a freed slot: nothing is queued on `crate::submitahead`'s line ahead of
@@ -118,11 +115,7 @@ const SUBMIT_AHEAD_THREAD: &str = "larp-submit-ahead";
 /// while submit-ahead is on (the default), filling the queue to [`LIMIT`]
 /// and pushing slots early. Also used by `crate::texevents`' linger.
 pub(crate) fn may_stamp() -> bool {
-    stamp_allowed(crate::submitahead::busy(), on_submit_worker)
-}
-
-fn on_submit_worker() -> bool {
-    std::thread::current().name() == Some(SUBMIT_AHEAD_THREAD)
+    stamp_allowed(crate::submitahead::busy(), crate::submitahead::on_worker)
 }
 
 /// [`may_stamp`] for `busy` (`crate::submitahead::busy`); `on_worker` is
@@ -499,11 +492,11 @@ mod tests {
         assert_eq!(frames_for(2), 4);
         assert_eq!(frames_for(3), 4, "triple buffering waits four frames");
         assert_eq!(frames_for(4), 5);
-        assert_eq!(plain_swap_buffers(None), 3);
+        assert_eq!(plain_swap_buffers(None), 2);
         assert_eq!(plain_swap_buffers(Some(" 4 ")), 4);
         assert_eq!(plain_swap_buffers(Some("9")), 4);
         assert_eq!(plain_swap_buffers(Some("1")), 2);
-        assert_eq!(plain_swap_buffers(Some("x")), 3);
+        assert_eq!(plain_swap_buffers(Some("x")), 2);
     }
 
     #[test]
@@ -515,9 +508,7 @@ mod tests {
         assert!(!stamp_allowed(true, || false));
         assert!(stamp_allowed(true, || true));
         // A test thread is not the worker.
-        assert!(!on_submit_worker());
-        let named = std::thread::Builder::new().name(SUBMIT_AHEAD_THREAD.into()).spawn(on_submit_worker).unwrap();
-        assert!(named.join().unwrap());
+        assert!(!crate::submitahead::on_worker());
     }
 
     #[test]

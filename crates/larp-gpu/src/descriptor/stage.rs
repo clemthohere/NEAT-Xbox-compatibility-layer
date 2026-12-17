@@ -679,9 +679,14 @@ impl Drop for Live {
     }
 }
 
-/// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// Changes of the host copies buffer views find by address, and of the
+/// placed textures there ([`placed_texture_changed`]): a count, and the
+/// last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Changes of the host copies buffer views find by address alone
+/// ([`changed`], not [`placed_texture_changed`]): what `crate::shadow`'s
+/// `find` answers can change only with these ([`buffer_seq`]).
+static BUFFER_SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Mip handles are names with bit 62 set, never buffer addresses. Keep
@@ -766,11 +771,39 @@ fn mark_met(kept: &Kept) {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    invalidate(start, end, true);
+}
+
+/// What `crate::resource`'s `object_at` (or the texture registry) says for
+/// `address` may be another answer from now on: the staged views of a
+/// placed texture there answer no more and are made again at their next
+/// use. Not a change of any buffer's host copy, so [`buffer_seq`] stays.
+pub(crate) fn placed_texture_changed(address: u64) {
+    invalidate(address, address.saturating_add(1), false);
+}
+
+/// The first level a placed texture at `address` is shown from changed
+/// (`crate::texevents`' filled levels): its staged views answer no more
+/// ([`placed_texture_changed`]) and the views of [`PLACED_TABLE`] that
+/// begin there end ([`left`]), so no draw goes on picking a staged SRV of
+/// the old first level.
+#[inline(never)]
+pub(crate) fn placed_mip_changed(address: u64) {
+    placed_texture_changed(address);
+    left(address, address.saturating_add(1));
+}
+
+fn invalidate(start: u64, end: u64, buffer: bool) {
     if end <= start {
         return;
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        // Publish the buffer change first: a bind that reads the new SEQ
+        // must never keep a buffer answer from before this change.
+        if buffer {
+            BUFFER_SEQ.0.fetch_add(1, SeqCst);
+        }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
@@ -880,6 +913,27 @@ pub(crate) fn moved() -> u64 {
 /// is.
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// Whether `LARP_BUFFER_SEQ_ISOLATE` (`raw`, unset: `None`) keeps texture
+/// changes out of [`buffer_seq`]: on unless `0`, `off` or `false` (any case).
+#[allow(dead_code)]
+fn buffer_seq_isolated(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// For pure caches of `crate::shadow`'s `find` answers only (a buffer's host
+/// copy by address), never as a cursor into the history ([`changes_in`]):
+/// the count of buffer changes ([`BUFFER_SEQ`]), which placed texture
+/// changes do not move; with `LARP_BUFFER_SEQ_ISOLATE=0`, [`seq`] as before.
+#[allow(dead_code)]
+pub(crate) fn buffer_seq() -> u64 {
+    static ISOLATE: OnceLock<bool> = OnceLock::new();
+    if *ISOLATE.get_or_init(|| buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref())) {
+        BUFFER_SEQ.0.load(SeqCst)
+    } else {
+        seq()
+    }
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`

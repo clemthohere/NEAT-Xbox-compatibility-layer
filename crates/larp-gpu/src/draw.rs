@@ -6832,7 +6832,13 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        // Past D3D12's 65,535 groups a dimension the device is removed
+        // (TrailMap dispatches 65,536): clamped, said once a signature.
+        let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        if clamped {
+            warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -11317,6 +11323,40 @@ impl State {
         }
         true
     }
+}
+
+/// D3D12's 65,535 thread groups a dimension for a direct `Dispatch`. With
+/// `has_group_base` the caller splits `x` itself (`group_base`), so only
+/// `y` and `z` are clamped; otherwise all three.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let most = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(most) };
+    let out = [x, groups[1].min(most), groups[2].min(most)];
+    (out, out != groups)
+}
+
+/// Says a clamped dispatch once per pipeline and size (up to
+/// [`CLAMP_SIGNATURES`] of them).
+fn warn_clamped_dispatch(pipeline: usize, asked: [u32; 3], clamped: [u32; 3]) {
+    static SAID: std::sync::Mutex<Vec<(usize, [u32; 3])>> = std::sync::Mutex::new(Vec::new());
+    if first_clamp_signature(&mut SAID.lock().unwrap_or_else(|e| e.into_inner()), (pipeline, asked)) {
+        tracing::warn!(
+            pipeline = format_args!("{pipeline:#x}"),
+            requested = format_args!("{}x{}x{}", asked[0], asked[1], asked[2]),
+            clamped = format_args!("{}x{}x{}", clamped[0], clamped[1], clamped[2]),
+            "dispatch: thread groups past D3D12's 65,535 a dimension, clamped (said once for this pipeline and size)"
+        );
+    }
+}
+
+const CLAMP_SIGNATURES: usize = 64;
+
+fn first_clamp_signature(said: &mut Vec<(usize, [u32; 3])>, signature: (usize, [u32; 3])) -> bool {
+    if said.len() >= CLAMP_SIGNATURES || said.contains(&signature) {
+        return false;
+    }
+    said.push(signature);
+    true
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

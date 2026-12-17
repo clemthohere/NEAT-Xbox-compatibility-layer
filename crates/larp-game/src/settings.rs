@@ -563,7 +563,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Performance. Native DLAA on Series S is experimental up to 2560x1440.",
+        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Quality. Native DLAA on Series S is experimental up to 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -992,7 +992,16 @@ pub const SETTINGS: &[Setting] = &[
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
-    untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
+    // Restart-only: a live toggle corrupts tree geometry. The title's own default is left alone.
+    untested(
+        "tree_tessellation_enabled",
+        "Tree tessellation",
+        "Tessellation of trees. Off can reduce tree flicker and GPU load; needs a restart.",
+        0x5cc,
+        Kind::Bool,
+        SWITCH,
+        When::Start("tessellation changes require a restart to avoid geometry corruption"),
+    ),
     untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
     untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
@@ -1081,7 +1090,7 @@ mod tests {
         assert!(lines(mode.about, 74) <= 2);
         assert_eq!(mode.target.layer_default(), None);
         assert!(mode.about.contains("Series S defaults to Quality"));
-        assert!(mode.about.contains("Series X to Performance"));
+        assert!(mode.about.contains("Series X to Quality"));
         assert!(mode.is_default_value("Auto") && mode.is_default_value("default"));
         assert!(!mode.is_default_value("performance"));
         assert!(!SETTINGS.iter().find(|s| s.key == "perf_alerts").unwrap().is_default_value("auto"));
@@ -1211,6 +1220,19 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn tree_tessellation_takes_effect_at_the_next_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "tree_tessellation_enabled").unwrap();
+        assert_eq!(s.when, When::Start("tessellation changes require a restart to avoid geometry corruption"));
+        assert_eq!(s.page, Page::Untested);
+        assert_eq!(s.choices, SWITCH);
+        assert_eq!(s.target, Target::Field { at: 0x5cc, kind: Kind::Bool });
+        assert_eq!(s.target.layer_default(), None);
+        assert!(!s.at_launch());
+        assert!(s.about.contains("flicker") && s.about.contains("restart"));
+        assert!(lines(s.about, 74) <= 2, "{}", s.about);
     }
 
     #[test]

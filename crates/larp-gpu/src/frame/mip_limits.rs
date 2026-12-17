@@ -35,7 +35,8 @@ pub(super) fn frame() {
     }
     // Serialize origin samples and live cap changes with the pacing clock.
     let mut clock = super::clock();
-    let target = clock.timer.as_ref().map_or(Duration::ZERO, |c| c.interval);
+    // One clock per event kind, all sharing the same interval.
+    let target = clock.timer.as_ref().map_or(Duration::ZERO, |c| c[0].interval);
     let quarters = sample(
         &mut clock.mip_sample,
         Instant::now(),

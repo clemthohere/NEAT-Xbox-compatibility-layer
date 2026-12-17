@@ -16573,6 +16573,7 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::submitzones::say();
+            crate::mip_bias::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
