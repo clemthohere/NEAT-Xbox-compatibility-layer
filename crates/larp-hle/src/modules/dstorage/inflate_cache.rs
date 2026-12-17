@@ -43,14 +43,15 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) -> Vec<Arc<Vec<u8>>> {
+        let mut evicted = Vec::new();
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
-            return;
+            return evicted;
         }
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
             let Some(old) = self.order.pop_front() else {
-                return;
+                return evicted;
             };
             if let Some((_, referenced)) = self.data.get_mut(&old)
                 && std::mem::take(referenced)
@@ -60,11 +61,13 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                evicted.push(old);
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
+        evicted
     }
 }
 
@@ -183,6 +186,35 @@ pub(super) fn serve(request: &Request) -> Option<Result<Entry<'_>, HRESULT>> {
     serve_with_limit(request, budget())
 }
 
+fn inflate_block(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
+    thread_local! {
+        static DECODER: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+            std::cell::RefCell::new(larp_deflate::Decompressor::new());
+    }
+    let mut data = Vec::<u8>::with_capacity(size);
+    if size != 0
+        && super::use_libdeflate()
+        && let Some(result) = DECODER.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let decoder = guard.as_mut()?;
+            let _zone = larp_tracy::zone!("dstorage: inflate");
+            Some(super::stats::timed(super::Phase::Inflate, || {
+                decoder.zlib_uninit(source, &mut data.spare_capacity_mut()[..size])
+            }))
+        })
+    {
+        let written = result.map_err(|_| super::INVALID_DATA)?;
+        // SAFETY: `zlib_uninit` verifies the Adler-32 checksum and initializes
+        // exactly `written <= size` bytes.
+        unsafe { data.set_len(written) };
+    } else {
+        data.resize(size, 0);
+        let written = super::inflate(source, &mut data)?;
+        data.truncate(written);
+    }
+    Ok(data)
+}
+
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
@@ -234,20 +266,19 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
-        let Ok(n) = super::inflate(&compressed, &mut data) else {
+        let Ok(data) = inflate_block(&compressed, size as usize) else {
             return Ok(Entry::Replay(compressed));
         };
-        data.truncate(n);
 
         let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+        let evicted = {
+            let mut cache = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, decoded.clone(), limit)
+        };
+        drop(evicted);
         Ok(Entry::Decoded(decoded))
     })())
 }
@@ -402,6 +433,35 @@ pub(super) mod tests {
         stream.to_vec()
     }
 
+    #[test]
+    fn cache_inflate_publishes_only_verified_bytes() {
+        let mut source = compressed(MAX_RECORD_BYTES);
+        let exact = inflate_block(&source, MAX_RECORD_BYTES).unwrap();
+        assert_eq!(exact.len(), MAX_RECORD_BYTES);
+        assert!(exact.iter().all(|&byte| byte == 0x33));
+        assert_eq!(inflate_block(&source, MAX_RECORD_BYTES - 1), Err(INVALID_DATA));
+        *source.last_mut().unwrap() ^= 1;
+        assert_eq!(inflate_block(&source, MAX_RECORD_BYTES), Err(INVALID_DATA));
+        assert_eq!(inflate_block(&compressed(37), 4096).unwrap(), [0x33; 37]);
+        assert!(inflate_block(&compressed(0), 4096).unwrap().is_empty());
+    }
+
+    #[test]
+    fn eviction_returns_all_retired_buffers_for_release_after_unlock() {
+        let bucket = Mutex::new(Shard::default());
+        let mut cache = bucket.lock().unwrap();
+        for i in 0..3 {
+            cache.insert(key(i), Arc::new(vec![7; 8]), 24);
+        }
+        let idle = Arc::downgrade(&cache.data[&key(0)].0);
+        let evicted = cache.insert(key(3), Arc::new(vec![9; 24]), 24);
+        assert_eq!((cache.used, cache.data.len(), evicted.len()), (24, 1, 3));
+        drop(cache);
+        assert!(idle.upgrade().is_some());
+        drop(evicted);
+        assert!(idle.upgrade().is_none());
+    }
+
     // Compare the actual request dispatcher with the cache disabled, on a
     // miss, and on a second request. Observe the post-fill GPU notification
     // on this worker, including when the decoder reports an error.
@@ -421,7 +481,7 @@ pub(super) mod tests {
             };
             NOTIFIED.set(None);
             LIMIT.set(Some(limit));
-            let result = execute(&request, Some(&Destination::Title)).map(drop);
+            let result = execute(&request, Some(&Destination::Title), None).map(drop);
             LIMIT.set(None);
             assert_eq!(result, expected, "{key:?} limit={limit}");
             assert_eq!(NOTIFIED.take(), Some((request.destination as usize, size)));

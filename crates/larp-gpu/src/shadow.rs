@@ -84,12 +84,13 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    _journal_pins: cold_skip::JournalPins,
     /// Per 2 MiB chunk (`cold_skip::CHUNK_PAGES`) from `start`: last journal
     /// mark seen when a walk left every page fresh.
     verified: Mutex<Vec<u64>>,
     /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
     /// skip checks without scanning `copied`.
-    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
+    clean_spans: Mutex<CleanSpans>,
     /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -297,6 +298,83 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// where no carded copy changed and none holds unmerged sent ranges.
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
+
+type CleanSpans = crate::host::FastMap<(usize, usize), (bool, u64, u64)>;
+const CLEAN_LIMIT: usize = 8192;
+
+fn remember_clean(spans: &mut CleanSpans, key: (usize, usize), entry: (bool, u64, u64)) {
+    if spans.len() >= CLEAN_LIMIT && !spans.contains_key(&key) {
+        // Many ranges share a submission's asking. Keep exactly half even
+        // if all timestamps tie, without sorting or rebuilding the map.
+        let mut asks: Vec<_> = spans.values().map(|v| v.1).collect();
+        let half = asks.len() / 2;
+        let cutoff = *asks.select_nth_unstable(half).1;
+        let mut ties = half - asks[..half].iter().filter(|&&ask| ask < cutoff).count();
+        spans.retain(|_, entry| {
+            if entry.1 == cutoff && ties > 0 {
+                ties -= 1;
+                false
+            } else {
+                entry.1 >= cutoff
+            }
+        });
+    }
+    spans.insert(key, entry);
+}
+
+fn clean_hit(
+    cache: &Mutex<CleanSpans>,
+    key: (usize, usize),
+    check: impl FnOnce(bool, u64, u64) -> Option<u64>,
+) -> bool {
+    let saved = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+    let Some((guarded, asked, epoch)) = saved else { return false };
+    let Some(current) = check(guarded, asked, epoch) else { return false };
+    if current != epoch {
+        let mut spans = cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Never pair a concurrent refresh's timestamp with our older epoch.
+        if let Some(entry) = spans.get_mut(&key) && Some(*entry) == saved {
+            entry.2 = current;
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct RefreshScratch {
+    marks: Vec<(usize, u64)>,
+    written: Vec<(usize, u64)>,
+    subs: Vec<cold_skip::Subpage>,
+}
+
+impl RefreshScratch {
+    fn snapshot(&mut self, skip: bool, cache: bool, subpages: bool) -> crate::watch::Snapshot<'_> {
+        crate::watch::Snapshot {
+            written: &mut self.written,
+            marks: skip.then_some(&mut self.marks),
+            subs: (subpages && crate::watch::dirty4k()).then_some(&mut self.subs),
+            cache,
+        }
+    }
+}
+
+fn with_refresh_scratch<R>(run: impl FnOnce(&mut RefreshScratch) -> R) -> R {
+    thread_local! {
+        static SCRATCH: std::cell::Cell<RefreshScratch> = const { std::cell::Cell::new(RefreshScratch {
+            marks: Vec::new(), written: Vec::new(), subs: Vec::new(),
+        }) };
+    }
+    SCRATCH.with(|cell| {
+        // Lend the buffers without holding a TLS borrow across a copy.
+        let mut scratch = cell.take();
+        let result = run(&mut scratch);
+        scratch.marks.clear();
+        scratch.written.clear();
+        scratch.subs.clear();
+        cell.set(scratch);
+        result
+    })
+}
 
 thread_local! {
     /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
@@ -1435,6 +1513,28 @@ fn peek_batch(
     batches.front().cloned()
 }
 
+fn wide_worker_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| (crate::host::effective_frame_threads() / 4).clamp(2, 6))
+}
+
+/// Frame threads at most at which the wide workers are left to the OS
+/// instead of bound with the frame threads ([`pin_wide_workers`]).
+const WIDE_PIN_OVER: usize = 16;
+
+/// Whether the wide workers are bound to the frame threads' cores: only on a
+/// machine with more than [`WIDE_PIN_OVER`] of them. On fewer (8P+8E, 8C/16T)
+/// they would take the cores `subrender` and `Host::submit` run on, so the
+/// OS places them anywhere, E-cores too. `LARP_WIDE_PIN` (`1`/`0`, `on`/
+/// `off`, ...) says it for the run.
+fn pin_wide_workers(frame_threads: usize, asked: Option<&str>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => true,
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+        _ => frame_threads > WIDE_PIN_OVER,
+    }
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1443,10 +1543,16 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = (crate::host::effective_frame_threads() / 4).clamp(2, 6);
+        let n = wide_worker_count();
+        let pin = pin_wide_workers(
+            crate::host::effective_frame_threads(),
+            std::env::var("LARP_WIDE_PIN").ok().as_deref(),
+        );
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
-                crate::host::frame_thread();
+                if pin {
+                    crate::host::frame_thread();
+                }
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let batch = {
@@ -1518,6 +1624,27 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     if let Some(panic) = batch.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// One single-writer slot per job. Pass the Arc in each item, not in the
+/// closure: exhausted batches can linger in the FIFO after all items finish.
+pub(crate) fn wide_map<T, R, F>(items: Vec<T>, work: F) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
+    if items.len() < 2 {
+        return items.into_iter().map(work).collect();
+    }
+    let slots = Arc::new(Vec::from_iter((0..items.len()).map(|_| std::sync::OnceLock::new())));
+    let jobs = items.into_iter().enumerate().map(|(i, item)| (i, item, slots.clone())).collect();
+    wide_for_each(jobs, move |(i, item, slots)| {
+        assert!(slots[i].set(work(item)).is_ok());
+    });
+    Arc::into_inner(slots).expect("all items finished").into_iter()
+        .map(|slot| slot.into_inner().expect("job completed"))
+        .collect()
 }
 
 /// Runs `jobs` through the same chunked pool as typed batches.
@@ -1620,20 +1747,33 @@ fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
-/// `copies` (from, to, bytes) grouped into pieces of work of about [`WIDE_JOB`]
-/// bytes each: long ones cut, short ones together.
+/// Bursts under this many bytes stay one group: one thread copies them
+/// faster than waking the wide pool would.
+const COPY_FANOUT_MIN: usize = 512 << 10;
+
+/// Split medium bursts across the same worker count as the wide pool.
+fn copy_target(total: usize, workers: usize) -> usize {
+    if total < COPY_FANOUT_MIN { WIDE_JOB } else { (total / workers).clamp(64 << 10, WIDE_JOB) }
+}
+
 fn copy_groups(copies: Vec<(usize, usize, usize)>) -> Vec<Vec<(usize, usize, usize)>> {
+    static DYNAMIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let target = if *DYNAMIC.get_or_init(|| crate::optimization("LARP_SHADOW_DYNAMIC_COPY")) {
+        copy_target(copies.iter().map(|c| c.2).sum(), wide_worker_count())
+    } else {
+        WIDE_JOB
+    };
     let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (target - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= target {
                 groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
@@ -1682,17 +1822,14 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
+    // Jobs and their parts retain input order, including split scans.
+    type Part = (usize, usize, usize, usize, usize, usize);
     let mut groups: Vec<Vec<Part>> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
     let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
-        let (mut at, mut place) = (from, 0);
+        let mut at = from;
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
             let room = (WIDE_JOB - bytes).max(PIECE);
@@ -1703,9 +1840,8 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, which));
             bytes += next - at;
-            place += 1;
             at = next;
             if bytes >= WIDE_JOB {
                 groups.push(std::mem::take(&mut group));
@@ -1716,11 +1852,9 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     if !group.is_empty() {
         groups.push(group);
     }
-    let found: Arc<Mutex<Found>> = Arc::default();
-    let found_work = found.clone();
-    wide_for_each(groups, move |group| {
-        let mut mine: Found = Vec::with_capacity(group.len());
-        for (data, before, start, from, to, which, place) in group {
+    let found = wide_map(groups, |group| {
+        let mut mine = Vec::with_capacity(group.len());
+        for (data, before, start, from, to, which) in group {
             let mut pieces = Vec::new();
             let mut at = from;
             while at < to {
@@ -1740,14 +1874,12 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                 }
                 at += n;
             }
-            mine.push((which, place, pieces));
+            mine.push((which, pieces));
         }
-        found_work.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+        mine
     });
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
+    for (which, pieces) in found.into_iter().flatten() {
         out[which].extend(pieces);
     }
     out
@@ -2059,7 +2191,6 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
     let_go_idle_with(
         &LOOSE,
         &CARDED,
@@ -2071,16 +2202,108 @@ pub(crate) fn let_go_idle() {
         |s, idle_ms| {
             !s.owned
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                && crate::host::references(&s.buffer) == 1
-                // An off-grid descriptor can keep just an alias alive.
-                && s.lines.as_ref().is_none_or(|lines| {
-                    lines.made.try_lock().is_ok_and(|made| {
-                        made.iter().all(|(_, alias)| crate::host::references(alias) == 1)
-                    })
-                })
+                && unreferenced(s)
         },
         retire_idle,
     );
+}
+
+/// The frames a window goes unasked before it is let go
+/// ([`let_go_idle`], [`unmapped`]).
+const IDLE_FRAMES: u64 = 4;
+
+/// Only the copy holds its host buffer: no descriptor slot views it (a slot
+/// keeps the buffer it views, `HostHeap::kept`), and none an alias of it.
+fn unreferenced(s: &Shadow) -> bool {
+    crate::host::references(&s.buffer) == 1
+        // An off-grid descriptor can keep just an alias alive.
+        && s.lines.as_ref().is_none_or(|lines| {
+            lines.made.try_lock().is_ok_and(|made| {
+                made.iter().all(|(_, alias)| crate::host::references(alias) == 1)
+            })
+        })
+}
+
+/// How long a window goes unasked before [`let_go_idle`] lets it go: the
+/// RAM-dependent time (`crate::host::ram_idle_ms`), at most
+/// [`CARD_PRESSED_IDLE_MS`] while the card's memory in use passes 60% of
+/// its budget (`crate::cardmem`; windows the CPU writes may be in it).
+fn idle_ms(available: Option<u64>) -> u64 {
+    idle_ms_on_card(crate::host::ram_idle_ms(available), crate::cardmem::figures())
+}
+
+/// See [`idle_ms`].
+const CARD_PRESSED_IDLE_MS: u64 = 3_000;
+
+fn idle_ms_on_card(idle_ms: u64, card: Option<crate::cardmem::Figures>) -> u64 {
+    match card {
+        Some(f) if f.budget != 0 && u128::from(f.used) * 10 > u128::from(f.budget) * 6 => idle_ms.min(CARD_PRESSED_IDLE_MS),
+        _ => idle_ms,
+    }
+}
+
+/// Title memory `[at, at + len)` went back to the streaming allocator
+/// (`crate::pager`, a release of GPU chunks; called once the allocator's
+/// locks are let go). The loose windows over it copy memory nothing maps
+/// any more, and the allocator's warm pool hands the freed addresses out
+/// first, so they are let go now rather than after the idle timeout: those
+/// within the range at once, those that only meet it once nothing asked for
+/// them for [`IDLE_FRAMES`] frames. The rest of [`let_go_idle`]'s
+/// conditions hold: only the table holds the copy (no list, pass or
+/// submission), only the copy its buffer ([`unreferenced`]), and a window
+/// of memory the GPU owns is kept. `LARP_SHADOW_UNMAP_DROP=0` turns it off.
+pub(crate) fn unmapped(at: u64, len: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if len == 0 || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_UNMAP_DROP", "let go of loose windows over unmapped memory") {
+        return;
+    }
+    let gone = take_unmapped(&LOOSE, &LONGEST_WINDOW, at, len, |s, within| {
+        !s.owned
+            && (within || crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, IDLE_FRAMES))
+            && unreferenced(s)
+    });
+    if !gone.is_empty() {
+        retire_idle(gone);
+    }
+}
+
+/// The windows of `loose` that meet `[at, at + len)` and `may_go` (told
+/// whether the window lies within the range), held by the table alone:
+/// taken out. Candidates are found under the shared lock and checked again
+/// under the exclusive one, as in [`let_go_idle_with`].
+fn take_unmapped<T>(
+    loose: &RwLock<BTreeMap<(u64, u64), Arc<T>>>,
+    longest: &AtomicU64,
+    at: u64,
+    len: u64,
+    may_go: impl Fn(&T, bool) -> bool,
+) -> Vec<Arc<T>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let within = |k: &(u64, u64)| k.0 >= at && k.0.saturating_add(k.1) <= end;
+    let candidates: Vec<_> = {
+        let map = loose.read().unwrap_or_else(|e| e.into_inner());
+        overlapping_windows(&map, at, end, longest)
+            .filter(|(k, s)| Arc::strong_count(s) == 1 && may_go(s, within(k)))
+            .map(|(k, _)| *k)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut map = loose.write().unwrap_or_else(|e| e.into_inner());
+    candidates
+        .into_iter()
+        .filter_map(|k| {
+            if map.get(&k).is_some_and(|s| Arc::strong_count(s) == 1 && may_go(s, within(&k))) {
+                map.remove(&k)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 // Adapted from ExzoTikStyle's LarpCity #6291, based on ZerefDragnee1l's #3987.
@@ -2110,7 +2333,7 @@ fn let_go_idle_with<T>(
     if !have_windows {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(available);
+    let idle_ms = idle_ms(available);
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.
@@ -2413,6 +2636,7 @@ impl Shadow {
             gpu,
             start,
             len,
+            _journal_pins: cold_skip::JournalPins::new(start as usize / PAGE, copied.len()),
             copied: Mutex::new(copied),
             verified: Mutex::new(verified),
             clean_spans: Mutex::default(),
@@ -3447,7 +3671,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                if let Some(copied) = with_refresh_scratch(|scratch| {
+                    let mut snapshot = scratch.snapshot(false, false, true);
+                    let (now, _) = crate::watch::writes_marked_into(first, last, true, &mut snapshot)?;
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3463,12 +3689,8 @@ impl Shadow {
                         crate::regions::asked(first, us);
                         crate::askwhy::asked(first, last, us);
                     }
-                    let subs = if written.is_empty() {
-                        Vec::new()
-                    } else {
-                        crate::watch::subpages(first, last)
-                    };
-                    let copied = self.copy_stale_pieces(&group, span, now, &written, &subs);
+                    Some(self.copy_stale_pieces(&group, span, now, &scratch.written, &scratch.subs))
+                }) {
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -3537,127 +3759,68 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let mode = self.watched.load(Ordering::Relaxed);
         if mode != NOT_WATCHED {
-            let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = spans.get_mut(&(from, to)) {
-                let (is_guarded, last_asked, prev_ep) = *entry;
-                let still_clean = if is_guarded && mode == WATCHED_GUARDED {
-                    crate::watch::clean_guarded_or_journal(from, to, last_asked, Some(prev_ep))
-                } else if !is_guarded && mode == 1 {
-                    crate::watch::clean_ahead_or_journal(from, to, last_asked, Some(prev_ep))
+            if clean_hit(&self.clean_spans, (from, to), |guarded, asked, epoch| {
+                if guarded && mode == WATCHED_GUARDED {
+                    crate::watch::clean_guarded_or_journal(from, to, asked, Some(epoch))
+                } else if !guarded && mode == 1 {
+                    crate::watch::clean_ahead_or_journal(from, to, asked, Some(epoch))
                 } else {
                     None
-                };
-                if let Some(new_ep) = still_clean {
-                    entry.2 = new_ep;
-                    drop(spans);
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        use crate::copystat::{C, add};
-                        let n = (to - from) as u64;
-                        add(C::Checked, n);
-                        add(C::Unchanged, n);
-                    }
-                    return 0;
                 }
-            }
-
-            drop(spans);
-            let skip = cold_skip();
-            let mut marks = Vec::new();
-            #[cfg(feature = "diagnostics")]
-            let asking = std::time::Instant::now();
-
-            // Known guarded view spans go straight to guards without touching GetWriteWatch.
-            if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-                {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        let us = asking.elapsed().as_micros() as u64;
-                        crate::regions::asked(from, us);
-                        crate::askwhy::asked(from, to, us);
-                    }
-                    let copied =
-                        self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                    if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                        let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                        if spans.len() >= 8192 {
-                            spans.clear();
-                        }
-                        spans.insert((from, to), (true, now, ep));
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        use crate::copystat::{C, add};
-                        add(C::Checked, (to - from) as u64);
-                        add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                    }
-                    return copied;
-                }
-                marks.clear();
-            }
-
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
-            {
-                self.watched.store(1, Ordering::Relaxed);
+            }) {
                 #[cfg(feature = "diagnostics")]
                 {
-                    crate::watch::observe(from, to);
+                    use crate::copystat::{C, add};
+                    let n = (to - from) as u64;
+                    add(C::Checked, n);
+                    add(C::Unchanged, n);
+                }
+                return 0;
+            }
+
+            let skip = cold_skip();
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            if let Some(copied) = with_refresh_scratch(|scratch| {
+                // Try a known view first. If it changed mapping, retry via
+                // write watch and finally guards, clearing outputs each time.
+                let mut query = |guarded: bool| {
+                    let mut snapshot = scratch.snapshot(skip, true, !guarded);
+                    let (now, epoch) = if guarded {
+                        crate::watch::writes_guarded_into(from, to, &mut snapshot)?
+                    } else {
+                        crate::watch::writes_marked_into(from, to, false, &mut snapshot)?
+                    };
+                    Some((guarded, now, epoch))
+                };
+                let known_view = mode == WATCHED_GUARDED;
+                let (guarded, now, epoch) = known_view.then(|| query(true)).flatten()
+                    .or_else(|| query(false))
+                    .or_else(|| query(true))?;
+                self.watched.store(if guarded { WATCHED_GUARDED } else { 1 }, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    if !guarded {
+                        crate::watch::observe(from, to);
+                    }
                     let us = asking.elapsed().as_micros() as u64;
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let subs = if written.is_empty() {
-                    Vec::new()
-                } else {
-                    crate::watch::subpages(from, to)
-                };
                 let copied = self.copy_stale(
                     from,
                     to,
                     now,
-                    &written,
-                    &subs,
-                    skip.then_some(marks.as_slice()),
+                    &scratch.written,
+                    if guarded { &[] } else { &scratch.subs },
+                    skip.then_some(scratch.marks.as_slice()),
                 );
-                if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
+                if let Some(ep) = epoch {
                     let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                    if spans.len() >= 8192 {
-                        spans.clear();
-                    }
-                    spans.insert((from, to), (false, now, ep));
+                    remember_clean(&mut spans, (from, to), (guarded, now, ep));
                 }
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
-                return copied;
-            }
-
-            marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-            {
-                self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                {
-                    let us = asking.elapsed().as_micros() as u64;
-                    crate::regions::asked(from, us);
-                    crate::askwhy::asked(from, to, us);
-                }
-                let copied =
-                    self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                    if spans.len() >= 8192 {
-                        spans.clear();
-                    }
-                    spans.insert((from, to), (true, now, ep));
-                }
+                Some(copied)
+            }) {
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -6385,6 +6548,62 @@ mod idle_sweep_tests {
         assert!(carded.lock().unwrap().is_empty());
         assert_eq!(loose.read().unwrap().len(), 1);
     }
+
+    #[test]
+    fn card_pressure_past_sixty_percent_shortens_the_idle_time() {
+        let card = |used, budget| Some(crate::cardmem::Figures { budget, system: budget, used });
+        const GIB: u64 = 1 << 30;
+        assert_eq!(idle_ms_on_card(10_000, None), 10_000);
+        assert_eq!(idle_ms_on_card(10_000, card(6 * GIB, 10 * GIB)), 10_000);
+        assert_eq!(idle_ms_on_card(10_000, card(6 * GIB + 1, 10 * GIB)), CARD_PRESSED_IDLE_MS);
+        assert_eq!(idle_ms_on_card(5_000, card(9 * GIB, 10 * GIB)), CARD_PRESSED_IDLE_MS);
+        // Shorter RAM-pressed times stand.
+        assert_eq!(idle_ms_on_card(2_000, card(9 * GIB, 10 * GIB)), 2_000);
+        // No budget: no pressure signal.
+        assert_eq!(idle_ms_on_card(10_000, card(9 * GIB, 0)), 10_000);
+        assert_eq!(idle_ms_on_card(10_000, card(u64::MAX, u64::MAX - 1)), CARD_PRESSED_IDLE_MS);
+    }
+
+    #[test]
+    fn unmapped_memory_lets_go_of_windows_within_it_and_idle_ones_meeting_it() {
+        const MIB: u64 = 1 << 20;
+        // (idle, owned): the window's value says how it may go.
+        let loose = RwLock::new(BTreeMap::from([
+            ((0, 4 * MIB), Arc::new((true, false))),
+            ((4 * MIB, 4 * MIB), Arc::new((false, false))),
+            ((8 * MIB, 4 * MIB), Arc::new((false, false))),
+            ((12 * MIB, 4 * MIB), Arc::new((true, false))),
+            ((16 * MIB, 4 * MIB), Arc::new((true, true))),
+            ((20 * MIB, 4 * MIB), Arc::new((true, false))),
+        ]));
+        let longest = AtomicU64::new(4 * MIB);
+        // A list still holds the window at 8 MiB.
+        let held = loose.read().unwrap()[&(8 * MIB, 4 * MIB)].clone();
+        let may_go = |w: &(bool, bool), within: bool| !w.1 && (within || w.0);
+        // Unmapped: [2 MiB, 18 MiB). Within it: 4, 8 (held), 12. Meeting
+        // it: 0 (idle), 16 (owned); nothing from 18 MiB on is looked at.
+        let gone = take_unmapped(&loose, &longest, 2 * MIB, 16 * MIB, may_go);
+        let map = loose.read().unwrap();
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [(8 * MIB, 4 * MIB), (16 * MIB, 4 * MIB), (20 * MIB, 4 * MIB)]);
+        assert_eq!(gone.len(), 3);
+        drop(map);
+        // A window that is not idle and only meets the range stays.
+        let busy = RwLock::new(BTreeMap::from([((0, 4 * MIB), Arc::new((false, false)))]));
+        assert!(take_unmapped(&busy, &longest, 2 * MIB, MIB, may_go).is_empty());
+        assert_eq!(busy.read().unwrap().len(), 1);
+        // Nothing meets an empty or a far range.
+        assert!(take_unmapped(&busy, &longest, 2 * MIB, 0, |_, _| true).is_empty());
+        assert!(take_unmapped(&busy, &longest, 64 * MIB, MIB, |_, _| true).is_empty());
+        drop(held);
+    }
+
+    #[test]
+    fn unmapped_windows_need_no_lock_when_none_may_go() {
+        let loose = RwLock::new(BTreeMap::from([((0, 4096), Arc::new(()))]));
+        let _reader = loose.read().unwrap();
+        // Would deadlock on `loose.write()` with a candidate.
+        assert!(take_unmapped(&loose, &AtomicU64::new(4096), 0, 4096, |_, _| false).is_empty());
+    }
 }
 
 /// Lock-free `card_dirty` fast path and its acquire/release protocol,
@@ -7031,6 +7250,117 @@ mod wide_pool_tests {
     use crate::watch::PAGE;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn clean_check_runs_unlocked_and_does_not_overwrite_a_newer_refresh() {
+        let key = (123, 456);
+        let cache = std::sync::Mutex::new(super::CleanSpans::default());
+        cache.lock().unwrap().insert(key, (true, 10, 1));
+        assert!(super::clean_hit(&cache, key, |guarded, ask, epoch| {
+            assert_eq!((guarded, ask, epoch), (true, 10, 1));
+            cache.try_lock().expect("unlocked during watch").insert(key, (false, 12, 3));
+            Some(2)
+        }));
+        assert_eq!(cache.lock().unwrap()[&key], (false, 12, 3));
+        assert!(super::clean_hit(&cache, key, |_, _, _| Some(4)));
+        assert!(!super::clean_hit(&cache, key, |_, _, _| None));
+        assert_eq!(cache.lock().unwrap()[&key], (false, 12, 4));
+    }
+
+    #[test]
+    fn clean_eviction_keeps_newer_half_even_with_one_shared_asking() {
+        use super::{CLEAN_LIMIT, CleanSpans, remember_clean};
+        for tied in [false, true] {
+            let mut spans = CleanSpans::default();
+            for i in 0..CLEAN_LIMIT {
+                remember_clean(&mut spans, (i, i + 1), (false, if tied { 1 } else { i as u64 }, 1));
+            }
+            remember_clean(&mut spans, (1, 2), (true, 1, 2));
+            assert_eq!(spans.len(), CLEAN_LIMIT);
+            remember_clean(&mut spans, (0, 2), (false, 10_000, 1));
+            assert_eq!(spans.len(), CLEAN_LIMIT / 2 + 1);
+            assert!(spans.contains_key(&(0, 2)));
+            if !tied {
+                assert!(spans.values().all(|v| v.1 >= (CLEAN_LIMIT / 2) as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_buffers_are_empty_reusable_and_reentrant() {
+        let pointers = super::with_refresh_scratch(|s| {
+            s.marks.push((1, 2));
+            s.written.push((3, 4));
+            s.subs.push((5, 6, 7, 8));
+            super::with_refresh_scratch(|other| assert!(other.written.is_empty()));
+            assert_eq!(s.written, [(3, 4)]);
+            (s.marks.as_ptr(), s.written.as_ptr(), s.subs.as_ptr())
+        });
+        super::with_refresh_scratch(|s| {
+            assert!(s.marks.is_empty() && s.written.is_empty() && s.subs.is_empty());
+            assert_eq!(pointers, (s.marks.as_ptr(), s.written.as_ptr(), s.subs.as_ptr()));
+        });
+    }
+
+    #[test]
+    fn copy_groups_split_medium_bursts_without_holes_or_overlaps() {
+        use super::{WIDE_JOB, copy_groups, copy_target};
+        // Small bursts stay on one thread.
+        assert_eq!(copy_target(2 * PAGE, 6), WIDE_JOB);
+        assert_eq!(copy_target(8 * PAGE - 1, 4), WIDE_JOB);
+        assert_eq!(copy_target(8 * PAGE, 8), PAGE);
+        assert_eq!(copy_target(8 * PAGE, 6), 8 * PAGE / 6);
+        assert_eq!(copy_target(12 * PAGE, 4), 3 * PAGE);
+        assert_eq!(copy_target(10 * WIDE_JOB, 6), WIDE_JOB);
+        let small = copy_groups(vec![(1, 21, 35), (80, 100, 4 * PAGE - 35)]);
+        assert_eq!(small.len(), 1, "a burst under 512 KiB is one group");
+        let groups = copy_groups(vec![(1, 21, 35), (0, 0, 0), (80, 100, 16 * PAGE - 35)]);
+        if crate::optimization("LARP_SHADOW_DYNAMIC_COPY") {
+            assert!(groups.len() >= 2);
+        }
+        let mut total = 0;
+        for (src, dst, n) in groups.into_iter().flatten() {
+            assert_eq!(src, if total == 0 { 1 } else { 80 + total - 35 });
+            assert_eq!(dst, src + 20);
+            assert!(n > 0);
+            total += n;
+        }
+        assert_eq!(total, 16 * PAGE);
+    }
+
+    #[test]
+    fn wide_workers_stay_off_the_frame_cores_on_small_machines() {
+        // 8P+8E (24 threads with HT on the P-cores bound to 16 frame
+        // threads) and 8C/16T: the OS spreads the wide workers.
+        for threads in [4, 8, 12, 16] {
+            assert!(!super::pin_wide_workers(threads, None), "{threads}");
+        }
+        for threads in [17, 24, 32] {
+            assert!(super::pin_wide_workers(threads, None), "{threads}");
+        }
+        // `LARP_WIDE_PIN` says it for the run.
+        assert!(super::pin_wide_workers(8, Some("1")));
+        assert!(!super::pin_wide_workers(32, Some("0")));
+        assert!(!super::pin_wide_workers(32, Some(" off ")));
+        assert!(super::pin_wide_workers(32, Some("lots")));
+        assert!(!super::pin_wide_workers(8, Some("lots")));
+    }
+
+    #[test]
+    fn find_pieces_keeps_scan_and_page_order_with_split_unaligned_ranges() {
+        let n = 3 * super::WIDE_JOB + 10;
+        let old = vec![0u8; n];
+        let mut data = old.clone();
+        for at in [2, PAGE, super::WIDE_JOB, n - 1] {
+            data[at] = 1;
+        }
+        let (a, b) = (data.as_ptr() as usize, old.as_ptr() as usize);
+        let found = super::find_pieces(vec![(a, b, 3, 2, n), (a, a, 0, 0, n), (a, b, 0, 0, 5), (0, 0, 0, 0, 0)]);
+        assert_eq!(found, vec![
+            vec![(2, PAGE - 5), (PAGE - 3, PAGE), (super::WIDE_JOB - 3, PAGE), (n - 13, 13)],
+            vec![], vec![(0, 5)], vec![],
+        ]);
+    }
 
     #[test]
     fn wide_for_each_handles_empty_single_and_large_batches() {

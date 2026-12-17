@@ -2092,7 +2092,9 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        crate::host::invalidate_target_views();
+        if self.flags & 0x3 != 0 {
+            crate::host::invalidate_target_views();
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
@@ -2106,6 +2108,32 @@ impl Drop for HostTexture {
     }
 }
 
+// One host device per process. Zero means unknown. Never cache a failed query.
+static PLANE_COUNTS: [std::sync::atomic::AtomicU8; 192] = [const { std::sync::atomic::AtomicU8::new(0) }; 192];
+
+fn plane_count(cache: &[std::sync::atomic::AtomicU8], format: i32, ask: impl FnOnce() -> Option<u8>) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let slot = cache.get(format as usize);
+    if let Some(n) = slot.map(|s| s.load(Relaxed)).filter(|&n| n != 0) {
+        return n;
+    }
+    let Some(n) = ask().filter(|&n| n != 0) else { return 1 };
+    if let Some(slot) = slot {
+        slot.store(n, Relaxed);
+    }
+    n
+}
+
+#[test]
+fn plane_cache_retries_failure_and_bypasses_unknown_formats() {
+    let cache = [std::sync::atomic::AtomicU8::new(0)];
+    assert_eq!(plane_count(&cache, 0, || None), 1);
+    assert_eq!(plane_count(&cache, 0, || Some(2)), 2);
+    assert_eq!(plane_count(&cache, 0, || unreachable!()), 2);
+    assert_eq!(plane_count(&cache, 1, || Some(3)), 3);
+    assert_eq!(plane_count(&cache, -1, || None), 1);
+}
+
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
 fn shape_of(
@@ -2115,23 +2143,18 @@ fn shape_of(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
     };
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
-            }
+    let planes = plane_count(&PLANE_COUNTS, desc.Format.0, || {
+        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain queries on a live texture, with a sized format structure.
+        unsafe {
+            texture.GetDevice(&mut device).ok()?;
+            device?.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32).ok()?;
         }
-    }
+        Some(info.PlaneCount)
+    });
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(planes)]
 }
 
 /// How many textures placed in title memory have a resource of ours
@@ -2150,10 +2173,14 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    // The resource owns the copy until release. A steady-state bind
+    // borrows it directly, without cloning either Arc in Made.
+    let made = &resource(this).host.made;
+    if let Some((host, _)) = made.get() {
+        return Some(&host.texture);
+    }
+    hosted(this, true)?;
+    Some(&made.get()?.0.texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.

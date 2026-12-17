@@ -50,6 +50,26 @@ impl Decompressor {
         };
         if r == 0 { Ok(written) } else { Err(Error(r)) }
     }
+
+    /// Decompresses the zlib stream at the start of `input` into uninitialized `out`
+    /// without requiring the caller to zero-fill first. On `Ok(written)`, the first
+    /// `written <= out.len()` bytes of `out` are initialized and checksum-verified.
+    pub fn zlib_uninit(&mut self, input: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, Error> {
+        let (mut used, mut written) = (0usize, 0usize);
+        // SAFETY: a live decompressor; input is readable and out has out.len() writable bytes.
+        let r = unsafe {
+            libdeflate_zlib_decompress_ex(
+                self.0,
+                input.as_ptr().cast(),
+                input.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut used,
+                &mut written,
+            )
+        };
+        if r == 0 && written <= out.len() { Ok(written) } else { Err(Error(if r == 0 { 3 } else { r })) }
+    }
 }
 
 impl Drop for Decompressor {

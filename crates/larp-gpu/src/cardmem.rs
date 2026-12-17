@@ -723,10 +723,19 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Reserve placement headroom for reconstruction, frame generation and warp.
 fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
+        || (small_card_headroom() && extra_upscaler(crate::dlss::nr::epoch(), crate::framewarp::active(), crate::xefg::on()))
+}
+
+fn extra_upscaler(nr_epoch: u64, warp: bool, xefg: bool) -> bool {
+    nr_epoch != 0 || warp || xefg
+}
+
+pub(crate) fn small_card_headroom() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_SMALL_CARD_HEADROOM"))
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
