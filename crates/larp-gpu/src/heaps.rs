@@ -505,6 +505,7 @@ pub(crate) fn second() {
         let _ = tx.try_send(ReleaseWork::TrimIdle);
     } else {
         crate::detile_gpu::trim_idle();
+        crate::mips::trim_idle_read_pool();
     }
     let pressure = limit < UPLOAD_LIMIT;
     if !pressure && !crate::perf_flags::upload_heap_retain() {

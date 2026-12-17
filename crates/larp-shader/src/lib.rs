@@ -78,6 +78,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/lanes.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
@@ -185,7 +186,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PAIRED_SHADOWS",
     "LARP_PINGPONG_EXCHANGE",
     "LARP_COHERENT_VIEWS",
+    "LARP_DEAD_CHAN_NARROW",
+    "LARP_DEDUP_QUAD_LANES",
+    "LARP_F16_EXPAND",
     "LARP_F16_NATIVE",
+    "LARP_GFX10_IDIOMS",
     "LARP_GFX_REG_OPT",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
@@ -202,12 +207,14 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PROMOTE_SRVS",
     "LARP_PROMOTE_TABLE_SRVS",
     "LARP_PROMOTE_TABLE_UAVS",
+    "LARP_PS_UNIFORM_SKIP",
     "LARP_ROOT_BUDGET_GUARD",
     "LARP_NO_LIVE_QUADS",
     "LARP_PLAIN_INTS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_UNIFIED_ABI_PLANNER",
+    "LARP_VS_ROOT_PACK",
     "LARP_WAVE_UNIFORM_OPT",
 ];
 

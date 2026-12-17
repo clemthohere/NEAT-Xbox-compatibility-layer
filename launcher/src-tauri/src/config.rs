@@ -38,7 +38,9 @@ pub struct Paths {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(default, rename_all = "camelCase")]
+// Serde's remote derive combines the legacy numeric `mipBias` field and the
+// named mip-bias modes into a single wire key (`mipBias`).
+#[serde(remote = "Self", default, rename_all = "camelCase")]
 pub struct LaunchOptions {
     pub console: String,
     pub resolution: String,
@@ -52,7 +54,17 @@ pub struct LaunchOptions {
     pub dlss_int8: String,
     pub rt: String,
     pub gi_ultra_range: String,
+    #[serde(skip)]
     pub mip_bias: Option<f32>,
+    #[serde(
+        rename = "mipBias",
+        deserialize_with = "deserialize_mip_bias",
+        getter = "LaunchOptions::mip_bias_value"
+    )]
+    pub mip_bias_mode: String,
+    pub prepare_mode: String,
+    pub texture_policy: String,
+    pub quad_prewarm: String,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
@@ -74,6 +86,44 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
 }
 
+fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bias {
+        Text(String),
+        Number(f32),
+    }
+    Ok(match Option::<Bias>::deserialize(input)? {
+        Some(Bias::Text(value)) => value.trim().to_owned(),
+        Some(Bias::Number(value)) => value.to_string(),
+        None => "stable".into(),
+    })
+}
+
+impl<'de> Deserialize<'de> for LaunchOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let mut options = LaunchOptions::deserialize(input)?;
+        if let Ok(offset) = options.mip_bias_mode.parse::<f32>() {
+            options.mip_bias = Some(offset);
+            options.mip_bias_mode = "stable".into();
+        }
+        Ok(options)
+    }
+}
+
+impl Serialize for LaunchOptions {
+    fn serialize<S: serde::Serializer>(&self, output: S) -> Result<S::Ok, S::Error> {
+        LaunchOptions::serialize(self, output)
+    }
+}
+
+impl LaunchOptions {
+    pub fn mip_bias_value(&self) -> String {
+        self.mip_bias
+            .map_or_else(|| self.mip_bias_mode.clone(), |v| v.to_string())
+    }
+}
+
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
@@ -90,6 +140,10 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             gi_ultra_range: "medium".into(),
             mip_bias: None,
+            mip_bias_mode: "stable".into(),
+            prepare_mode: "fast".into(),
+            texture_policy: "off".into(),
+            quad_prewarm: "masked".into(),
             subrender_workers: 0,
             lazy_pipelines: false,
             perf_overlay: false,
@@ -288,6 +342,25 @@ impl Config {
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
+        );
+        ensure!(
+            matches!(
+                options.mip_bias_mode.as_str(),
+                "stable" | "auto" | "auto-soft" | "off"
+            ),
+            "Choose a supported texture mip bias mode"
+        );
+        ensure!(
+            matches!(options.prepare_mode.as_str(), "fast" | "balanced" | "full"),
+            "Choose a supported shader preparation mode"
+        );
+        ensure!(
+            matches!(options.texture_policy.as_str(), "off" | "vram" | "full"),
+            "Choose a supported texture memory policy"
+        );
+        ensure!(
+            matches!(options.quad_prewarm.as_str(), "masked" | "mesh" | "off"),
+            "Choose a supported quad mask prewarm mode"
         );
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),

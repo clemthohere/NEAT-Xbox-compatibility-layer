@@ -271,6 +271,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
+    "LARP_TEXTURE_POLICY",
+    "LARP_QUAD_PREWARM",
     "LARP_CACHE_MAX_GB",
     "LARP_D3D_IMPLICIT_CACHE",
     "LARP_DSTORAGE_CACHE_GB",
@@ -285,6 +287,14 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .iter()
             .filter_map(|def| def.env)
             .any(|key| key.eq_ignore_ascii_case(upper_name))
+}
+
+fn prepare_args(mode: &str) -> &'static [&'static str] {
+    match mode {
+        "fast" => &[],
+        "balanced" => &["--prepare-mode", "balanced"],
+        _ => &["--pipelines"],
+    }
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -347,6 +357,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if config.launch.disable_d3d_implicit_cache {
         child.env("LARP_D3D_IMPLICIT_CACHE", "0");
+    }
+    if paths.data_dir.is_absolute() {
+        // Preparation reads the same settings.ini (including postfx_strips) as Play.
+        child.env("LARP_DATA_DIR", &paths.data_dir);
     }
     if kind == Kind::Shaders {
         return Ok(child);
@@ -501,8 +515,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
     }
-    if let Some(bias) = launch.mip_bias {
-        child.env("LARP_MIP_BIAS", bias.to_string());
+    let mip_bias = launch.mip_bias_value();
+    if mip_bias != "stable" && !mip_bias.is_empty() {
+        child.env("LARP_MIP_BIAS", mip_bias);
+    }
+    if launch.texture_policy != "off" && !launch.texture_policy.is_empty() {
+        child.env("LARP_TEXTURE_POLICY", &launch.texture_policy);
+    }
+    if launch.quad_prewarm != "masked" && !launch.quad_prewarm.is_empty() {
+        child.env("LARP_QUAD_PREWARM", &launch.quad_prewarm);
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
@@ -901,7 +922,7 @@ impl Runner {
                 first
                     .arg("prepare-shaders")
                     .arg(&config.paths.game_dir)
-                    .arg("--pipelines");
+                    .args(prepare_args(&config.launch.prepare_mode));
             }
             Kind::Pipelines => {
                 warn_foreign_shaders(config, root, output);

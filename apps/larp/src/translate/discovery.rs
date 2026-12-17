@@ -122,11 +122,12 @@ pub(super) fn read_ordered(
             }
             let Some((path, found)) = pending.pop_front() else { break };
             loop {
-                // A reader that went away mid-file (it panicked: the scope
-                // says so when it ends) leaves the file unread.
-                let next = found
-                    .recv()
-                    .unwrap_or_else(|_| Found::End(Err(io::Error::other("shader discovery reader stopped"))));
+                // A reader that went away mid-file panicked: break out immediately
+                // so `jobs` and `pending` drop and `std::thread::scope` exits and
+                // propagates the panic instead of deadlocking on unstarted jobs.
+                let Ok(next) = found.recv() else {
+                    break 'files;
+                };
                 let end = matches!(next, Found::End(_));
                 if !consume(index, &path, next) {
                     break 'files;

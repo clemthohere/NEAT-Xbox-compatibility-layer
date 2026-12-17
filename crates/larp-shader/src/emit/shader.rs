@@ -479,6 +479,7 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
+        super::bitcode::opt::reset_wave4_notes();
         Shader {
             m,
             t: Types {

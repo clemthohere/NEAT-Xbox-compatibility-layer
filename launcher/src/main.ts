@@ -1693,10 +1693,13 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     )
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
+    const strVal = String(val ?? '')
+    const hasChoice = field.choices.some(([v]) => v === strVal)
+    const options = hasChoice || !strVal ? field.choices : [[strVal, `Custom (${strVal})`] as [string, string], ...field.choices]
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${options.map(([v, l]) => `<option value="${esc(v)}"${strVal === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`

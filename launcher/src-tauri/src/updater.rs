@@ -657,19 +657,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     }
     let retained = destinations.len();
     if !new_shader_files.is_empty() {
-        let shader_dir = install_dir.join("shader-replace");
-        if let Ok(read_dir) = fs::read_dir(&shader_dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                let filename = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if path.is_file()
-                    && crate::pcsetup::SHIPPED_SHADERS.binary_search(&filename.as_str()).is_ok()
-                    && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
-                {
-                    destinations.push(Path::new("shader-replace").join(entry.file_name()));
-                }
-            }
-        }
+        collect_retired_shaders(install_dir, Path::new(""), &new_shader_files, &mut destinations)?;
     }
 
     plan_rollback(install_dir, &launcher, &destinations)?;
@@ -681,6 +669,82 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     }
     File::create(install_dir.join(JOURNAL).join("complete"))?.sync_all()?;
     Ok(launcher)
+}
+
+/// Walk `shader-replace/` (and its packaged `nvidia-od/` subtree) to prune
+/// retired shipped shaders through the rollback journal, refusing symlinks
+/// and junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
+fn collect_retired_shaders(
+    root: &Path,
+    relative: &Path,
+    incoming: &std::collections::HashSet<std::ffi::OsString>,
+    destinations: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let dir = root.join("shader-replace").join(relative);
+    let metadata = match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Linked shader directory {}",
+            dir.display()
+        );
+    }
+    ensure!(
+        metadata.is_dir(),
+        "Invalid shader directory {}",
+        dir.display()
+    );
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let rel = relative.join(&name);
+        let kind = entry.file_type()?;
+        if (relative.as_os_str().is_empty() && name.eq_ignore_ascii_case("nvidia-od"))
+            || (!relative.as_os_str().is_empty() && (kind.is_dir() || kind.is_symlink()))
+        {
+            collect_retired_shaders(root, &rel, incoming, destinations)?;
+        } else if kind.is_file() {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            let shipped = if relative.as_os_str().is_empty() {
+                crate::pcsetup::SHIPPED_SHADERS
+                    .binary_search(&lower.as_str())
+                    .is_ok()
+            } else {
+                // Inside `nvidia-od/`, prune retired packaged shader files without touching non-shader files.
+                matches!(
+                    Path::new(&lower).extension().and_then(|e| e.to_str()),
+                    Some(
+                        "dxil"
+                            | "views"
+                            | "interface"
+                            | "cbvs"
+                            | "srvs"
+                            | "tsrvs"
+                            | "tuavs"
+                            | "uavs"
+                            | "samplers"
+                            | "roots"
+                            | "bindings"
+                            | "meta"
+                            | "manifest"
+                            | "json"
+                            | "toml"
+                            | "txt"
+                            | "cfg"
+                    )
+                ) || lower == ".shader-pack-version"
+            };
+            if shipped && !incoming.contains(&rel.as_os_str().to_ascii_lowercase()) {
+                destinations.push(Path::new("shader-replace").join(rel));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Download, SHA-256 verify, extract, self-replace, and relaunch NEAT from the latest GitHub Release.

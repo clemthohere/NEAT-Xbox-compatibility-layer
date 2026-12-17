@@ -1097,6 +1097,12 @@ pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
 }
 
+/// The reads of another lane's value the last emission on this thread found the same as a
+/// dominating one's and left out (`LARP_DEDUP_QUAD_LANES`).
+pub fn lane_reads_deduped() -> u32 {
+    bitcode::opt::lane_reads_deduped()
+}
+
 /// The kills of `container`'s pixel program whose killed lanes go on with their quad
 /// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
 /// SCC a branch reads. Zero for any other program, and for one that does not build.

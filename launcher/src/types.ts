@@ -31,7 +31,10 @@ export interface LaunchOptions {
   dlssInt8: string
   rt: string
   giUltraRange: string
-  mipBias: number | null
+  mipBias: string
+  prepareMode: string
+  texturePolicy: string
+  quadPrewarm: string
   subrenderWorkers: number
   lazyPipelines: boolean
   perfOverlay: boolean
