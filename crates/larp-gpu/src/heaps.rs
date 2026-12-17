@@ -37,6 +37,7 @@
 //! otherwise make and release a heap at the boundary. When memory use
 //! reaches the target on a tight-budget card, the sweep can release each
 //! idle card spare. Past the budget, it shortens the wait on any card.
+//! Otherwise large cards shed surplus spares after twelve idle seconds.
 //! A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
@@ -66,6 +67,8 @@ const MOST: u64 = 32 << 20;
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
 const SPARE_IDLE_MS: u64 = 5_000;
+/// A speculative card heap can finish after another heap has emptied.
+const SURPLUS_IDLE_MS: u64 = 12_000;
 /// VGLALALA's vodka-rdna 9cd83d07: one sweep interval past the budget.
 const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 
@@ -365,11 +368,121 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
+/// `LARP_CARD_HEAP_PREFILL` (default on; `0`/`off` makes card heaps only
+/// on a miss, as before): a card heap is made ahead on a thread of its own
+/// when the card pool's room runs low ([`card_needs_room`]) and the card
+/// has room to spare ([`card_prefill_room`]), so a translator or submitter
+/// that crosses into new cells while driving (streamed, texture and
+/// geometry pools grow) finds room instead of waiting on a 128 MiB
+/// `CreateHeap`.
+fn card_prefill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_card_prefill(std::env::var("LARP_CARD_HEAP_PREFILL").ok().as_deref());
+        tracing::info!(
+            on,
+            headroom_mb = CARD_PREFILL_HEADROOM >> 20,
+            "placed buffer heaps: card heaps made ahead in the background while the card has room \
+             (LARP_CARD_HEAP_PREFILL)"
+        );
+        on
+    })
+}
+
+fn parse_card_prefill(raw: Option<&str>) -> bool {
+    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// What the card must keep below its target past a heap made ahead.
+const CARD_PREFILL_HEADROOM: u64 = 2 << 30;
+/// The least time between two card heaps asked for ahead.
+const CARD_PREFILL_EVERY_MS: u64 = 1_000;
+
+/// Whether the card has room for a heap of `heap` bytes made ahead: figures
+/// with a budget, not a card that shares its alias pool for want of
+/// memory (`tight`), and more than [`CARD_PREFILL_HEADROOM`] left under the
+/// target with the heap made. With no figures, no.
+fn card_prefill_room(figures: Option<crate::cardmem::Figures>, heap: u64, tight: bool) -> bool {
+    figures.is_some_and(|f| {
+        !tight && f.budget != 0 && f.target().saturating_sub(f.used) > CARD_PREFILL_HEADROOM.saturating_add(heap)
+    })
+}
+
+/// Whether the card pool's room has run low: it can grow, and its heaps'
+/// free bytes are under one heap of `heap` bytes, or none of them has a
+/// free piece for the largest buffer placed ([`MOST`]).
+fn card_needs_room<H>(growth: Growth, heaps: &[Option<Heap<H>>], heap: u64) -> bool {
+    if growth != Growth::Ready {
+        return false;
+    }
+    let free: u64 = heaps.iter().flatten().map(|h| h.free_bytes).sum();
+    free < heap || !heaps.iter().flatten().any(|h| h.free_bytes >= MOST && h.free.values().any(|&n| n >= MOST))
+}
+
+/// When a card heap was last asked for ahead ([`CARD_PREFILL_EVERY_MS`]).
+static CARD_PREFILL_ASKED: AtomicU64 = AtomicU64::new(0);
+/// Card heaps made ahead.
+static CARD_PREFILLED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a take of the card pool asks for a heap ahead (under the pool
+/// lock: the cheap checks first).
+fn should_prefill_card(one: bool, kind: Kind, pool: &Pool) -> bool {
+    one && kind == Kind::Card
+        && card_prefill_on()
+        && crate::host::now_ms().saturating_sub(CARD_PREFILL_ASKED.load(Ordering::Relaxed)) >= CARD_PREFILL_EVERY_MS
+        && card_needs_room(pool.growth, &pool.heaps, heap_size_of(Kind::Card))
+}
+
+/// Asks the card heaps' thread for a heap ahead. It looks again, with the
+/// card's figures sampled then, under the card pool's growth lock, so a
+/// miss meanwhile waits for its heap instead of making one of its own.
+fn request_card_growth(device: &ID3D12Device) {
+    use std::sync::{OnceLock, mpsc};
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let now = crate::host::now_ms();
+    let last = CARD_PREFILL_ASKED.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < CARD_PREFILL_EVERY_MS
+        || CARD_PREFILL_ASKED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let device = device.clone();
+        let work = move || {
+            while rx.recv().is_ok() {
+                let _growth = GROWTH[Kind::Card as usize].lock().unwrap_or_else(|e| e.into_inner());
+                let heap = heap_size_of(Kind::Card);
+                if !card_prefill_room(crate::cardmem::fresh_figures(), heap, crate::cardmem::tight_budget()) {
+                    continue;
+                }
+                let needed = {
+                    let pool = pool(Kind::Card);
+                    card_needs_room(pool.growth, &pool.heaps, heap)
+                };
+                if needed && grow(&device, Kind::Card, 0).is_some() {
+                    let made = CARD_PREFILLED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if made == 1 {
+                        tracing::info!(
+                            heap_mb = heap >> 20,
+                            "placed buffer heaps: a card heap was made ahead of a miss (the first; LARP_CARD_HEAP_PREFILL)"
+                        );
+                    }
+                }
+            }
+        };
+        std::thread::Builder::new().name("larp-card-heaps".into()).spawn(work).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
+}
+
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
     match limit {
         0 => true,
         1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
-        _ => empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
+        _ => empty > 2 && !newest && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
     }
 }
 
@@ -386,7 +499,13 @@ pub(crate) fn second() {
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
-    crate::detile_gpu::trim_idle();
+    // A full reaper can retry next second without making the presenting
+    // thread free scratch arenas or up to 128 MiB of read buffers.
+    if let Some(tx) = reaper() {
+        let _ = tx.try_send(ReleaseWork::TrimIdle);
+    } else {
+        crate::detile_gpu::trim_idle();
+    }
     let pressure = limit < UPLOAD_LIMIT;
     if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;
@@ -464,9 +583,6 @@ impl Drop for ReleaseBatch {
 /// WDDM destruction can block a translator for tens of milliseconds. Defer
 /// only while there is headroom. Every fallback drops the batch off-lock.
 fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
-    use std::sync::{OnceLock, mpsc};
-    const REAPER_QUEUE: usize = 8;
-    static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
     static PENDING: AtomicU64 = AtomicU64::new(0);
     let bytes = heaps.iter().map(|(_, heap)| heap.size).sum();
     let reservation = reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
@@ -474,7 +590,23 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     if batch.reservation.is_none() {
         return;
     }
-    let worker = REAPER.get_or_init(|| {
+    if let Some(tx) = reaper() {
+        let _ = tx.try_send(ReleaseWork::Heaps(batch));
+    }
+}
+
+enum ReleaseWork {
+    Heaps(ReleaseBatch),
+    TrimIdle,
+    TrimCard,
+}
+
+static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<ReleaseWork>>> = std::sync::OnceLock::new();
+
+fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
+    use std::sync::mpsc;
+    const REAPER_QUEUE: usize = 8;
+    REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(REAPER_QUEUE);
         std::thread::Builder::new().name("larp-heap-release".into()).spawn(move || {
             // SAFETY: lowers only this background reaper thread's priority so
@@ -485,12 +617,21 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
                 };
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            rx.into_iter().for_each(drop);
+            for work in rx {
+                match work {
+                    ReleaseWork::Heaps(batch) => drop(batch),
+                    ReleaseWork::TrimIdle => {
+                        crate::detile_gpu::trim_idle();
+                        crate::mips::trim_idle_read_pool();
+                    }
+                    ReleaseWork::TrimCard => {
+                        let spare = take_spare(Kind::Card, crate::host::now_ms(), SURPLUS_IDLE_MS, 1);
+                        release(Kind::Card, spare);
+                    }
+                }
+            }
         }).ok().map(|_| tx)
-    });
-    if let Some(tx) = worker {
-        let _ = tx.try_send(batch);
-    }
+    }).as_ref()
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -529,19 +670,27 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             // Trigger background upload refill for any allocation size so small
             // command-list scratch chunks cannot drain the pool to zero and hit
             // a synchronous 128 MiB CreateHeap stall on a translator thread.
-            let ahead = should_prefill_upload(one, kind, &pool);
+            let ahead = should_prefill_upload(one, kind, &pool) || should_prefill_card(one, kind, &pool);
             return Some(Some((result, ahead)));
         }
         (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
     };
     let make = || {
         let made = grow(device, kind, len)?;
-        let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
+        // A miss on the card pool made its heap here: the next one is made
+        // ahead if the room runs low again (the thread looks).
+        let ahead = one
+            && (kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST
+                || kind == Kind::Card && card_prefill_on());
         Some((made, ahead))
     };
     let (piece, ahead) = take_or_grow(kind, one, available, make)?;
-    if ahead && upload_growth_allowed() {
-        request_growth(device);
+    if ahead {
+        match kind {
+            Kind::Upload if upload_growth_allowed() => request_growth(device),
+            Kind::Card => request_card_growth(device),
+            _ => {}
+        }
     }
     Some(piece)
 }
@@ -622,8 +771,10 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let made = Heap { heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms) };
     let mut pool = pool(kind);
-    // A sweep may have run while a speculative CreateHeap was in the driver.
-    if len == 0 && kind == Kind::Upload && !upload_growth_allowed() {
+    // Returns or a pressure sweep can race a speculative CreateHeap.
+    if len == 0 && kind == Kind::Upload
+        && (!upload_growth_allowed() || pool.heaps.iter().flatten().filter(|h| h.empty()).count() >= UPLOAD_LIMIT)
+    {
         drop(pool);
         release(kind, Some(made));
         return None;
@@ -700,11 +851,19 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardTrim {
+    Surplus,
+    Pressure(u64),
+}
+
+fn card_trim(f: crate::cardmem::Figures, tight: bool) -> Option<CardTrim> {
     if f.over_budget() {
-        Some(OVER_BUDGET_IDLE_MS)
+        Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS))
     } else if tight && f.budget != 0 && f.used >= f.target() {
-        Some(SPARE_IDLE_MS)
+        Some(CardTrim::Pressure(SPARE_IDLE_MS))
+    } else if !tight && f.budget != 0 {
+        Some(CardTrim::Surplus)
     } else {
         None
     }
@@ -716,28 +875,51 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
     empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
-/// Releases cold, fully empty DEFAULT heaps under local memory pressure.
+// Under normal load remove only surplus spares, oldest first. Keep the
+// decision and the removal under the same lock as allocation and return.
+fn take_spare(kind: Kind, now: u64, idle_ms: u64, keep: usize) -> Option<Heap> {
+    let mut pool = pool(kind);
+    let growth = pool.growth;
+    take_cold_spare(&mut pool.heaps, growth, now, idle_ms, keep)
+}
+
+fn take_cold_spare<H>(
+    heaps: &mut [Option<Heap<H>>], growth: Growth, now: u64, idle_ms: u64, keep: usize,
+) -> Option<Heap<H>> {
+    let empty = heaps.iter().flatten().filter(|h| h.empty()).count();
+    if empty <= keep {
+        return None;
+    }
+    heaps.iter_mut()
+        .filter(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
+        .min_by_key(|h| h.as_ref().and_then(|h| h.empty_since))
+        .and_then(Option::take)
+}
+
+/// Releases cold, fully empty DEFAULT heaps. Under pressure even the last spare can go.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     // VODKA's budget rules, and this fork's LARP_VRAM_TRIM pressure
     // (`crate::cardmem::under_pressure`) as one more reason to trim.
     let Some(f) = crate::cardmem::figures() else { return };
-    let idle_ms = match card_spare_idle_ms(f, crate::cardmem::tight_budget()) {
-        Some(ms) => ms,
+    let idle_ms = match card_trim(f, crate::cardmem::tight_budget()) {
         None if crate::cardmem::under_pressure() => SPARE_IDLE_MS,
         None => return,
+        Some(CardTrim::Surplus) if crate::cardmem::under_pressure() => SPARE_IDLE_MS,
+        Some(CardTrim::Surplus) => {
+            // This sweep runs under the submission lock. Let the reaper
+            // check the pool and release any surplus without blocking it.
+            if let Some(Some(tx)) = REAPER.get() {
+                let _ = tx.try_send(ReleaseWork::TrimCard);
+            }
+            return;
+        }
+        Some(CardTrim::Pressure(idle_ms)) => idle_ms,
     };
     let now = crate::host::now_ms();
-    let released = CARD_KINDS.map(|kind| {
-        let mut pool = pool(kind);
-        let growth = pool.growth;
-        let spare = pool.heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
-            .and_then(Option::take);
-        (kind, spare)
-    });
-    // This sweep only runs at or above target. Reclaim before returning,
+    let released = CARD_KINDS.map(|kind| (kind, take_spare(kind, now, idle_ms, 0)));
+    // This pressure sweep only runs at or above target. Reclaim before returning,
     // even if the next memory sample would allow deferral again.
     for (kind, spare) in released {
         release(kind, spare);
@@ -774,6 +956,65 @@ mod tests {
             assert!(heap.empty());
             assert_eq!(heap.first_fit(64), Some((0, 64)));
         }
+    }
+
+    fn card_heap(size: u64, pieces: &[(u64, u64)]) -> Option<Heap<()>> {
+        let free: BTreeMap<u64, u64> = pieces.iter().copied().collect();
+        let free_bytes = free.values().sum();
+        Some(Heap { heap: (), size, free, free_bytes, empty_since: None })
+    }
+
+    #[test]
+    fn card_prefill_switch_is_default_on() {
+        assert!(parse_card_prefill(None));
+        assert!(parse_card_prefill(Some("1")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_card_prefill(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn card_prefill_needs_two_gib_past_the_heap_under_the_target() {
+        use crate::cardmem::Figures;
+        const GIB: u64 = 1 << 30;
+        let heap = HEAP;
+        // A 16 GB card (RTX 4080) at 9 GiB used: plenty of room.
+        let roomy = Figures { budget: 15 * GIB, system: 15 * GIB, used: 9 * GIB };
+        assert!(card_prefill_room(Some(roomy), heap, false));
+        // Exactly at the edge: the target less the heap leaves 2 GiB, not more.
+        let edge = Figures { used: roomy.target() - CARD_PREFILL_HEADROOM - heap, ..roomy };
+        assert!(!card_prefill_room(Some(edge), heap, false));
+        assert!(card_prefill_room(Some(Figures { used: edge.used - 1, ..edge }), heap, false));
+        // Near or past the target or budget: never.
+        for used in [roomy.target() - GIB, roomy.target(), roomy.budget, roomy.budget + GIB] {
+            assert!(!card_prefill_room(Some(Figures { used, ..roomy }), heap, false), "{used}");
+        }
+        // No figures, no budget, or a card that shares its alias pool: never.
+        assert!(!card_prefill_room(None, heap, false));
+        assert!(!card_prefill_room(Some(Figures { budget: 0, ..roomy }), heap, false));
+        assert!(!card_prefill_room(Some(roomy), heap, true));
+    }
+
+    #[test]
+    fn card_prefill_only_when_the_pool_runs_low() {
+        let heap = HEAP;
+        // An empty spare: room enough.
+        let spare = [card_heap(heap, &[(0, heap)])];
+        assert!(!card_needs_room(Growth::Ready, &spare, heap));
+        // Two heaps with half a heap free each, in pieces that fit MOST.
+        let halves = [card_heap(heap, &[(0, heap / 2)]), card_heap(heap, &[(heap / 2, heap / 2)])];
+        assert!(!card_needs_room(Growth::Ready, &halves, heap));
+        // Under a heap free in all.
+        let low = [card_heap(heap, &[(0, heap / 2)]), card_heap(heap, &[(0, MOST)]), None];
+        assert!(card_needs_room(Growth::Ready, &low, heap));
+        // A heap's worth free, but no piece fits the largest buffer.
+        let pieces: Vec<(u64, u64)> = (0..heap / MOST * 2).map(|i| (i * MOST, MOST / 2)).collect();
+        let scattered = [card_heap(heap, &pieces), card_heap(heap, &pieces)];
+        assert!(card_needs_room(Growth::Ready, &scattered, heap));
+        // No heaps at all, or a pool that cannot grow now.
+        assert!(card_needs_room(Growth::Ready, &[] as &[Option<Heap<()>>], heap));
+        assert!(!card_needs_room(Growth::RetryAfter(5), &low, heap));
+        assert!(!card_needs_room(Growth::Unsupported, &low, heap));
     }
 
     #[test]
@@ -855,9 +1096,12 @@ mod tests {
 
     #[test]
     fn upload_bursts_hold_spares_only_while_useful() {
+        assert_eq!(UPLOAD_LIMIT, 8);
+        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
         assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 19, UPLOAD_LIMIT, false));
         assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
-        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, true));
+        assert!(!trim_upload(1, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, true));
         assert!(trim_upload(1, Some(20), 20, 0, true));
         assert!(trim_upload(2, Some(20), 20, 1, false));
         assert!(!trim_upload(2, Some(20), 20, 1, true));
@@ -920,13 +1164,28 @@ mod tests {
         use crate::cardmem::Figures;
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
-            let normal = tight.then_some(SPARE_IDLE_MS);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
+            let normal = Some(if tight { CardTrim::Pressure(SPARE_IDLE_MS) } else { CardTrim::Surplus });
+            let policy = |used| card_trim(Figures { used, ..f }, tight);
+            assert_eq!(policy(f.target() - 1), (!tight).then_some(CardTrim::Surplus));
+            assert_eq!(policy(f.target()), normal);
+            assert_eq!(policy(budget), normal);
+            assert_eq!(policy(budget + 1), Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS)));
+            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight), None);
         }
-        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+    }
+
+    #[test]
+    fn surplus_card_sweep_preserves_one_warm_heap_and_live_pieces() {
+        let mut heaps = [card_heap(HEAP, &[(0, HEAP)]), None, card_heap(HEAP, &[(0, HEAP)]), card_heap(HEAP, &[(0, MOST)])];
+        heaps[0].as_mut().unwrap().empty_since = Some(200);
+        heaps[2].as_mut().unwrap().empty_since = Some(100);
+        assert!(take_cold_spare(&mut heaps, Growth::Ready, 12_099, SURPLUS_IDLE_MS, 1).is_none());
+        assert!(take_cold_spare(&mut heaps, Growth::Ready, 12_100, SURPLUS_IDLE_MS, 1).is_some());
+        assert!(heaps[2].is_none());
+        assert!(take_cold_spare(&mut heaps, Growth::Ready, 30_000, SURPLUS_IDLE_MS, 1).is_none());
+        assert!(heaps[0].is_some());
+        assert!(take_cold_spare(&mut heaps, Growth::Ready, 30_000, OVER_BUDGET_IDLE_MS, 0).is_some());
+        assert_eq!(heaps[3].as_ref().unwrap().free_bytes, MOST);
     }
 
     #[test]

@@ -117,9 +117,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
+    "LARP_KEEP_MIN_FREE_MB",
+    "LARP_RT_BATCH_COPIES",
+    "LARP_RT_PARALLEL",
+    "LARP_MIP_HEAP_INDEX",
+    "LARP_DSTORAGE_PREFETCH",
+    "LARP_EARLY_SENDS_SIGNAL",
+    "LARP_SMOOTH_FRAME_PACING",
+    "LARP_SUBMIT_AHEAD_SEND_AS_PREPARED",
+    "LARP_INFLATE_CACHE_MB",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
-    "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
+    "LARP_DRIVER_CACHE_TRIM",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
@@ -195,7 +204,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_D3D_IMPLICIT_CACHE",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_DSTORAGE_PRIORITY",
-    "LARP_INFLATE_CACHE_MB",
     "LARP_INFLATE_STATS",
     "LARP_ARENA_KEEP",
     "LARP_SUBRENDER_WORKERS",
@@ -224,22 +232,42 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
     "LARP_PIX_MARKERS",
-    "LARP_REPLAY_CAPTURE",
     "LARP_REPLAY_HASH",
     "LARP_REPLAY_FRAME",
     "LARP_REPLAY_MAX",
     "LARP_TWIN_VERSIONING",
     "LARP_SHADOW_PAD_ELIDE",
     "LARP_ASYNC_NARROW_DEPS",
-    "LARP_CUT_PSO_PRELOAD",
-    "LARP_WARM_SIBLINGS",
     "LARP_UHD_STRICT",
     "LARP_RECORD_SHOT",
     "LARP_THIN_CRITICAL",
     "LARP_UHD_PACK",
     "LARP_REBAR_FAST_PATH",
+    "LARP_INDIRECT_HEADROOM",
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
+    "LARP_TWIN_FAST", "LARP_TWIN_OPT", "LARP_TWIN_SCOPED", "LARP_COPYBACK_OPT", "LARP_ASYNC_SCHED_OPT",
+    "LARP_RT_BATCH_OPT", "LARP_MIPS_BURST_MIN", "LARP_MIPS_FRAME_BUDGET_MB",
+    "LARP_DRIVER_CACHE_TRIM_PRESSURE", "LARP_PAGER_BG_DECOMMIT", "LARP_CARD_HEAP_PREFILL", "LARP_ALLOCATOR_LAZY_RESET",
     "LARP_DISABLE_ECOQOS",
+    "LARP_SUBMIT_AHEAD_UNTHROTTLE",
+    "LARP_DRAW_FAST_BINDINGS",
+    "LARP_HEAP_FAST_DRAIN",
+    "LARP_HEAP_DIRECT_STRIPES",
+    "LARP_THIN_TAKEOVER",
+    "LARP_ADAPTIVE_SPIN",
+    "LARP_DSTORAGE_PREFETCH_VIEWS",
+    "LARP_GPU_DETILE_SCRATCH_AMPLE",
+    "LARP_QUAD_VARIANT_WAIT_BOUNDED",
+    "LARP_QUAD_VARIANT_WAIT_MS",
+    "LARP_IN_WORLD_WORKERS_WIDE",
+    "LARP_VIEW_IDLE_FRAMES",
+    "LARP_WATCH_PARALLEL",
+    "LARP_WATCH_PRUNE",
+    "LARP_SHADOW_DYNAMIC_COPY",
+    "LARP_HEAPFEED_COALESCE",
+    "LARP_HEAPFEED_SMALL_MAX",
+    "LARP_SUBRENDER_FIFO_RESERVE",
+    "LARP_XMA_PRIORITY",
     "LARP_PROMOTED_STAGE_CACHE",
     "LARP_TEXEVENT_THREADS",
     "LARP_XMA_SIMD",
@@ -257,6 +285,42 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_PROF",
     "LARP_P11_SPLIT",
     "LARP_RT_PHASE_BOOST",
+    // Wave 3: swap-chain buffering and the flip queue's rebasing change
+    // presentation only, never a pipeline description.
+    "LARP_SWAP_BUFFERS",
+    "LARP_FLIP_REBASE",
+    "LARP_UPLOAD_OVERLAP",
+    "LARP_BUFFER_COPY_UNGATED",
+    "LARP_DEFER_POOL_RESET",
+    "LARP_PLACED_RECLAIM",
+    "LARP_SMALL_CARD_HEADROOM",
+    "LARP_REFLEX_FRAME_LIMIT",
+    // Wave 4: host memory commit, allocator retirement and idle trimming of
+    // `Pool::Bind` spares change memory residency only.
+    "LARP_XMEM_LAZY_COMMIT",
+    "LARP_ALLOCATOR_RETIRE",
+    "LARP_SPARE_IDLE_TRIM",
+    "LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP",
+    "LARP_IA_DEDUP",
+    "LARP_PLACED_UNMAP_EVICT",
+    "LARP_SHADOW_UNMAP_DROP",
+    "LARP_SLAB_REUSE",
+    // Wave 5: buffer sequencing, mip drains, write-combined demand, the
+    // descriptor mirror, completion reaping, residency and DirectStorage
+    // scheduling change runtime work only, never a pipeline description.
+    "LARP_BUFFER_SEQ_ISOLATE",
+    "LARP_MIPS_FAST_EMPTY_DRAIN",
+    "LARP_WCDEMAND_FAST",
+    "LARP_WC_KEEP",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OPT_FAST_HEAP_TABLES",
+    "LARP_HOST_BOUNDED_REAP",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_DSTORAGE_FAST_EMPTY_PROBE",
+    "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+    "LARP_DSTORAGE_LOW_IO_PRIO",
+    "LARP_DSTORAGE_MIP_NORMAL_PRIO",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -759,6 +823,11 @@ struct Parts {
     samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
+    /// The host adapter's vendor and device and its user-mode driver's
+    /// version (`super::blobs::driver`): a driver update leaves both D3D12
+    /// modules as they were, but the driver refuses every blob made by the
+    /// one before (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`). Zeros if unknown.
+    driver: [u8; 16],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -782,6 +851,7 @@ impl Parts {
         for module in &self.modules {
             part(module);
         }
+        part(&self.driver);
         part(&(self.env.len() as u64).to_le_bytes());
         for (key, value) in &self.env {
             part(key);
@@ -815,6 +885,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        driver: super::blobs::driver().identity(),
         env: blob_env(std::env::vars_os()),
     };
     Some(parts.identity())
@@ -966,6 +1037,7 @@ mod tests {
             replacements: [3; 32],
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
+            driver: super::super::blobs::Driver { vendor: 0x10de, device: 0x2684, umd: 0x0020_0010_000f_1234 }.identity(),
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
     }
@@ -980,7 +1052,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 20] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -994,6 +1066,10 @@ mod tests {
             ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
+            ("driver updated", |p| p.driver[8] ^= 1),
+            ("another device", |p| p.driver[4] ^= 1),
+            ("another vendor", |p| p.driver[0] ^= 1),
+            ("driver unknown", |p| p.driver = [0; 16]),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
             ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
             ("env split", |p| p.env[0] = (b"LARP_X1".to_vec(), Vec::new())),
@@ -1078,8 +1154,20 @@ mod tests {
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_COALESCE_LIST_BARRIERS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
-            "LARP_STRIPED_SWEEP",
+            "LARP_STRIPED_SWEEP", "LARP_INDIRECT_HEADROOM",
+            "LARP_TWIN_FAST", "LARP_TWIN_OPT", "LARP_TWIN_SCOPED", "LARP_COPYBACK_OPT", "LARP_ASYNC_SCHED_OPT",
+            "LARP_RT_BATCH_OPT", "LARP_MIPS_BURST_MIN", "LARP_MIPS_FRAME_BUDGET_MB",
+            "LARP_DRIVER_CACHE_TRIM_PRESSURE", "LARP_PAGER_BG_DECOMMIT", "LARP_CARD_HEAP_PREFILL", "LARP_ALLOCATOR_LAZY_RESET",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
+            "LARP_SUBMIT_AHEAD_UNTHROTTLE", "LARP_DRAW_FAST_BINDINGS",
+            "LARP_HEAP_FAST_DRAIN", "LARP_HEAP_DIRECT_STRIPES",
+            "LARP_THIN_TAKEOVER", "LARP_ADAPTIVE_SPIN",
+            "LARP_DSTORAGE_PREFETCH_VIEWS", "LARP_GPU_DETILE_SCRATCH_AMPLE",
+            "LARP_QUAD_VARIANT_WAIT_BOUNDED", "LARP_QUAD_VARIANT_WAIT_MS",
+            "LARP_IN_WORLD_WORKERS_WIDE", "LARP_TWIN_VERSIONING",
+            "LARP_VIEW_IDLE_FRAMES", "LARP_WATCH_PARALLEL", "LARP_WATCH_PRUNE",
+            "LARP_SHADOW_DYNAMIC_COPY", "LARP_HEAPFEED_COALESCE", "LARP_HEAPFEED_SMALL_MAX",
+            "LARP_SUBRENDER_FIFO_RESERVE", "LARP_XMA_PRIORITY",
             "LARP_TEXEVENT_THREADS", "LARP_XMA_SIMD",
             "LARP_SUBRENDER_LPT", "LARP_SUBRENDER_FAST_POP", "LARP_SUBRENDER_A2_FIRST",
             "LARP_SUBRENDER_BOOST_PRIORITY",
@@ -1088,6 +1176,18 @@ mod tests {
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+            "LARP_SWAP_BUFFERS", "LARP_FLIP_REBASE",
+            "LARP_UPLOAD_OVERLAP", "LARP_BUFFER_COPY_UNGATED",
+            "LARP_DEFER_POOL_RESET", "LARP_PLACED_RECLAIM",
+            "LARP_SMALL_CARD_HEADROOM", "LARP_REFLEX_FRAME_LIMIT",
+            "LARP_XMEM_LAZY_COMMIT", "LARP_ALLOCATOR_RETIRE", "LARP_SPARE_IDLE_TRIM",
+            "LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP", "LARP_IA_DEDUP",
+            "LARP_PLACED_UNMAP_EVICT", "LARP_SHADOW_UNMAP_DROP", "LARP_SLAB_REUSE",
+            "LARP_BUFFER_SEQ_ISOLATE", "LARP_MIPS_FAST_EMPTY_DRAIN", "LARP_WCDEMAND_FAST", "LARP_WC_KEEP",
+            "LARP_OPT_RELEASE_HELD", "LARP_OPT_VIEW_MIRROR", "LARP_OPT_FAST_HEAP_TABLES",
+            "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
+            "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+            "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1101,6 +1201,8 @@ mod tests {
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
+            "LARP_SWAP_BUFFERS_UNKNOWN", "LARP_FLIP_REBASE_UNKNOWN",
+            "LARP_XMEM_LAZY_COMMIT_UNKNOWN", "LARP_ALLOCATOR_RETIRE_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
@@ -1116,6 +1218,23 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+    }
+
+    #[test]
+    fn runtime_only_switches_are_listed_once() {
+        let mut seen = std::collections::HashSet::new();
+        for knob in RUNTIME_ONLY {
+            assert!(seen.insert(*knob), "{knob} is listed twice");
+        }
+        for knob in [
+            "LARP_BUFFER_SEQ_ISOLATE", "LARP_MIPS_FAST_EMPTY_DRAIN", "LARP_WCDEMAND_FAST", "LARP_WC_KEEP",
+            "LARP_OPT_RELEASE_HELD", "LARP_OPT_VIEW_MIRROR", "LARP_OPT_FAST_HEAP_TABLES",
+            "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
+            "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+            "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&knob), "{knob} must be runtime-only");
         }
     }
 

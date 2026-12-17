@@ -191,6 +191,39 @@ fn retention_floor(raw: Option<&str>) -> u64 {
         .unwrap_or(PRELOAD_UNSEEN_FLOOR_BYTES)
 }
 
+/// A default-on `LARP_*` switch: unset or anything else is on; `0`, `off`,
+/// `false` or `no` turn it off.
+fn switch_on(raw: Option<&str>) -> bool {
+    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Default of `LARP_QUAD_VARIANT_WAIT_MS`: what the threads of one frame
+/// may wait together for quad mask variants first asked for in it before
+/// their draws fall back to the base pipeline ([`wait_quad_bounded`]).
+const QUAD_WAIT_DEFAULT: Duration = Duration::from_millis(4);
+/// The most `LARP_QUAD_VARIANT_WAIT_MS` may ask for.
+const QUAD_WAIT_MOST: Duration = Duration::from_millis(250);
+
+/// `LARP_QUAD_VARIANT_WAIT_MS`: milliseconds, `0` (no wait, fall back at
+/// once) to [`QUAD_WAIT_MOST`]; unset or unparsable: [`QUAD_WAIT_DEFAULT`].
+fn parse_quad_wait_ms(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(QUAD_WAIT_DEFAULT, |ms| Duration::from_millis(ms).min(QUAD_WAIT_MOST))
+}
+
+/// The card's free VRAM below which no extra (never-drawn) pipeline is kept:
+/// each holds driver memory outside every budget the title or we count.
+const RETENTION_VRAM_FLOOR: u64 = 3 << 30;
+
+/// The card's room for extra pipelines: none on a tight budget
+/// (`cardmem::tight_budget`), unknown (`None`) before the card is.
+fn card_headroom(tight: bool, card: Option<crate::cardmem::Figures>) -> Option<u64> {
+    if tight {
+        return Some(0);
+    }
+    card.map(|f| f.budget.saturating_sub(f.used))
+}
+
 #[derive(Default)]
 struct RetentionChecks {
     paused: bool,
@@ -198,18 +231,27 @@ struct RetentionChecks {
 }
 
 impl RetentionChecks {
-    fn allows(&mut self, floor: u64, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+    fn allows(
+        &mut self,
+        floor: u64,
+        sample: impl FnOnce() -> Option<(u64, u64)>,
+        card: impl FnOnce() -> Option<u64>,
+    ) -> bool {
         if self.remaining != 0 {
             self.remaining -= 1;
             return !self.paused;
         }
         let resume = floor.saturating_add(PRELOAD_RECOVERY_MARGIN);
         let needed = if self.paused { resume } else { floor };
+        let card_resume = RETENTION_VRAM_FLOOR + PRELOAD_RECOVERY_MARGIN;
+        let card_needed = if self.paused { card_resume } else { RETENTION_VRAM_FLOOR };
         let free = sample().map(|(commit, physical)| commit.min(physical));
-        let paused = free.is_none_or(|bytes| bytes < needed);
+        let vram = card();
+        let paused = free.is_none_or(|bytes| bytes < needed) || vram.is_some_and(|bytes| bytes < card_needed);
         if self.paused != paused {
             tracing::info!(
                 paused, floor_mb = floor >> 20, free_mb = ?free.map(|n| n >> 20),
+                vram_floor_mb = RETENTION_VRAM_FLOOR >> 20, free_vram_mb = ?vram.map(|n| n >> 20),
                 "pipelines: extra graphics retention changed"
             );
             self.paused = paused;
@@ -218,7 +260,7 @@ impl RetentionChecks {
         // only polls for recovery and cannot admit on a missed sample.
         self.remaining = if paused {
             63
-        } else if free.is_some_and(|n| n >= resume) {
+        } else if free.is_some_and(|n| n >= resume) && vram.is_none_or(|n| n >= card_resume) {
             31
         } else {
             0
@@ -238,7 +280,9 @@ fn extra_retention(variant: bool) -> bool {
     // Serialize the sample with the admission count so a slow worker cannot
     // overwrite a newer low-memory decision. PSO creation stays outside.
     static CHECKS: Mutex<RetentionChecks> = Mutex::new(RetentionChecks { paused: false, remaining: 0 });
-    CHECKS.lock().unwrap_or_else(|e| e.into_inner()).allows(floor, avail_memory_headroom)
+    CHECKS.lock().unwrap_or_else(|e| e.into_inner()).allows(floor, avail_memory_headroom, || {
+        card_headroom(crate::cardmem::tight_budget(), crate::cardmem::figures())
+    })
 }
 
 // Drawn and unseen pipelines can have different memory floors. Give
@@ -1061,8 +1105,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+    // A non-lasting quad mask variant has a made base pipeline to fall back
+    // to (`draw::State::quad_pipeline` draws with it): when `LARP_QUAD_VARIANT_WAIT`
+    // is enabled, bound the wait to a small per-frame budget instead of blocking
+    // the title thread indefinitely (`LARP_QUAD_VARIANT_WAIT_BOUNDED`).
+    let bounded_quad = p.base.is_some()
+        && !p.lasting()
+        && !p.culls()
+        && quad_variant_waits()
+        && !wait_all_graphics()
+        && quad_variant_wait_bounded();
     if p.culls() {
         wait_for(p, frame);
+    } else if bounded_quad {
+        if !waits_for_all() || !p.is_async_geometry() {
+            wait_quad_bounded(p, frame);
+        }
     } else if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
     } else if waits_for_all() {
@@ -1107,6 +1165,104 @@ fn wait_all_graphics() -> bool {
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<Option<bool>> = OnceLock::new();
     wait_variant("LARP_QUAD_VARIANT_WAIT", &ON)
+}
+
+/// `LARP_QUAD_VARIANT_WAIT_BOUNDED` (default on; `0`/`off` restores the
+/// wait however long it takes): with `LARP_QUAD_VARIANT_WAIT` on, a draw
+/// waits for its non-lasting quad mask variant only within a small budget
+/// per frame (`LARP_QUAD_VARIANT_WAIT_MS`, [`wait_quad_bounded`]) and falls
+/// back to the base pipeline past it.
+fn quad_variant_wait_bounded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_QUAD_VARIANT_WAIT_BOUNDED").ok().as_deref());
+        let budget = quad_variant_wait_budget();
+        tracing::info!(
+            on,
+            budget_ms = budget.as_millis() as u64,
+            "pipelines: draws wait for a quad mask variant only within a per-frame budget, then use the base \
+             pipeline until it is made (LARP_QUAD_VARIANT_WAIT_BOUNDED, LARP_QUAD_VARIANT_WAIT_MS)"
+        );
+        on
+    })
+}
+
+/// `LARP_QUAD_VARIANT_WAIT_MS`, read once.
+fn quad_variant_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| parse_quad_wait_ms(std::env::var("LARP_QUAD_VARIANT_WAIT_MS").ok().as_deref()))
+}
+
+/// A wait budget one frame's threads share: a thread takes what is left
+/// of it and gives back what it did not use (as [`wait`]'s).
+#[derive(Debug)]
+struct FrameBudget {
+    frame: u64,
+    spent: Duration,
+}
+
+impl FrameBudget {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, spent: Duration::ZERO }
+    }
+
+    /// Takes what is left of `budget` in `frame`.
+    fn take(&mut self, frame: u64, budget: Duration) -> Duration {
+        if self.frame != frame {
+            (self.frame, self.spent) = (frame, Duration::ZERO);
+        }
+        let left = budget.saturating_sub(self.spent);
+        self.spent += left;
+        left
+    }
+
+    /// Gives back what was not waited of `left`, taken in `frame` (a frame
+    /// that began meanwhile has its own budget).
+    fn give_back(&mut self, frame: u64, left: Duration, waited: Duration) {
+        if self.frame == frame {
+            self.spent = self.spent.saturating_sub(left.saturating_sub(waited));
+        }
+    }
+}
+
+static QUAD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static QUAD_WAITED_US: AtomicU64 = AtomicU64::new(0);
+
+fn wait_quad_bounded(p: &Arc<Pending>, frame: u64) {
+    static SPENT: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
+    if p.made.get().is_some() {
+        return;
+    }
+    let left = if p.asked.load(Ordering::Relaxed) == frame {
+        SPENT.lock().unwrap_or_else(|e| e.into_inner()).take(frame, quad_variant_wait_budget())
+    } else {
+        Duration::ZERO
+    };
+    if !left.is_zero() {
+        let _zone = larp_tracy::zone!("pipeline: wait for a quad mask variant (bounded)");
+        bump(p);
+        let started = Instant::now();
+        until_made(p, left);
+        let waited = started.elapsed().min(left);
+        SPENT.lock().unwrap_or_else(|e| e.into_inner()).give_back(frame, left, waited);
+        QUAD_WAITED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
+    }
+    if p.made.get().is_none() {
+        let fallbacks = QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if fallbacks == 1 {
+            tracing::info!(
+                frame,
+                key = %p.key(),
+                "pipeline: a quad mask variant is still being made; its draws use the base pipeline until it is \
+                 (the first; LARP_QUAD_VARIANT_WAIT_BOUNDED)"
+            );
+        }
+    }
+}
+
+fn quad_wait_counts() -> (u64, u64) {
+    (QUAD_FALLBACKS.load(Ordering::Relaxed), QUAD_WAITED_US.load(Ordering::Relaxed) / 1000)
 }
 
 /// Whether a draw or dispatch waits beyond the frame's budget, up to
@@ -2155,6 +2311,9 @@ pub(super) fn startup_active() -> bool {
 fn end_startup() {
     set_worker_phase(&HOLD, false);
     prebind::finish();
+    // The DXCache pages warming read stay in the system's file cache, not
+    // in this process's working set (`LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP`).
+    crate::drivercache::startup_warming_finished();
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -2244,6 +2403,7 @@ pub fn wait_until_all_made() {
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
+    crate::drivercache::startup_warming_finished();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
@@ -2954,11 +3114,30 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`. Every steady worker
 /// ([`STEADY`]) where compiles run apart from the title's threads
 /// (`crate::host::layer_cores_apart`): they take none of their processors.
+/// The most in-world workers [`in_world_default_cap`] gives with
+/// `LARP_IN_WORLD_WORKERS_WIDE` on (3 with it off).
+const IN_WORLD_WIDE_MOST: usize = 4;
+
+/// `LARP_IN_WORLD_WORKERS_WIDE` (default on; `0`/`off` restores the cap of 3).
+fn in_world_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_IN_WORLD_WORKERS_WIDE").ok().as_deref()))
+}
+
+fn in_world_default_cap(logical: usize, wide: bool) -> usize {
+    (logical / 6).clamp(1, if wide { IN_WORLD_WIDE_MOST } else { 3 })
+}
+
+fn in_world_requested_default(logical: usize, cap: usize, wide: bool) -> usize {
+    let extra = usize::from(wide && cap >= IN_WORLD_WIDE_MOST);
+    (logical / 3).clamp(2, 3).max(cap + extra)
+}
+
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let mut default = (logical / 6).clamp(1, 3);
+        let mut default = in_world_default_cap(logical, in_world_wide());
         if crate::host::layer_cores_apart() {
             default = default.max(STEADY.load(Ordering::Relaxed));
         }
@@ -2967,7 +3146,12 @@ fn in_world_worker_cap() -> usize {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.max(1))
             .unwrap_or(default);
-        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+        tracing::info!(
+            in_world_cap = cap,
+            logical,
+            wide = in_world_wide(),
+            "host pipeline workers: in-world concurrency cap (LARP_IN_WORLD_WORKERS_WIDE)"
+        );
         cap
     })
 }
@@ -2979,7 +3163,7 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        in_world_requested_default(logical, in_world_worker_cap(), in_world_wide())
     })
 }
 
@@ -3843,6 +4027,8 @@ fn say_drained() {
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
+            quad_variant_fallbacks = quad_wait_counts().0,
+            quad_variant_wait_ms = quad_wait_counts().1,
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
@@ -4519,20 +4705,27 @@ mod tests {
     fn extra_retention_recovers_only_after_both_memory_limits_clear_the_band() {
         let floor = 4 * GIB;
         let resume = floor + (512 << 20);
+        let plenty = Some(RETENTION_VRAM_FLOOR + (512 << 20));
         let mut checks = RetentionChecks::default();
         for low in [None, Some((floor - 1, resume)), Some((resume, floor - 1))] {
-            assert!(checks.allows(floor, || Some((floor, floor))));
-            assert!(!checks.allows(floor, || low));
+            assert!(checks.allows(floor, || Some((floor, floor)), || plenty));
+            assert!(!checks.allows(floor, || low, || plenty));
             for sample in [(resume - 1, resume), (resume, resume - 1), (resume, resume)] {
                 for _ in 1..64 {
-                    assert!(!checks.allows(floor, || panic!("early recovery check")));
+                    assert!(!checks.allows(floor, || panic!("early recovery check"), || plenty));
                 }
-                assert_eq!(checks.allows(floor, || Some(sample)), sample == (resume, resume));
+                assert_eq!(checks.allows(floor, || Some(sample), || plenty), sample == (resume, resume));
             }
             for _ in 1..32 {
-                assert!(checks.allows(floor, || panic!("early headroom check")));
+                assert!(checks.allows(floor, || panic!("early headroom check"), || plenty));
             }
         }
+        // Low card VRAM also pauses extra retention until VRAM headroom clears the band.
+        assert!(!checks.allows(floor, || Some((resume, resume)), || Some(RETENTION_VRAM_FLOOR - 1)));
+        for _ in 1..64 {
+            assert!(!checks.allows(floor, || panic!("early vram recovery check"), || plenty));
+        }
+        assert!(checks.allows(floor, || Some((resume, resume)), || plenty));
     }
 
     #[test]

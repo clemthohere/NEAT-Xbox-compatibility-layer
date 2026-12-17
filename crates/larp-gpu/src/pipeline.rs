@@ -126,15 +126,20 @@ fn shed_dxil_enabled() -> bool {
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::host_shader(container)
+    reload_dxil_variant(container, quad, false)
+}
+
+fn reload_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Arc<[u8]>> {
+    let reloaded = match (quad, unpromoted) {
+        (true, true) => crate::shader_cache::host_shader_quad_unpromoted(container),
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container),
+        (false, true) => crate::shader_cache::host_shader_unpromoted(container),
+        (false, false) => crate::shader_cache::host_shader(container),
     };
     match reloaded {
         Ok(host) => Some(Arc::from(host.dxil)),
         Err(e) => {
-            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
+            tracing::warn!(error = %e, quad, unpromoted, "shader: shed DXIL could not be reloaded from shader cache");
             None
         }
     }
@@ -156,6 +161,10 @@ pub(crate) fn shed_dxil() {
     for s in &snapshot {
         for quad in [false, true] {
             if let Some(bytes) = s.shed_dxil_if_safe(quad) {
+                count += 1;
+                freed += bytes;
+            }
+            if let Some(bytes) = s.shed_unpromoted_if_safe(quad) {
                 count += 1;
                 freed += bytes;
             }
@@ -266,7 +275,13 @@ impl Shader {
     pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
         if lean {
             let t = self.unpromoted_translated(quad)?;
-            return t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone);
+            if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                return Some(Arc::clone(bytes));
+            }
+            if t.replaced || self.container.is_empty() {
+                return None;
+            }
+            return reload_dxil_variant(&self.container, quad, true);
         }
         self.dxil_bytes(quad, fallback)
     }
@@ -298,6 +313,13 @@ impl Shader {
     }
     pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
         self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
+    }
+    pub(crate) fn shed_unpromoted_if_safe(&self, quad: bool) -> Option<u64> {
+        if !shed_dxil_enabled() || self.container.is_empty() {
+            return None;
+        }
+        let probe = |container: &[u8], q: bool| crate::shader_cache::cached_dxil_variant(container, q, true);
+        shed_slot(&self.unpromoted[usize::from(quad)], &self.container, quad, &probe)
     }
     fn shed_unreplaced_if_safe_with(
         &self,
@@ -1009,9 +1031,9 @@ pub(crate) enum QuadPrewarm {
 
 fn parse_quad_prewarm(value: Option<&str>) -> QuadPrewarm {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarm::Masked,
+        Some("0" | "off" | "false" | "no") => QuadPrewarm::Off,
         Some("mesh" | "all") => QuadPrewarm::Mesh,
-        _ => QuadPrewarm::Off,
+        _ => QuadPrewarm::Masked,
     }
 }
 
@@ -1863,10 +1885,11 @@ mod quad_prewarm_tests {
 
     #[test]
     fn quad_prewarm_is_opt_in_and_filters_by_mode() {
-        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Masked);
         assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarm::Off);
         assert_eq!(parse_quad_prewarm(Some("off")), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("bogus")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("false")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("bogus")), QuadPrewarm::Masked);
         assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarm::Masked);
         assert_eq!(parse_quad_prewarm(Some(" Masked ")), QuadPrewarm::Masked);
         assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);

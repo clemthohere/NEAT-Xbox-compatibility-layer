@@ -545,7 +545,6 @@ impl Pool {
 }
 
 /// Called on the heap release worker. Deallocate outside the pool lock.
-#[allow(dead_code)]
 pub(crate) fn trim_idle_read_pool() {
     let removed = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(crate::host::now_ms());
     for (cap, blocks) in removed {
