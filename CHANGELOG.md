@@ -1,5 +1,32 @@
 # NEAT changelog
 
+## 0.2.0
+
+Major smoothness, correctness, shader, and launcher update for **NEAT** (`neat.exe` + `neat-launcher.exe`), integrating vetted improvements from `recompdev/tequila` v0.3.0 with independent multi-pass bug auditing and NEAT's RTX ray-tracing stack preserved intact.
+
+### Frame pacing, Reflex, DLSS FG & input
+
+- **DLSS Frame Generation cap & Reflex fixes:** Fixed DLSS FG output cap clamping when a frame-rate cap is active (including single-snapshot TOCTOU safety and FSR FG guarding), split Reflex origin/submit markers, added 500 µs adaptive spin and `LARP_FLIP_REBASE`, and cleared stale frame limits when uncapped.
+- **DualSense / PlayStation 250 Hz HID fix:** Eliminated 16–32 ms AutoHid button/trigger lag with a dedicated 250 Hz `Ticker`, exact centered `stick_axis(128) = 0.0`, lone-pad deadzone bypass in `Mode::Auto`, and disconnect state reset.
+- **F9 Performance HUD improvements:** Added `StallFilter` (skipping `>= 500 ms` stalls, `< 20`-draw loading/menu frames, and 2 s post-stall warm-up from 1% / 0.1% lows) and a dedicated frame-gen multiplier & presented-FPS row while keeping NEAT's `NtQuerySystemInformation` busiest-thread readout.
+
+### Visual correctness, mirrors, flicker & shaders
+
+- **Split-lighting planar/interior mirrors (`#22`, `#125`):** Rebound deferred mirror UAV and flags/blend CBVs (with null & `MAX_GLOBAL_CBV_SLOTS` bounds guards) and snapshotted 4-way A2 `dil` on the Render thread before fan-out.
+- **Alias-pool & bindless-slot flicker core:** Added exact-page `poolheap` tile isolation, compute-aware W5A alias-copy Enhanced Barriers, two-phase `slotfree`/`Lingering` retirement, rotating `LackingWatch`, `BUFFER_SEQ` buffer/texture invalidation isolation, and direct `Dispatch` 65,535 TDR clamping.
+- **Verified `larp-shader` & HLSL fixes:** Ported 6 verified W2E compiler passes (`LARP_VS_ROOT_PACK`, `LARP_PS_UNIFORM_SKIP` with derivative `83..=86` fences, `LARP_DEAD_CHAN_NARROW`, `LARP_F16_EXPAND`, `LARP_GFX10_IDIOMS`, `LARP_DEDUP_QUAD_LANES`), plus W5D fixes for submerged volume column partitioning (`926c46bab3b86bd6.compute.hlsl` + DXIL), D16 typed buffer load packing, exact normalized channel rounding, rounded point sampling for sun shadow atlas, Wave32 entry-barrier reconvergence (`Reg::Scc` safe) + EXECZ/vote fallback retries, 14 Wave32 whole-wave rules (preserving NEAT `WaveWide` entries), and foliage/terrain derivative-preserving HLSL updates (`prop_foliage_gbuffer.hlsli`, `43fc2af1f70920f1.pixel.hlsl`).
+- **Mip bias & defaults:** Set `mip_bias` default to `Mode::Stable` (crisp at native, clean `log2(ratio)` scaling under upscaling), Series X DLSS default to Quality, `tree_tessellation_enabled` to `When::Start`, and opt-in `LARP_INDIRECT_HEADROOM` (`0` default).
+
+### CPU, memory, streaming & cache speed
+
+- **Lock-free descriptors, parallel watch/shadow & BG pager:** Added Boehm-sound lock-free `ViewSlots` seqlock, parallel `watch`/`shadow` scanning (keeping NEAT's `ownedslab` `stale` flag), bounded background `pager` decommit with RAII drain guard, 64 MiB `wcdemand` LRU, W2D off-lock `xmem` remap + 32 MiB scatter coalescing, and safe `dstorage` prefetch/IO-priority/off-lock inflate cache.
+- **Paced mips, RT parallel builds & lower RAM/VRAM footprint:** Added 48 MiB paced `mips` queue + idle read-pool trimming, 8-arena `detile_gpu` scratch (keeping GPU detile default), RT `prebuild_info` cache + pooled parallel BLAS scratch + `completeness` reporting (keeping NEAT's 64 MiB packed octahedral normal pool), W1D lazy command-allocator reset, `passes.rs` bounded weak table, `dlssfg`/`texevents` lifetime leak fixes, driver-keyed Windows pipeline blobs (`blobs-<vendor>-<device>-<umd>` with automatic old-driver pruning + `cache_space` accounting), pressure-gated DXCache trimming + post-startup trim, `LARP_QUAD_PREWARM=masked` default, `LARP_IN_WORLD_WORKERS_WIDE`, 3 GiB VRAM floor on extra PSO retention, and `heaps.rs` card-heap prefill + idle reaper (preserving `UPLOAD_LIMIT = 8`).
+- **10× faster `prepare-shaders`:** Parallel ordered file discovery (`read_ordered`), streaming `CacheKey::for_version_parts`, and per-bucket cache-dir creation while keeping NEAT's `cache_space` budget pruning and standalone `prepare-pipelines`.
+
+### Launcher parity
+
+- **Controls & runtimes:** Added `Shader Preparation Mode` (`Fast` / `Balanced` / `Full`), named + custom-numeric `Texture Mip Bias` (`Stable` / `Auto` / `Auto · Soft` / `Off`), `Texture Memory Policy` (`Default` / `VRAM Headroom` / `Full`), `Quad Mask Prewarming` (`Masked` / `Mesh + Masked` / `Off`), experimental DLSS 5 Neural Rendering (`dlss-nr` / `dlss-nr-compat`) with reparse-point & directory-isolation guards, and recursive symlink-safe `shader-replace/nvidia-od/` pruning in the updater.
+
 ## 0.1.6
 
 First public release of **NEAT** (`neat.exe` + `neat-launcher.exe`), built on [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6) and [Whiskey](https://github.com/nerofrizzy/Whiskey).

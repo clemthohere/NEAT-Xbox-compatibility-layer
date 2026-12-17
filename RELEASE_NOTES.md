@@ -1,37 +1,36 @@
-# NEAT v0.1.6 · First public release
+# NEAT v0.2.0 · Pacing, streaming, shader & launcher overhaul
 
-**NEAT v0.1.6** is the first public portable Windows x64 release of **NEAT** (`neat.exe` + `neat-launcher.exe`), built on [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6) and [Whiskey](https://github.com/nerofrizzy/Whiskey).
-
-NEAT sends compact, hardware-traced rays **straight into NVIDIA DLSS Ray Reconstruction**—removing 12 redundant blur and dilate passes per frame—alongside VODKA v0.7.6's CPU/streaming/HDR overhaul, RTX memory optimizations, and a streamlined desktop launcher.
+**NEAT v0.2.0** builds on v0.1.6's RTX hardware ray-tracing reimplementation and raw-shadow DLSS Ray Reconstruction pipeline with a major pass across frame pacing, CPU/memory streaming, visual correctness, shader optimization, offline preparation speed, and launcher controls—independently audited end-to-end across all subsystems.
 
 ## Highlights
 
-- **RTX ray tracing reimplementation, raw shadows & visual fixes:**
-  - **Reimplemented ray tracing for NVIDIA RTX hardware:** Replaced non-opaque per-triangle shader callback walks across 18 RT shaders (V-buffer, gather, screen-probe) with two opaque hardware `RayQuery` traversals on RTX RT cores (`facing_walk.hlsli`, with exact fallback for two-sided surfaces and boundary ties), and reimplemented the RT geometric normal pool (`u254`) with packed 16-bit octahedral normals (`4 B/tri`, cutting the default pool **9× from `512 MiB` to `64 MiB`**, `-3,288` HLSL lines).
-  - Compact, hand-written RTX Wave32 raw sun (`~23 KB`) and lamp (`~27 KB`) `RayQuery` traces replace the 260–350 KB console-translated traces and feed DLSS Ray Reconstruction directly (`-12` post-passes/frame) with live zero-restart fallback when toggling RR or switching to FSR/XeSS.
-  - Real per-triangle vertex-UV alpha-tested leaf shadows on Near (`0xE5`) and Far (`0xA0`) shadow TLASes, Sobol16 16-spp skin penumbrae + skin/SSS-only bilateral sun pre-filter, 8-spp moving/glossy sun edges, and 4-spp lamp penumbrae.
-  - Fixes RR/SR shadow flashing on cross-list G-buffer transitions, 8×8 reflection squares on indirect clamp dispatches, non-discard `UNDEFINED->UAV` barrier zeroing, DXC `#9221` wave-ballot miscompilations, and `NaN` firefly bounds.
-  - Configurable Ultra GI reflection range (`Medium` / `Wide` / `Max` / custom).
-- **Smoother driving & lower CPU stalls:**
-  - Full [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6) PIX-driven CPU prep overhaul, driving texture streaming fix (`#1896`), subrender fixes (`#2784`), startup NVIDIA DXCache warm-mapping, and SMT/hybrid audio placement (`#416`).
-  - Topology-aware dual-CCD core split (`LARP_CORES=split`), ordered async submit-ahead (`larp-submit-ahead`), and direct ReBAR VRAM upload heap enabled by default.
-- **Live HDR calibration & upgraded launcher:**
-  - 4-tab **F10** in-game menu (`Picture`, `HDR & FX`, `Untested`, `Controls`) with live HDR peak brightness, black level, brightness, and HUD paper white, plus **F9** FPS/limiter readout and **F11** Auto Perf Alerts.
-  - 1-click Series X **Medium / High / Ultra** presets, 81-setting **Quality** tab with real `Console default (<value>)` readouts, separate offline **Prepare Shaders** & RAM-scaled **Compile Pipelines**, **12 GiB** default cache cap & auto-pruning, **Close Launcher on Play**, exact DXGI device-removal HRESULT diagnostics, and verified GitHub HTTPS `SHA256SUMS.txt` updates.
+- **Frame pacing, Reflex, DLSS FG & DualSense 250 Hz:**
+  - Fixed DLSS Frame Generation output cap handling under frame-rate caps, split Reflex origin/submit markers, added 500 µs adaptive spin & flip-queue rebasing, and upgraded the **F9** HUD with gameplay-only 1%/0.1% lows (`StallFilter`) and a live frame-gen multiplier row.
+  - Eliminated 16–32 ms DualSense/DS4 AutoHid input latency with a dedicated 250 Hz waitable timer, exact center-stick neutrality, and clean lone-pad handling.
+- **Visual & shader stability:**
+  - Fixed black planar/interior mirrors under 3/4-way split lighting (`#22`, `#125`), alias-pool & bindless-slot flicker (exact-page tiling, compute-safe Enhanced Barriers, two-phase slot retirement, `BUFFER_SEQ` isolation), and direct `Dispatch` 65,535 TDR clamping.
+  - Added 6 verified `larp-shader` compiler passes (`LARP_VS_ROOT_PACK`, `LARP_PS_UNIFORM_SKIP`, `LARP_DEAD_CHAN_NARROW`, `LARP_F16_EXPAND`, `LARP_GFX10_IDIOMS`, `LARP_DEDUP_QUAD_LANES`), submerged volume column partitioning, exact D16/normalized buffer loads, rounded sun-shadow point sampling, Wave32 entry-barrier reconvergence, and derivative-safe foliage/terrain HLSL updates.
+  - Default `mip_bias` upgraded to `Stable` (crisp at native, non-stacking `log2(ratio)` while upscaling).
+- **10× faster shader preparation, driver-keyed blobs & lower RAM/VRAM churn:**
+  - Multi-threaded ordered `prepare-shaders` with streaming cache keys (`CacheKey::for_version_parts`) while keeping NEAT's cache-cap pruning and standalone **Compile Pipelines**.
+  - Windows pipeline blobs are now keyed by GPU + user-mode driver version (`blobs-<vendor>-<device>-<umd>`) with automatic background pruning of superseded driver folders.
+  - Lock-free `ViewSlots`, parallel `watch`/`shadow` scans, background `pager` decommit, 64 MiB `wcdemand` LRU, off-lock `xmem` remaps, paced 48 MiB `mips` + idle trims, pooled parallel RT BLAS scratch, pressure-gated + post-startup DXCache trimming, and `passes`/`dlssfg`/`texevents` lifetime leak fixes—while keeping NEAT's 64 MiB octahedral RT normal pool, GPU detile default, and `UPLOAD_LIMIT = 8`.
+- **Launcher upgrades:**
+  - New Advanced controls for **Shader Preparation Mode** (`Fast` / `Balanced` / `Full`), **Texture Mip Bias** (`Stable` / `Auto` / `Auto · Soft` / `Off` + custom numeric preservation), **Texture Memory Policy**, and **Quad Mask Prewarming**, plus experimental DLSS 5 Neural Rendering runtime support with symlink/junction safety guards and recursive `shader-replace/nvidia-od/` cleanup during updates.
 
 ## Install or upgrade
 
-> **Bring your own legally obtained game files.** This release contains no game data, saves, shader cache, or proprietary runtimes.
+> **Bring your own legally obtained game files.** This release contains no game data, saves, shader cache, or proprietary runtime downloads.
 
 1. Download **`neat-win64.zip`** below and extract the entire archive into a writable folder **outside** your game installation. Keep `neat.exe`, `neat-launcher.exe`, `shader-replace\`, and `shader-replace\raw\` together in the same folder.
-2. Run **`neat-launcher.exe`**. Existing `%APPDATA%\app.whiskey.launcher` profiles are migrated automatically (keeping the original folder intact as a backup), and existing shader caches from recent VODKA (`v0.7.2+`) or Whiskey builds are reused with **no full shader rebuild**.
-3. Click **Install Missing** on **Home** to install Direct3D 12 Agility, SDL3, DLSS, DLSS Ray Reconstruction, and XeSS 3.0.2.
+2. Run **`neat-launcher.exe`**. Existing profiles and shader caches from NEAT `v0.1.6` or recent VODKA (`v0.7.2+`) / Whiskey builds are reused automatically.
+3. Click **Install Missing** on **Home** if you need Direct3D 12 Agility, SDL3, DLSS, DLSS Ray Reconstruction, or XeSS 3.0.2.
 4. Click **Prepare Shaders** before your first launch, then **Play**. After your first session, use **Compile Pipelines** while the game is closed to pre-compile recorded pipelines offline.
 
 ## Downloads & verification
 
-- **[neat-win64.zip](https://github.com/clemthohere/NEAT-Xbox-compatibility-layer/releases/download/v0.1.6/neat-win64.zip)** — Portable Windows x64 package (`neat.exe`, `neat-launcher.exe`, replacement shaders including `raw/` and `nvidia-od/`, scripts, docs, and third-party notices)
-- **[SHA256SUMS.txt](https://github.com/clemthohere/NEAT-Xbox-compatibility-layer/releases/download/v0.1.6/SHA256SUMS.txt)** — SHA-256 digest checked by the launcher updater
-- **Complete corresponding source** — Attached automatically by GitHub (`Source code (zip)` / `Source code (tar.gz)`) for tag `v0.1.6` under **GPL-3.0-or-later**.
+- **[neat-win64.zip](https://github.com/clemthohere/NEAT-Xbox-compatibility-layer/releases/download/v0.2.0/neat-win64.zip)** — Portable Windows x64 package (`neat.exe`, `neat-launcher.exe`, replacement shaders including `raw/` and `nvidia-od/`, scripts, docs, and third-party notices)
+- **[SHA256SUMS.txt](https://github.com/clemthohere/NEAT-Xbox-compatibility-layer/releases/download/v0.2.0/SHA256SUMS.txt)** — SHA-256 digest checked by the launcher updater
+- **Complete corresponding source** — Attached automatically by GitHub (`Source code (zip)` / `Source code (tar.gz)`) for tag `v0.2.0` under **GPL-3.0-or-later**.
 
 *Windows executables are not Authenticode signed; verify `neat-win64.zip` against `SHA256SUMS.txt` if desired.*
