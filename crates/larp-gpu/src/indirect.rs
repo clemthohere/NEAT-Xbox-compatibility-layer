@@ -42,21 +42,15 @@ use windows::core::s;
 use crate::host::{HostList, host};
 
 // Build once when compiling the clamp. The shader writes exactly the records
-// draw.rs executes, with the same group bases and scratch stride.
+// draw.rs executes, with the same group bases and scratch stride. The list
+// budget and per-record work bound travel in `cbuffer Record` so live
+// draw-distance changes take effect immediately without recompiling the PSO.
 fn clamp_source(parts: u32) -> String {
-    clamp_source_with(parts, headroom())
-}
-
-fn clamp_source_with(parts: u32, headroom: u32) -> String {
     format!(
         "static const uint SPLIT = {parts}u;\n\
-         static const uint BUDGET = {}u;\n\
-         static const uint RECORD_WORK = {}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint PART = {PART}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
-        BUDGET << headroom,
-        RECORD_WORK << headroom,
         PART_BYTES / 4
     )
 }
@@ -79,6 +73,10 @@ cbuffer Record : register(b0) {
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
+    // Per-list work budget and per-record draw bound, snapshotted once per
+    // command-list recording so live draw-distance changes scale cleanly.
+    uint list_budget;
+    uint record_work;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -190,7 +188,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             want = uint2(0, 0);
         }
         uint count = want.x;
-        uint instances = min(want.y, RECORD_WORK / max(count, 1u));
+        uint instances = min(want.y, record_work / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
@@ -253,8 +251,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint total_cost = 0;
         for (uint j = 0; j < n; j++) {
             uint c = costs[j];
-            if (c > BUDGET - total_cost) {
-                total_cost = BUDGET + 1u;
+            if (c > list_budget - total_cost) {
+                total_cost = list_budget + 1u;
                 break;
             }
             total_cost += c;
@@ -265,17 +263,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint before;
             InterlockedOr(budget[0], 0, before);
             bool all_fit = false;
-            while (before < BUDGET) {
+            while (before < list_budget) {
                 // Nonnegative costs saturate at the same total in any
                 // order. Resolve individual fits once, after winning CAS.
-                all_fit = total_cost <= BUDGET - before;
-                uint next = all_fit ? before + total_cost : BUDGET;
+                all_fit = total_cost <= list_budget - before;
+                uint next = all_fit ? before + total_cost : list_budget;
                 uint prev;
                 InterlockedCompareExchange(budget[0], before, next, prev);
                 if (prev == before) break;
                 before = prev;
             }
-            if (all_fit && before < BUDGET) {
+            if (all_fit && before < list_budget) {
                 group_all_fit = 1u;
             } else {
                 uint at = before;
@@ -283,8 +281,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     uint c = costs[k];
                     uint fit = 1;
                     if (c > 0) {
-                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                        at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+                        fit = (at < list_budget && list_budget - at >= c) ? 1u : 0u;
+                        at = (at >= list_budget || list_budget - at <= c) ? list_budget : (at + c);
                     }
                     fits[k] = fit;
                 }
@@ -448,12 +446,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
-/// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
+/// Constants b0 (eight words), SRVs t0..t1, and UAVs u0..u1.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 6),
+            crate::host::root_param_constants(0, 8),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -563,35 +561,98 @@ const RECORD_WORK: u32 = 1 << 26;
 /// leaving headroom below `u32::MAX` for the group-level charge addition.
 const MOST_HEADROOM: u32 = 3;
 
-/// NEAT default for [`headroom`]: conservative `0` (2^27 list budget) unless
-/// the user explicitly opts in with `LARP_INDIRECT_HEADROOM=1..3`.
-const DEFAULT_HEADROOM: u32 = 0;
+/// Live effective draw-distance multiplier in thousandths (`1000` = `100%`).
+/// Updated from `larp-hle` settings at startup and live in F10 so extended
+/// draw distance (`> 100%`) automatically raises the indirect work budget
+/// without raising the worst-case TDR ceiling during normal `<= 100%` play.
+static DRAW_SCALE_MILLI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
 
-/// `LARP_INDIRECT_HEADROOM=N` (default 0, at most 3): scales the list's
-/// indirect budget and per-record work bound by 2^N for extended draw distance.
-pub(crate) fn headroom() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+fn encode_draw_scale_milli(scale: f64) -> u32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return 1000;
+    }
+    (scale * 1000.0).round().clamp(1.0, 4000.0) as u32
+}
+
+/// Update the active draw-distance multiplier (e.g. `1.0` = `100%`, `1.5` = `150%`)
+/// used to scale the per-list indirect work budget automatically when
+/// `LARP_INDIRECT_HEADROOM` is not explicitly pinned.
+pub fn set_draw_scale(scale: f64) {
+    let next = encode_draw_scale_milli(scale);
+    let prev = DRAW_SCALE_MILLI.swap(next, std::sync::atomic::Ordering::Relaxed);
+    if explicit_headroom().is_none() {
+        let prev_bounds = bounds_for(None, prev);
+        let next_bounds = bounds_for(None, next);
+        if prev_bounds != next_bounds {
+            tracing::info!(
+                draw_scale_pct = next / 10,
+                budget = next_bounds.0,
+                record_work = next_bounds.1,
+                "indirect: list budget scaled automatically for draw distance"
+            );
+        }
+    }
+}
+
+/// Explicit `LARP_INDIRECT_HEADROOM=N` (`0..=3`) override, read once.
+/// When set, pins both bounds to `2^N` times their defaults regardless of
+/// `draw_scale`. When unset, bounds scale automatically from `draw_scale`.
+fn explicit_headroom() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        let n = parse_headroom(std::env::var("LARP_INDIRECT_HEADROOM").ok().as_deref());
-        if n > 0 {
+        let n = parse_explicit_headroom(std::env::var("LARP_INDIRECT_HEADROOM").ok().as_deref());
+        if let Some(n) = n {
             tracing::info!(
                 headroom = n,
                 budget = BUDGET << n,
                 record_work = RECORD_WORK << n,
-                "indirect: list budget and record bound raised (LARP_INDIRECT_HEADROOM)"
+                "indirect: list budget and record bound pinned (LARP_INDIRECT_HEADROOM)"
             );
         }
         n
     })
 }
 
-fn parse_headroom(value: Option<&str>) -> u32 {
-    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(DEFAULT_HEADROOM, |n| n.min(MOST_HEADROOM))
+fn parse_explicit_headroom(value: Option<&str>) -> Option<u32> {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.min(MOST_HEADROOM))
 }
 
-/// The list's indirect budget in force ([`BUDGET`] times 2^[`headroom`]).
+/// Compute `(list_budget, record_work)` for an optional explicit headroom pin
+/// and the active draw-distance multiplier (`scale_milli`, `1000` = `100%`).
+fn bounds_for(explicit: Option<u32>, scale_milli: u32) -> (u32, u32) {
+    if let Some(n) = explicit {
+        let n = n.min(MOST_HEADROOM);
+        return (BUDGET << n, RECORD_WORK << n);
+    }
+    if scale_milli <= 1000 {
+        return (BUDGET, RECORD_WORK);
+    }
+    // Visible area scales quadratically with linear draw distance (s^2); add a
+    // 25% margin (5/4) so dense vegetation/city lists at 125% (~1.95x) and
+    // 150% (~2.81x) do not clip, while capping strictly at MOST_HEADROOM (8x).
+    let s = u64::from(scale_milli.min(4000));
+    let num = s * s * 5;
+    let den = 4_000_000u64; // 1000^2 * 4
+    let scale = |base: u32| -> u32 {
+        let max = base << MOST_HEADROOM;
+        let scaled = (u64::from(base) * num).div_ceil(den);
+        (scaled.min(u64::from(max)) as u32).max(base)
+    };
+    (scale(BUDGET), scale(RECORD_WORK))
+}
+
+/// The active `(list_budget, record_work)` pair for newly started command-list
+/// recordings.
+pub(crate) fn bounds() -> (u32, u32) {
+    bounds_for(
+        explicit_headroom(),
+        DRAW_SCALE_MILLI.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// The list's indirect budget currently in force.
 pub(crate) fn budget() -> u32 {
-    BUDGET << headroom()
+    bounds().0
 }
 
 /// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
@@ -938,8 +999,9 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     if !budget.is_multiple_of(4) {
         return false;
     }
+    let (list_budget, record_work) = list.indirect_bounds();
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag, list_budget, record_work];
     list.note_gpu_work();
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
@@ -949,7 +1011,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, src_gpu);
         // Not written in the check mode.
@@ -1048,8 +1110,21 @@ impl ClampInput {
         c: &Clamp,
         l: &ID3D12GraphicsCommandList,
         host_list: Option<&HostList>,
+        dst: (&ID3D12Resource, u64),
+        budget: u64,
+    ) -> bool {
+        let active_bounds = host_list.map_or_else(bounds, HostList::indirect_bounds);
+        self.record_with_bounds(c, l, host_list, dst, budget, active_bounds)
+    }
+
+    fn record_with_bounds(
+        self,
+        c: &Clamp,
+        l: &ID3D12GraphicsCommandList,
+        host_list: Option<&HostList>,
         (dst, at): (&ID3D12Resource, u64),
         budget: u64,
+        (list_budget, record_work): (u32, u32),
     ) -> bool {
         // SAFETY: a live scratch buffer.
         let Some(dst_gpu) = (unsafe { dst.GetGPUVirtualAddress() }).checked_add(at) else {
@@ -1068,6 +1143,16 @@ impl ClampInput {
         let flags = self.constants[4];
         let how = flags & !1u32;
         let has_count = flags & 1u32;
+        let constants = [
+            self.constants[0],
+            self.constants[1],
+            self.constants[2],
+            self.constants[3],
+            self.constants[4],
+            self.constants[5],
+            list_budget,
+            record_work,
+        ];
         if matches!(how, RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)
             && has_count == 1 && (1..=65535 * 64).contains(&records)
             && let Some(list) = host_list
@@ -1075,7 +1160,7 @@ impl ClampInput {
                 // SAFETY: same root and validated addresses as record_passes.
                 unsafe {
                     l.SetComputeRootSignature(&c.root);
-                    l.SetComputeRoot32BitConstants(0, 6, self.constants.as_ptr().cast(), 0);
+                    l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
                     l.SetComputeRootShaderResourceView(1, self.src_gpu);
                     l.SetComputeRootShaderResourceView(2, self.count_gpu);
                     l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -1094,7 +1179,7 @@ impl ClampInput {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
             l.SetComputeRootUnorderedAccessView(4, budget);
-            l.SetComputeRoot32BitConstants(0, 6, self.constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, self.src_gpu);
             l.SetComputeRootShaderResourceView(2, self.count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -1121,27 +1206,66 @@ mod guarded_tests {
     }
 
     #[test]
-    fn headroom_defaults_to_zero_and_is_bounded() {
-        assert_eq!(parse_headroom(None), DEFAULT_HEADROOM);
-        assert_eq!(DEFAULT_HEADROOM, 0);
-        assert_eq!(parse_headroom(Some("")), DEFAULT_HEADROOM);
-        assert_eq!(parse_headroom(Some("x")), DEFAULT_HEADROOM);
-        assert_eq!(parse_headroom(Some("0")), 0);
-        assert_eq!(parse_headroom(Some("2")), 2);
-        assert_eq!(parse_headroom(Some("9")), MOST_HEADROOM);
-        let most = clamp_source_with(SPLIT, MOST_HEADROOM);
-        assert!(most.contains(&format!("static const uint BUDGET = {}u;", BUDGET << MOST_HEADROOM)));
-        assert!(most.contains(&format!("static const uint RECORD_WORK = {}u;", RECORD_WORK << MOST_HEADROOM)));
-        assert!(u64::from(BUDGET << MOST_HEADROOM) * 2 <= u64::from(u32::MAX) + 1);
+    fn headroom_scales_automatically_for_high_draw_scale_and_respects_explicit_pin() {
+        assert_eq!(parse_explicit_headroom(None), None);
+        assert_eq!(parse_explicit_headroom(Some("")), None);
+        assert_eq!(parse_explicit_headroom(Some("x")), None);
+        assert_eq!(parse_explicit_headroom(Some("0")), Some(0));
+        assert_eq!(parse_explicit_headroom(Some("2")), Some(2));
+        assert_eq!(parse_explicit_headroom(Some("9")), Some(MOST_HEADROOM));
+
+        // <= 100% keeps exact default bounds (zero TDR ceiling increase).
+        for pct in [200, 800, 1000] {
+            assert_eq!(bounds_for(None, pct), (BUDGET, RECORD_WORK), "pct={pct}");
+        }
+        // 125% and 150% scale smoothly above quadratic area (1.56x / 2.25x) with 25% margin.
+        let (b125, w125) = bounds_for(None, 1250);
+        let (b150, w150) = bounds_for(None, 1500);
+        let (b200, w200) = bounds_for(None, 2000);
+        let (b400, w400) = bounds_for(None, 4000);
+        assert!(b125 > BUDGET && b125 < b150 && b150 < b200 && b200 < b400);
+        assert!(w125 > RECORD_WORK && w125 < w150 && w150 < w200 && w200 < w400);
+        // 150% area is 2.25x; scaled budget must comfortably exceed 2.25x while staying well below 8x.
+        assert!(u64::from(b150) * 100 > u64::from(BUDGET) * 225);
+        assert_eq!((b400, w400), (BUDGET << MOST_HEADROOM, RECORD_WORK << MOST_HEADROOM));
+        assert!(u64::from(b400) * 2 <= u64::from(u32::MAX) + 1);
+
+        // Explicit LARP_INDIRECT_HEADROOM pins bounds regardless of draw_scale.
+        assert_eq!(bounds_for(Some(0), 1500), (BUDGET, RECORD_WORK));
+        assert_eq!(bounds_for(Some(1), 1000), (BUDGET << 1, RECORD_WORK << 1));
+        assert_eq!(bounds_for(Some(9), 1000), (BUDGET << MOST_HEADROOM, RECORD_WORK << MOST_HEADROOM));
+
+        assert_eq!(encode_draw_scale_milli(f64::NAN), 1000);
+        assert_eq!(encode_draw_scale_milli(f64::INFINITY), 1000);
+        assert_eq!(encode_draw_scale_milli(-0.5), 1000);
+        assert_eq!(encode_draw_scale_milli(0.0), 1000);
+        assert_eq!(encode_draw_scale_milli(1.0), 1000);
+        assert_eq!(encode_draw_scale_milli(1.25), 1250);
+        assert_eq!(encode_draw_scale_milli(1.5), 1500);
+        assert_eq!(encode_draw_scale_milli(10.0), 4000);
+
+        let src = clamp_source(SPLIT);
+        assert!(src.contains("uint list_budget;"));
+        assert!(src.contains("uint record_work;"));
     }
 
     #[test]
     fn aggregate_charge_matches_lane_saturation_even_on_budget_retries() {
-        for shift in 0..=MOST_HEADROOM {
-            let budget = BUDGET << shift;
-            let work = RECORD_WORK << shift;
+        let cases = [
+            (BUDGET, RECORD_WORK),
+            (BUDGET << 1, RECORD_WORK << 1),
+            (BUDGET << 2, RECORD_WORK << 2),
+            (BUDGET << MOST_HEADROOM, RECORD_WORK << MOST_HEADROOM),
+            bounds_for(None, 1250),
+            bounds_for(None, 1500),
+            bounds_for(None, 2000),
+        ];
+        for (budget, work) in cases {
+            assert!(u64::from(budget) * 2 <= u64::from(u32::MAX) + 1);
             for costs in [[0; 64], [1; 64], [work; 64], std::array::from_fn(|i| if i % 3 == 0 { work / 8 } else { 0 })] {
-                let total = costs.iter().fold(0u32, |sum, &c| (sum + c).min(budget + 1));
+                let total = costs.iter().fold(0u32, |sum, &c| {
+                    if sum > budget || c > budget - sum { budget + 1 } else { sum + c }
+                });
                 for before in [0, 1, budget / 2, budget - 64, budget - 1, budget] {
                     let next = if total <= budget - before { before + total } else { budget };
                     let by_lane = costs.iter().fold(before, |at, &c| (at + c).min(budget));
@@ -1329,7 +1453,8 @@ mod tests {
         let source = clamp_source(SPLIT);
         assert!(source.contains(&format!("static const uint SPLIT = {SPLIT}u;")));
         assert!(source.contains("static const uint GROUPS = 1u << 20;"));
-        assert!(source.contains(&format!("static const uint BUDGET = {BUDGET}u;")));
+        assert!(source.contains("uint list_budget;"));
+        assert!(source.contains("uint record_work;"));
         assert_eq!(SPLIT * PART, 393_210);
         assert_eq!(SPLIT * PART / 8, 49_151);
         assert_eq!(Some(PART_BYTES as u32), min_stride(2));
@@ -1808,5 +1933,90 @@ mod tests {
                 "iter {iter}: bound_split raced ahead of queued UAV->SRV barrier and read stale indirect count"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dynamic_budget_raises_clamp_limit_above_default_on_card() {
+        use crate::barriers::{
+            ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, Global,
+            SYNC_COMPUTE_SHADING, SYNC_COPY,
+        };
+        use crate::hostmem::Pool;
+
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let Some(c) = clamp() else {
+            panic!("indirect clamp PSO failed to build");
+        };
+        // A 4K-class split dispatch (129,600 groups * 64 threads = 8,294,400 cost)
+        // when the list has already spent BUDGET - 4M: clipped at 100% (BUDGET),
+        // preserved at 150% (bounds_for(None, 1500)).
+        let groups: u32 = 129_600;
+        let pre_spent: u32 = BUDGET - (4 << 20);
+        let (src_up, src_ptr) = host.upload_buffer(Pool::Upload, PART_BYTES + 40).unwrap();
+        // SAFETY: mapped upload holds 12-byte dispatch args + 40-byte budget init.
+        unsafe {
+            src_ptr.cast::<[u32; 3]>().write_unaligned([groups, 1, 1]);
+            let mut init = [0u32; 10];
+            init[0] = pre_spent;
+            src_ptr.add(PART_BYTES as usize).cast::<[u32; 10]>().write_unaligned(init);
+        }
+        let budget_buf = host.uav_buffer(Pool::Bind, 64).unwrap();
+        let dst_buf = host.uav_buffer(Pool::Bind, SPLIT_BYTES).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, SPLIT_BYTES).unwrap();
+
+        let run = |bounds_pair: (u32, u32)| -> [[u32; 3]; SPLIT as usize] {
+            let list = host.new_list().unwrap();
+            list.note_gpu_work();
+            // SAFETY: valid buffers and ranges.
+            unsafe {
+                list.list.CopyBufferRegion(&budget_buf, 0, &src_up, PART_BYTES, 40);
+            }
+            list.queue_barriers(
+                &[Global {
+                    sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                }],
+                &[],
+            );
+            let input = ClampInput::new((&src_up, 0), None, (2, PART_BYTES as u32, 1), IN_PARTS).unwrap();
+            let budget_gpu = unsafe { budget_buf.GetGPUVirtualAddress() };
+            assert!(input.record_with_bounds(c, &list.list, Some(&list), (&dst_buf, 0), budget_gpu, bounds_pair));
+            list.queue_barriers(
+                &[Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+                }],
+                &[],
+            );
+            list.note_gpu_work();
+            unsafe {
+                list.list.CopyBufferRegion(&back, 0, &dst_buf, 0, SPLIT_BYTES);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let out = unsafe {
+                let mut mapped = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                let r = mapped.cast::<[[u32; 3]; SPLIT as usize]>().read_unaligned();
+                back.Unmap(0, Some(&D3D12_RANGE::default()));
+                r
+            };
+            list.release();
+            out
+        };
+
+        let at_100 = run(bounds_for(None, 1000));
+        assert_eq!(at_100, [[0, 0, 0]; SPLIT as usize], "100% budget must clip past 2^27");
+
+        let at_150 = run(bounds_for(None, 1500));
+        assert_eq!(
+            at_150[0..3],
+            [[PART, 1, 1], [groups - PART, 1, 1], [0, 1, 1]],
+            "150% dynamic budget must preserve full split dispatch"
+        );
     }
 }

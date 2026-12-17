@@ -92,7 +92,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
-mod indirect;
+pub mod indirect;
 mod work_graph;
 pub mod list;
 #[cfg(feature = "diagnostics")]

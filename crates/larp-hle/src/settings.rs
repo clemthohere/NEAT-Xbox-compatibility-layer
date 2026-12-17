@@ -522,6 +522,7 @@ pub fn load(path: PathBuf) {
             note_frame_cap(o.written());
         }
     }
+    larp_gpu::indirect::set_draw_scale(effective_draw_scale(&opts, draw_scale_value(&opts)));
     install(path, file, opts);
 }
 
@@ -887,6 +888,22 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
         .and_then(Opt::written)
 }
 
+/// Effective linear draw-distance scale multiplier (`1.0` = title default),
+/// taking the maximum of `draw_scale` and any explicit `lod_scale` /
+/// `grass_lod` override relative to the title's observed base value.
+fn effective_draw_scale(opts: &[Opt], draw_scale: Option<f64>) -> f64 {
+    let mut scale = draw_scale.unwrap_or(1.0);
+    for o in opts {
+        if matches!(o.def.key, "lod_scale" | "grass_lod")
+            && let (Some(written), Some(base)) = (o.written(), o.title)
+            && base > 0.0
+        {
+            scale = scale.max(written / base);
+        }
+    }
+    scale
+}
+
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
 /// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
 /// or restores `o.title` when `scale` is `None`.
@@ -1011,6 +1028,7 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    let eff_draw_scale = effective_draw_scale(&s.opts, draw_scale);
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if HDR_STEP.load(Ordering::Acquire) == STEP_GIVEN {
@@ -1050,6 +1068,7 @@ pub unsafe fn applying(block: *mut u8) {
         );
     }
     drop(guard);
+    larp_gpu::indirect::set_draw_scale(eff_draw_scale);
     if let Some((snap_path, text)) = snapshot {
         if let Some(parent) = snap_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1295,6 +1314,7 @@ pub unsafe fn asking(manager: usize) {
     let mut given = Vec::new();
     let mut live_frame_rate = None;
     let mut recalc_draw_scale = false;
+    let mut draw_scale_changed = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1305,6 +1325,7 @@ pub unsafe fn asking(manager: usize) {
         }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
+            draw_scale_changed = true;
             given.push(format!(
                 "draw_scale={}",
                 pick.map_or("default", |i| o.def.choices[i].text)
@@ -1315,8 +1336,11 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
-            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
-                recalc_draw_scale = true;
+            if is_draw_scale_controlled(o.def.key) {
+                draw_scale_changed = true;
+                if pick.is_none() {
+                    recalc_draw_scale = true;
+                }
             }
         }
     }
@@ -1325,8 +1349,13 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    let live_draw_scale = draw_scale_changed
+        .then(|| effective_draw_scale(&s.opts, draw_scale_value(&s.opts)));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
+    if let Some(scale) = live_draw_scale {
+        larp_gpu::indirect::set_draw_scale(scale);
+    }
     // Clearing the cap also clears the clock override when the title has
     // supplied no value to write back to its settings block.
     if let Some((configured, title)) = live_frame_rate {
@@ -2142,5 +2171,28 @@ mod tests {
         assert!(text.contains("grass_lod = 1\n"), "got: {text}");
         assert!(text.contains("particle_quality = high\n"), "got: {text}");
         assert!(!text.contains("upscaler ="), "layer-only option should be excluded");
+    }
+
+    #[test]
+    fn effective_draw_scale_tracks_draw_scale_and_manual_lod_overrides() {
+        let lod = SETTINGS.iter().find(|s| s.key == "lod_scale").unwrap();
+        let grass = SETTINGS.iter().find(|s| s.key == "grass_lod").unwrap();
+        let lod_2 = parse(lod, "2").unwrap();
+        let grass_half = parse(grass, "0.5").unwrap();
+
+        let base_opts = vec![
+            Opt { def: lod, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+            Opt { def: grass, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+        ];
+        assert_eq!(effective_draw_scale(&base_opts, None), 1.0);
+        assert_eq!(effective_draw_scale(&base_opts, Some(0.8)), 0.8);
+        assert_eq!(effective_draw_scale(&base_opts, Some(1.5)), 1.5);
+
+        let override_opts = vec![
+            Opt { def: lod, wanted: lod_2, running: lod_2, queued: None, title: Some(1.0), env: None },
+            Opt { def: grass, wanted: grass_half, running: grass_half, queued: None, title: Some(1.0), env: None },
+        ];
+        assert_eq!(effective_draw_scale(&override_opts, None), 2.0);
+        assert_eq!(effective_draw_scale(&override_opts, Some(1.5)), 2.0);
     }
 }

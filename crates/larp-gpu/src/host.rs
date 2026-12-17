@@ -3013,7 +3013,9 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Carries the last recorded list budget so readback saturation checks stay
+    /// exact across live draw-scale changes.
+    budget: OnceLock<Option<(ID3D12Resource, usize, std::sync::Arc<std::sync::atomic::AtomicU32>)>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` only for diagnostics.
@@ -5332,6 +5334,9 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// `(list_budget, record_work)` snapshotted on the first clamp of this
+    /// recording so every clamp in the list enforces one consistent ceiling.
+    budget_bounds: (u32, u32),
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -5450,6 +5455,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            budget_bounds,
             indirect_used,
             open_uses,
             at_close,
@@ -5478,6 +5484,7 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        *budget_bounds = (0, 0);
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -14752,6 +14759,13 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
+    /// `(list_budget, record_work)` snapshotted for this recording, or the
+    /// live indirect bounds if the list has not primed its budget yet.
+    pub(crate) fn indirect_bounds(&self) -> (u32, u32) {
+        let b = self.deferred().budget_bounds;
+        if b.0 != 0 { b } else { crate::indirect::bounds() }
+    }
+
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
@@ -14770,23 +14784,28 @@ impl HostList {
             let mut deferred = self.deferred();
             if !deferred.budget_zeroed {
                 deferred.budget_zeroed = true;
+                deferred.budget_bounds = crate::indirect::bounds();
                 drop(deferred);
                 self.zero_card_budget(card);
             }
             // SAFETY: the card buffer lives for the lifetime of this list.
             return Some(unsafe { card.GetGPUVirtualAddress() });
         }
-        let (buffer, data) = self
+        let (buffer, data, last_budget) = self
             .budget
             .get_or_init(|| {
                 let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
+                Some((b, d as usize, std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0))))
             })
             .as_ref()?;
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
+            let bounds = crate::indirect::bounds();
             deferred.budget_zeroed = true;
+            deferred.budget_bounds = bounds;
             let at = *data;
+            let cur_budget = bounds.0;
+            let last_budget = std::sync::Arc::clone(last_budget);
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -14800,8 +14819,10 @@ impl HostList {
                 // Word 0: the budget the last run spent (with the card's
                 // copy, as the list's end copied it here).
                 let spent = u64::from(words.read_volatile());
+                let prev_budget = last_budget.swap(cur_budget, Ordering::AcqRel);
+                let check_budget = if prev_budget != 0 { prev_budget } else { cur_budget };
                 BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= u64::from(crate::indirect::budget()) {
+                if spent >= u64::from(check_budget) {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
@@ -14886,7 +14907,7 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            let Some(Some((mapped, _))) = self.budget.get() else {
+            let Some(Some((mapped, _, _))) = self.budget.get() else {
                 self.list.ResourceBarrier(&[transition(
                     card,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -16640,6 +16661,14 @@ impl Meter {
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
+        if full > 0 {
+            tracing::warn!(
+                full,
+                spent,
+                budget = crate::indirect::budget(),
+                "indirect: command list saturated its indirect work budget (later clamped records ran empty; raise LARP_INDIRECT_HEADROOM=1..3 if needed)"
+            );
+        }
         tracing::debug!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
