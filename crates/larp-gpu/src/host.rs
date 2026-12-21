@@ -2990,7 +2990,10 @@ impl ClockState {
 
     fn sent_at(&mut self, queue: usize, mark: ClockMark) {
         self.sent[queue] = mark;
-        if self.idle[queue].take().is_some() {
+        if let Some(since) = self.idle[queue].take() {
+            if queue == crate::queues::GRAPHICS {
+                crate::tickpace::card_stood(since.elapsed());
+            }
             if let Some((since, worked_then)) = self.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -3308,6 +3311,8 @@ fn card_clock_enabled() -> bool {
         })
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
+        // The wait before a game tick goes by how long the card stood.
+        || crate::tickpace::wants_clock()
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -16826,16 +16831,6 @@ impl Host {
         Ok(value)
     }
 
-    /// Lists are about to go to host queue `queue`: how much of what was sent
-    /// to it before the card has still to finish (`crate::tickpace`).
-    fn note_depth(&self, queue: usize) {
-        if queue == crate::queues::GRAPHICS {
-            // SAFETY: a plain query of a live host fence.
-            let done = unsafe { self.fences[queue].GetCompletedValue() };
-            crate::tickpace::sending(self.signalled[queue].load(Ordering::Acquire).saturating_sub(done));
-        }
-    }
-
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -16851,7 +16846,6 @@ impl Host {
         if !lists.is_empty() {
             crate::residency::gate(&self.queues[queue], Some(queue));
             crate::cardzones::sending(self, queue);
-            self.note_depth(queue);
             // SAFETY: closed lists and our queue (already gated by residency::gate above).
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -16891,7 +16885,6 @@ impl Host {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::residency::gate(&self.queues[queue], Some(queue));
                     crate::cardzones::sending(self, queue);
-                    self.note_depth(queue);
                     // SAFETY: closed lists and our queue (already gated by residency::gate above).
                     unsafe { self.queues[queue].ExecuteCommandLists(&lists[a..b]) };
                     marks.push(self.signal(submitted, queue)?);
