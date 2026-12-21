@@ -479,6 +479,8 @@ pub(crate) struct Guides {
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
+    /// The colour without values the denoiser's history must not take; `None`: the title's own.
+    pub color: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
@@ -619,8 +621,8 @@ pub(crate) fn gather(
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        // The hit distance, reactive mask and clean colour are made only where their input is.
+        let convert::Outputs { albedo, specular, normals, hit, reactive, color } = made;
         return Some(Guides {
             albedo,
             specular,
@@ -628,6 +630,7 @@ pub(crate) fn gather(
             roughness: None,
             hit,
             reactive,
+            color,
             specular_mv,
             packed: true,
             converted: true,
@@ -667,6 +670,7 @@ pub(crate) fn gather(
         roughness,
         hit,
         reactive: None,
+        color: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
