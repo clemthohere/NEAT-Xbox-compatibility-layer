@@ -984,6 +984,7 @@ mod sampler {
             WarpState::BlockedByFg => Some(("FG unsupported", Tone::Fixed)),
             WarpState::FieldRefused => Some(("field refused", Tone::Fixed)),
             WarpState::Stretched => Some(("off: stretched", Tone::Dim)),
+            WarpState::NoUiPlane => Some(("off: no UI plane", Tone::Dim)),
             WarpState::CalibratingMouse => Some(("calibrating mouse", Tone::Dim)),
             WarpState::Ready | WarpState::Active => None,
         };

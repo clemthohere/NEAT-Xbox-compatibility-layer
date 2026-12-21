@@ -183,6 +183,16 @@ pub(crate) fn on() -> bool {
     asked() > 0
 }
 
+// A request survives a failed swap-chain creation. Only the owner
+// published by activate can reserve space, at the SDK-clamped count.
+fn reserved_frames(state: Startup, requested: u32, offered: u32) -> u32 {
+    if state == Startup::Active { requested.min(offered).saturating_sub(1) } else { 0 }
+}
+
+pub(crate) fn reserved_generated_each() -> u32 {
+    reserved_frames(startup(), asked(), most())
+}
+
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`begin`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
@@ -771,9 +781,9 @@ fn submitting(api: &Api, r: &mut Running) {
     }
 }
 
-/// Right after the present: it ends, what it showed is read (`None`: nothing known of it), and the next frame
+/// Right after the present: it ends, what it showed is read (known only with [`SUCCESS`]), and the next frame
 /// begins on the presenting thread ([`begin`]).
-fn presented(api: &Api, r: &mut Running) -> Option<PresentStatus> {
+fn presented(api: &Api, r: &mut Running) -> (i32, PresentStatus) {
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
     let status_code = unsafe {
@@ -781,12 +791,11 @@ fn presented(api: &Api, r: &mut Running) -> Option<PresentStatus> {
         (api.last_status)(r.fg, &mut status)
     };
     r.id = r.id.wrapping_add(1);
-    let known = status_code == SUCCESS;
-    if known {
+    if status_code == SUCCESS {
         r.meter.presented(status.frames_presented);
     }
     begin(api, r);
-    known.then_some(status)
+    (status_code, status)
 }
 
 /// Right before the present: the submission ends, the swap chain is told the frame's id, the present starts.
@@ -821,12 +830,27 @@ pub(crate) fn before_present() {
     presenting(api, r);
 }
 
+// F9 and the advisor need the latest multiplier, not the last successful
+// one. A plain present can leave the proxy enabled for the following frame.
+// Return true only for the first generated present, for the one-time log.
+fn record_present(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, code: i32, status: &PresentStatus) -> bool {
+    let each = if enabled && code == SUCCESS && status.frame_gen_result >= 0 && status.frames_presented > 1 {
+        status.frames_presented
+    } else {
+        0
+    };
+    shown.store(each, Relaxed);
+    each > 1 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
+}
+
 /// Right after the present call: what the present showed; the next frame begins ([`begin`]).
 pub(crate) fn after_present() {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    let Some(status) = presented(api, r) else {
+    let (code, status) = presented(api, r);
+    let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, code, &status);
+    if code != SUCCESS {
         crate::dlssfg::OBSERVED.clear();
         return;
     };
@@ -842,17 +866,40 @@ pub(crate) fn after_present() {
     }
     // One picture (a failed or plain present) clears it.
     crate::dlssfg::OBSERVED.shown(crate::dlssfg::Backend::Xess, if r.enabled { status.frames_presented } else { 0 });
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
-        }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+    if first_generated {
+        tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_multiplier_clears_on_plain_disabled_and_failed_presents_then_recovers() {
+        for (enabled, code, result, frames) in [
+            (true, SUCCESS, 0, 1),
+            (true, SUCCESS, 0, 0),
+            (true, -1, 0, 2),
+            (true, SUCCESS, -1, 2),
+            (false, SUCCESS, 0, 2),
+        ] {
+            let shown = AtomicU32::new(0);
+            let generated = AtomicU64::new(0);
+            let first = PresentStatus { frames_presented: 2, ..Default::default() };
+            assert!(record_present(&shown, &generated, true, SUCCESS, &first));
+            assert_eq!(shown.load(Relaxed), 2);
+            assert_eq!(generated.load(Relaxed), 1);
+            let next = PresentStatus { frames_presented: frames, frame_gen_result: result, ..Default::default() };
+            assert!(!record_present(&shown, &generated, enabled, code, &next));
+            assert_eq!(shown.load(Relaxed), 0);
+            assert_eq!(generated.load(Relaxed), 1);
+            let resumed = PresentStatus { frames_presented: 4, ..Default::default() };
+            assert!(!record_present(&shown, &generated, true, SUCCESS, &resumed));
+            assert_eq!(shown.load(Relaxed), 4);
+            assert_eq!(generated.load(Relaxed), 4);
+        }
+    }
 
     #[test]
     fn startup_is_terminal_and_sleep_is_once_per_id_even_on_failure() {
@@ -865,6 +912,24 @@ mod tests {
             assert!(claim_begin(&mut begun, id));
             assert!(!claim_begin(&mut begun, id));
         }
+    }
+
+    #[test]
+    fn failed_swap_chain_releases_headroom_even_with_a_saved_request() {
+        let state = AtomicU8::new(Startup::Pending as u8);
+        let most = AtomicU32::new(4);
+        let shown = AtomicU32::new(3);
+        let mut owner = None;
+        assert_eq!(reserved_frames(Startup::Pending, 4, 4), 0);
+        let chain = activate::<(), ()>(4, &state, &most, &shown, &mut owner, || Err("refused".into()));
+        assert!(chain.is_none() && owner.is_none());
+        let phase = phase(true, state.load(Acquire));
+        assert_eq!(phase, Startup::PlainFallback);
+        assert_eq!(reserved_frames(phase, 4, most.load(Relaxed)), 0);
+        assert_eq!(reserved_frames(phase, 4, 4), 0);
+        assert_eq!(reserved_frames(Startup::Disabled, 4, 4), 0);
+        assert_eq!(reserved_frames(Startup::Active, 4, 2), 1);
+        assert_eq!(reserved_frames(Startup::Active, 3, 4), 2);
     }
 
     #[test]
@@ -994,7 +1059,8 @@ mod tests {
         presenting(&api, &r);
         assert_eq!(calls(), [Marker(0, XELL_RENDERSUBMIT_END), PresentId(0), Marker(0, XELL_PRESENT_START)]);
         // After the present the next frame begins at once, its simulation timed from here (not from its tagging).
-        assert_eq!(presented(&api, &mut r).map(|s| s.frames_presented), Some(2));
+        let (code, status) = presented(&api, &mut r);
+        assert_eq!((code, status.frames_presented), (SUCCESS, 2));
         assert_eq!(calls(), [Marker(0, XELL_PRESENT_END), Status, Sleep(1), Marker(1, XELL_SIMULATION_START)]);
         // Its tagging neither waits nor starts it again.
         submitting(&api, &mut r);

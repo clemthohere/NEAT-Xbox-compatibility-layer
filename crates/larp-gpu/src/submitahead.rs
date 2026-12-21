@@ -108,11 +108,6 @@ pub(crate) fn send_as_prepared() -> bool {
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
-    /// A title submission (to the queue at this address) whose lists' calls
-    /// are written down: closed, and waited for here until translated
-    /// ([`crate::queue::run_written`]).
-    #[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
-    Written(usize, crate::list::ThinClosed),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
 }
@@ -231,31 +226,6 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
-/// Enqueues a title submission to the queue at `queue` whose lists are
-/// closed and may still be translating (taken starting at `began`).
-#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
-pub(crate) fn push_written(queue: usize, closed: crate::list::ThinClosed, began: Instant) {
-    add(CALLS, 1);
-    add(LISTS, closed.lists() as u64);
-    push(Work::Written(queue, closed));
-    add(TAKE_US, began.elapsed().as_micros() as u64);
-}
-
-/// Whether submissions whose lists' calls are written down wait for their
-/// translation here rather than on the title's thread: unless
-/// `LARP_SUBMIT_AHEAD_WAIT=title` (to compare).
-#[cfg_attr(feature = "diagnostics", allow(dead_code))] // the written path is off in diagnostics builds
-pub(crate) fn waits_for_translation() -> bool {
-    static HERE: OnceLock<bool> = OnceLock::new();
-    *HERE.get_or_init(|| {
-        let here = std::env::var("LARP_SUBMIT_AHEAD_WAIT").map_or(true, |v| !v.trim().eq_ignore_ascii_case("title"));
-        if on() {
-            tracing::info!(here, "submit ahead: deferred lists' translation waited for on larp-submit-ahead (LARP_SUBMIT_AHEAD_WAIT=title: on the title's thread)");
-        }
-        here
-    })
-}
-
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
@@ -289,7 +259,6 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
-        Work::Written(queue, closed) => crate::queue::run_written(queue, closed),
         Work::Call(call) => call(),
     }
 }

@@ -84,6 +84,8 @@ enum ControlRow {
     VehicleAutoCenter,
     NativeActions,
     WheelWeaponSwitch,
+    AircraftBumperYaw,
+    AircraftTenkeyless,
     AutoPadLayout,
     PromptStyle,
     Bind(usize),
@@ -100,6 +102,8 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::VehicleAutoCenter,
         ControlRow::NativeActions,
         ControlRow::WheelWeaponSwitch,
+        ControlRow::AircraftBumperYaw,
+        ControlRow::AircraftTenkeyless,
         ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
     ];
@@ -175,7 +179,7 @@ fn picture_page(key: &str) -> usize {
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
+        | "panel_scale" | "panel_key" | "perf_alerts" => HDR_FX_PAGE,
         _ => PICTURE_PAGE,
     }
 }
@@ -322,6 +326,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                     ),
                     Err(e) => format!("Cleared {}, could not save ({e}).", meta.label),
                 });
+            } else if crate::modules::gameinput::is_perf_key(vk) {
+                s.menu.note = Some(format!("{} is used by the performance overlay.", mnk::vk_name(vk)));
             } else {
                 let name = mnk::vk_name(vk);
                 s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
@@ -415,6 +421,8 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
         | ControlRow::AutoPadLayout
+        | ControlRow::AircraftBumperYaw
+        | ControlRow::AircraftTenkeyless
         | ControlRow::WheelWeaponSwitch => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
@@ -440,6 +448,8 @@ fn control_current_idx(row: ControlRow) -> usize {
         },
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
+        ControlRow::AircraftBumperYaw => usize::from(mnk::aircraft_bumper_yaw_enabled()),
+        ControlRow::AircraftTenkeyless => usize::from(mnk::aircraft_tenkeyless_enabled()),
         ControlRow::AutoPadLayout => usize::from(mnk::auto_pad_layout_enabled()),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
             .iter()
@@ -461,6 +471,8 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
         | ControlRow::AutoPadLayout
+        | ControlRow::AircraftBumperYaw
+        | ControlRow::AircraftTenkeyless
         | ControlRow::WheelWeaponSwitch => {
             if idx != 0 { "on" } else { "off" }.to_owned()
         }
@@ -542,6 +554,18 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                     if on { "on" } else { "off" },
                     file_label(&p)
                 )
+            })
+        }
+        ControlRow::AircraftBumperYaw => {
+            let on = idx != 0;
+            mnk::set_aircraft_bumper_yaw_enabled(on).map(|p| {
+                format!("AircraftBumperYaw -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::AircraftTenkeyless => {
+            let on = idx != 0;
+            mnk::set_aircraft_tenkeyless_enabled(on).map(|p| {
+                format!("AircraftTenkeyless -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
             })
         }
         ControlRow::AutoPadLayout => {
@@ -726,6 +750,11 @@ fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
+            // An `off` of the title's TAA is written anew for the upscaler
+            // that is on now: one of ours needs the jitter it stands for.
+            if def.target == Target::Upscaler && s.live && super::queue_taa_for_switch(&mut s.opts) {
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            }
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
         }
@@ -740,7 +769,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        s.opts[o].text(to)
     );
 }
 
@@ -863,6 +892,18 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
             "now",
             "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+        ),
+        ControlRow::AircraftBumperYaw => (
+            "Aircraft bumper yaw",
+            if mnk::aircraft_bumper_yaw_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Flight on the pad: LB/RB (L1/R1) yaw, hold X (Square) for the weapon wheel, A (Cross) fires.",
+        ),
+        ControlRow::AircraftTenkeyless => (
+            "Aircraft tenkeyless",
+            if mnk::aircraft_tenkeyless_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "With Aircraft bumper yaw on: the keyboard's look keys pitch and roll (I/K and J/L by default).",
         ),
         ControlRow::AutoPadLayout => (
             "Automatic controller layout",
@@ -1290,6 +1331,16 @@ mod tests {
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 0), "off");
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 1), "on");
         assert!(!mnk::CONTROLS.iter().any(|m| m.key == "AutoPadLayout"));
+    }
+
+    #[test]
+    fn every_control_row_has_room_for_its_text() {
+        for row in control_rows() {
+            let (label, _, _, about) = control_row_view(row);
+            assert!(label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{label}");
+            assert!(wrap(about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS, "{label}: {about}");
+        }
+        assert_eq!(control_rows().len(), 12 + mnk::CONTROLS.len() + 1);
     }
 
     #[test]

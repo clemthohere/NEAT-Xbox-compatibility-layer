@@ -714,10 +714,15 @@ fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
         [path] if path.is_dir() => Some(path),
         _ => cfg.game_dir.as_ref(),
     };
-    let manifest = dir
-        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+    let mut title = dir
+        .map(|dir| {
+            crate::run::load_title(dir, || {
+                let exe = std::fs::File::open(dir.join("game_scarlett_master.exe")).ok()?;
+                let hash = blake3::Hasher::new().update_reader(exe).ok()?.finalize();
+                larp_game::identify(&hash.to_hex())
+            })
+        })
         .unwrap_or_default();
-    let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
     title.storage = cfg.data_dir.join(format!("{:08X}/storage", title.id));
     title.settings_file()
 }
@@ -951,7 +956,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {
         canaries?;
-        println!("prepared     0/0 shaders (no shader containers found)");
+        let summary = "prepared     0/0 shaders (no shader containers found)";
+        tracing::info!("{summary}");
+        println!("{summary}");
         if let Some(launch) = evidence {
             check_cache_writes(failures)?;
             launch.finish_full(0, 0, failures)?;
@@ -960,22 +967,28 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let s = stats.into_inner().unwrap();
     if s.deferred_after_crash != 0 {
-        eprintln!(
+        let message = format!(
             "Shader preparation: {} pipeline checks deferred after an interrupted run. These may compile during play.",
             s.deferred_after_crash,
         );
+        tracing::warn!("{message}");
+        eprintln!("{message}");
     }
     if s.unsupported_mesh != 0 {
-        eprintln!(
+        let message = format!(
             "Shader preparation: {} mesh pipeline checks unsupported on this device.",
             s.unsupported_mesh,
         );
+        tracing::warn!("{message}");
+        eprintln!("{message}");
     }
     if s.failed_pipelines != 0 {
-        eprintln!(
+        let message = format!(
             "Shader preparation: {} pipeline checks failed. These pipelines may need to compile during play.",
             s.failed_pipelines,
         );
+        tracing::warn!("{message}");
+        eprintln!("{message}");
     }
     if pipelines {
         println!(
@@ -995,12 +1008,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.pipeline_time.as_millis(),
         history.as_millis(),
     );
-    println!(
+    let summary = format!(
         "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
         s.done - s.skipped,
         s.pipelines,
         s.skipped,
     );
+    tracing::info!("{summary}");
+    println!("{summary}");
     for line in s.skipped_reasons.lines() {
         println!("{line}");
     }
@@ -1659,6 +1674,10 @@ mod tests {
         assert_eq!(settings_path(&cfg, std::slice::from_ref(&dir)), expected);
         assert_eq!(settings_path(&cfg, &[dir.join("archive.rpf")]), expected);
         std::fs::remove_file(manifest)?;
+        let fallback = dir.join("MicrosoftGame.Config.txt");
+        std::fs::write(&fallback, "<Game><TitleId>00ab4321</TitleId></Game>")?;
+        assert_eq!(settings_path(&cfg, &[]), expected);
+        std::fs::remove_file(fallback)?;
         assert_eq!(settings_path(&cfg, &[]), cfg.data_dir.join("00000000/settings.ini"));
         assert!(!cfg.data_dir.exists());
         std::fs::remove_dir(dir)
