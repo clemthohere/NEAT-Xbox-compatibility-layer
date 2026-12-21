@@ -697,6 +697,8 @@ struct Lanes {
     clock: [u64; 4],
     now: u64,
     lane_now: [u64; 4],
+    /// First possible submission sequence after each class last drained.
+    drained_before: [u64; 4],
     /// Only primary jobs count toward urgent-read contention.
     primary_workers: usize,
     busy_primaries: usize,
@@ -712,7 +714,9 @@ struct Lanes {
 struct Lane {
     class: usize,
     capacity: usize,
-    /// Bytes started, for round robin among the lanes of a class.
+    /// Sequence of the last read started in this lane.
+    last_start: u64,
+    /// Virtual bytes for round robin among the lanes of a class.
     clock: u64,
     /// Later reads admitted while the front read could not fit.
     bypasses: usize,
@@ -891,6 +895,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 clock: [0; 4],
                 now: 0,
                 lane_now: [0; 4],
+                drained_before: [0; 4],
                 primary_workers: 0,
                 busy_primaries: 0,
                 burst_threshold: None,
@@ -1397,6 +1402,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
         lane.clock += size;
+        lane.last_start = seq;
         // No other lane can change under the scheduler lock. The queue
         // depth before this pop is exactly one above the published depth.
         let (remaining, stream_yield) = self.publish_pressure();
@@ -1435,25 +1441,35 @@ impl Lanes {
         self.publish_pressure();
     }
 
+    // A class with no waiting reads rejoins at the current virtual time.
+    // Record a new busy period only when its workers have finished too.
+    // Staging can be released before a read has actually finished.
+    fn resume_class(&mut self, class: usize) {
+        let mut running = false;
+        for lane in self.lanes.values().filter(|l| l.class == class) {
+            if !lane.reads.is_empty() {
+                return;
+            }
+            running |= !lane.running.is_empty();
+        }
+        self.clock[class] = self.clock[class].max(self.now);
+        if !running {
+            self.drained_before[class] = self.next_seq;
+        }
+    }
+
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
     fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return 0;
         };
-        // A class that had nothing waiting starts from now, not from the
-        // credit it left behind.
-        if !self
-            .lanes
-            .values()
-            .any(|l| l.class == class && !l.reads.is_empty())
-        {
-            self.clock[class] = self.clock[class].max(self.now);
-        }
+        self.resume_class(class);
         let Some(lane) = self.lanes.get_mut(&id) else {
             return 0;
         };
-        if lane.reads.is_empty() {
+        let empty = lane.reads.is_empty();
+        if empty {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let submitted = Submission {
@@ -1487,6 +1503,15 @@ impl Lanes {
         batch.limit = lane.room();
         lane.unsubmitted.unsubmitted_len.store(0, Ordering::Release);
         drop(batch);
+        // After a full drain, cap the prior charge at the new front's
+        // size. Otherwise a single large completed read can push a small
+        // one behind thousands of later reads of the same size.
+        if empty && lane.last_start < self.drained_before[class]
+            && let Some((_, request, ..)) = lane.reads.front()
+        {
+            let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+            lane.clock = lane.clock.min(self.lane_now[class].saturating_add(size));
+        }
         lane.flush();
         stats::depth(self.publish_pressure().0);
         pushed
@@ -1531,6 +1556,7 @@ impl Lane {
             // 4 priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3) (larpcity #4014).
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity,
+            last_start: 0,
             clock: 0,
             bypasses: 0,
             unsubmitted: Arc::new(Pending {
@@ -2817,6 +2843,7 @@ mod queue_tests {
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
+            drained_before: [0; 4],
             primary_workers: 2,
             busy_primaries: 0,
             burst_threshold: burst_threshold(2, 2, 12, false),
@@ -3592,6 +3619,70 @@ mod queue_tests {
         assert_eq!(pending.lock().unwrap().commands.len(), 1);
         assert!(scheduler.lock().start().is_none());
         scheduler.close_lane(1);
+    }
+
+    #[test]
+    fn a_drained_class_limits_the_old_charge_to_the_new_read_size() {
+        let mut lanes = test_lanes(STAGING);
+        for id in 0..3 {
+            lanes.lanes.insert(id, Lane::new(2, 16));
+        }
+        push_read(&mut lanes, 0, 1 << 20);
+        let large = lanes.start().unwrap();
+        lanes.finish(&large, Ok(()));
+        push_read(&mut lanes, 0, 4096);
+        for id in [1, 2, 1, 2] {
+            push_read(&mut lanes, id, 4096);
+        }
+        // Both other lanes get a turn before the returning lane, but
+        // neither can spend the full megabyte on 4 KiB reads first.
+        for id in [1, 2, 0, 1, 2] {
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, id);
+            lanes.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_large_returning_read_still_waits_its_turn() {
+        let mut lanes = test_lanes(STAGING);
+        for id in 0..2 {
+            lanes.lanes.insert(id, Lane::new(2, 8));
+        }
+        push_read(&mut lanes, 0, 1 << 20);
+        let job = lanes.start().unwrap();
+        lanes.finish(&job, Ok(()));
+        push_read(&mut lanes, 0, STAGING as u32);
+        push_read(&mut lanes, 1, 4096);
+        for id in [1, 0] {
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, id);
+            lanes.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_running_read_still_counts_even_after_releasing_staging() {
+        let mut lanes = test_lanes(STAGING);
+        for id in 0..2 {
+            lanes.lanes.insert(id, Lane::new(2, 16));
+        }
+        push_read(&mut lanes, 0, 1 << 20);
+        let mut large = lanes.start().unwrap();
+        lanes.release_staging(&mut large);
+        push_read(&mut lanes, 0, 4096);
+        push_read(&mut lanes, 1, 4096);
+        push_read(&mut lanes, 1, 4096);
+        let other = lanes.start().unwrap();
+        assert_eq!(other.lane, 1);
+        lanes.finish(&other, Ok(()));
+        lanes.finish(&large, Ok(()));
+        let second = lanes.start().unwrap();
+        assert_eq!(second.lane, 1);
+        lanes.finish(&second, Ok(()));
+        let tail = lanes.start().unwrap();
+        assert_eq!(tail.lane, 0);
+        lanes.finish(&tail, Ok(()));
     }
 
     #[test]
