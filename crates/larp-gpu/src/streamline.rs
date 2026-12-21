@@ -1139,6 +1139,17 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     result == 0
 }
 
+/// `DLSSGMode::eDynamic`: DLSS-G picks the count itself, up to the card's most.
+const DLSSG_DYNAMIC: u32 = 3;
+
+/// Whether `slDLSSGGetState` offers [`DLSSG_DYNAMIC`]: 0 not so far (it can say
+/// no until DLSS-G has started), 1 refused when given, 2 yes.
+static DYNAMIC: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn dynamic_offered() -> bool {
+    DYNAMIC.load(Relaxed) == 2
+}
+
 /// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
 /// frames generated.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
@@ -1168,8 +1179,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
-    if GIVEN.load(Relaxed) == key {
+    let mut mode = if on && crate::dlssfg::dynamic() { DLSSG_DYNAMIC } else { u32::from(on) };
+    if GIVEN.load(Relaxed) == 1 + mode * 8 + effective {
         return Some(effective);
     }
     let viewport = viewport();
@@ -1177,7 +1188,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     loop {
         let options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
-            mode: u32::from(on),
+            mode,
             num_frames_to_generate: try_count,
             flags: RETAIN_RESOURCES_WHEN_OFF,
             dynamic_res_width: 0,
@@ -1196,6 +1207,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             reserved15: 2,
             queue_parallelism_mode: 0,
             enable_user_interface_recomposition: 0,
+            // The display's refresh rate.
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
@@ -1209,9 +1221,18 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
+            GIVEN.store(1 + mode * 8 + try_count, Relaxed);
+            if mode == DLSSG_DYNAMIC {
+                tracing::info!("Streamline: DLSS-G picks how many frames it generates, for the display's refresh rate");
+            }
             tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
             return Some(try_count);
+        }
+        if mode == DLSSG_DYNAMIC {
+            DYNAMIC.store(1, Relaxed);
+            tracing::warn!(result, "Streamline: DLSS-G refused its dynamic mode; a fixed rate instead");
+            mode = 1;
+            continue;
         }
         if on && try_count > 1 {
             try_count -= 1;
@@ -1296,6 +1317,10 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
                     "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G active with reported state"
                 );
             }
+        }
+        if state.is_dynamic_mfg_supported != 0 {
+            // A refusal of the mode itself stands.
+            let _ = DYNAMIC.compare_exchange(0, 2, Relaxed, Relaxed);
         }
         let vsync_ok = state.is_vsync_support_available != 0;
         let encoded = if vsync_ok { 2 } else { 1 };

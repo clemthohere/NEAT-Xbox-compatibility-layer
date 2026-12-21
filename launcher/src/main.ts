@@ -280,7 +280,7 @@ function frameGenerationOptions(): SegmentedOption[] {
   const most = isIntelGpu() ? 4 : 2
   const reason = `Intel XeSS Frame Generation runs at up to ${most}× on this GPU.`
   return segmentedTitleControls.frame_generation.map(opt =>
-    parseInt(opt.value, 10) > most ? { ...opt, disabled: true, title: reason } : opt,
+    opt.value === 'auto' || parseInt(opt.value, 10) > most ? { ...opt, disabled: true, title: reason } : opt,
   )
 }
 
@@ -607,10 +607,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Clamp 3x to 6x down to 2x when switching to a generator that caps this GPU at 2x.
+  // Clamp 3x to 6x and auto down to 2x when switching to a generator that caps this GPU at 2x.
   if (key === 'frame_generator' && nextValue === 'xess' && !isIntelGpu()) {
     const fg = settingValue('frame_generation')
-    if (parseInt(String(fg), 10) > 2) {
+    if (fg === 'auto' || parseInt(String(fg), 10) > 2) {
       values.frame_generation = '2x'
       pendingSettingWrites.frame_generation = '2x'
     }

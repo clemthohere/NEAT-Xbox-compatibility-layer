@@ -103,6 +103,9 @@ use live::Refusal;
 const MOST_GENERATED: u32 = 5;
 /// The most with the MFG Unlocker or XeSS (a 4x rate).
 const MOST_ELSEWHERE: u32 = 3;
+/// What [`ask`] takes for a rate DLSS picks itself, frame by frame, to fill the display's
+/// refresh rate (Streamline's dynamic mode, RTX 50). 2x where there is none.
+pub const DYNAMIC: u32 = MOST_GENERATED + 1;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -267,9 +270,20 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
+/// [`DYNAMIC`] leaves the count to DLSS.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ASKED_DYNAMIC.store(count == DYNAMIC, Relaxed);
+    ASKED.store(if count == DYNAMIC { 1 } else { count.min(MOST_GENERATED) }, Relaxed);
     wanted().1
+}
+
+/// [`DYNAMIC`] was asked for, last.
+static ASKED_DYNAMIC: AtomicBool = AtomicBool::new(false);
+
+/// DLSS picks the rate itself: asked for, and Streamline has it on this card.
+/// [`generated_each`] is then 1 whatever is shown.
+pub(crate) fn dynamic() -> bool {
+    ASKED_DYNAMIC.load(Relaxed) && crate::streamline::dynamic_offered() && dlss_wanted()
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
@@ -351,7 +365,7 @@ pub fn status() -> String {
     let count = asked.min(most);
     let active = (running(), generated_each()) == (Some(generator), count);
     if generator == Generator::Dlss {
-        return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
+        return dlss_status(asked, most, dynamic(), active.then(|| SL_PRESENTS.load(Relaxed)));
     }
     let mut said = if active {
         format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
@@ -2335,17 +2349,17 @@ fn forget_streamline() {
 
 /// Counts are generated frames. Streamline's observations include the real
 /// frame too. None means the requested mode hasn't taken effect yet.
-fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
-    let configured = asked.min(most) + 1;
+fn dlss_status(asked: u32, most: u32, dynamic: bool, recent: Option<u64>) -> String {
+    let configured = if dynamic { format!("up to {}x", most + 1) } else { format!("{}x", asked.min(most) + 1) };
     let mut said = match recent {
         None => "DLSS: taken at the title's next present.".to_owned(),
-        Some(0) => format!("DLSS {configured}x configured, waiting for samples."),
+        Some(0) => format!("DLSS {configured} configured, waiting for samples."),
         Some(history) => {
             let counts = history.to_ne_bytes();
             let samples = counts.iter().filter(|&&n| n != 0).count();
             let shown: u32 = counts.into_iter().map(u32::from).sum();
             let average = f64::from(shown) / samples as f64;
-            format!("DLSS {configured}x configured, recent average {average:.1}x.")
+            format!("DLSS {configured} configured, recent average {average:.1}x.")
         }
     };
     if asked > most {
@@ -2735,7 +2749,8 @@ fn streamline_frame(
     let state = crate::streamline::dlssg_state();
     // This reading covers the preceding interval. Exclude transitions and
     // record it before F9 applies its post-rearm grace estimate.
-    note_streamline(active_count, continuous, state);
+    let dynamic = dynamic();
+    note_streamline(if dynamic { MOST_GENERATED } else { active_count }, continuous, state);
     let (status, presented) = if let Some((status, presented, most)) = state {
         let extra = observed_extra(presented);
         GENERATED[Generator::Dlss.index()].fetch_add(u64::from(extra), Relaxed);
@@ -2785,7 +2800,8 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
+    // In dynamic mode one frame a present can be DLSS's own choice.
+    if focus_regained || presented >= 2 || (dynamic && state.is_some()) {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
@@ -3355,26 +3371,27 @@ mod tests {
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
-        assert_eq!(dlss_status(3, 1, None), "DLSS: taken at the title's next present. 4x requested, cap 2x.");
+        assert_eq!(dlss_status(3, 1, false, None), "DLSS: taken at the title's next present. 4x requested, cap 2x.");
         let mut seen = 0;
-        assert!(dlss_status(1, 3, Some(seen)).contains("waiting for samples"));
+        assert!(dlss_status(1, 3, false, Some(seen)).contains("waiting for samples"));
         // A reported 1 stays 1 even during F9's five-present grace period.
         for _ in 0..5 {
             seen = recent_presents(seen, true, Some((0, 1, 1)));
         }
-        assert_eq!(dlss_status(1, 3, Some(seen)), "DLSS 2x configured, recent average 1.0x.");
+        assert_eq!(dlss_status(1, 3, false, Some(seen)), "DLSS 2x configured, recent average 1.0x.");
         assert_eq!(
-            dlss_status(3, 1, Some(seen)),
+            dlss_status(3, 1, false, Some(seen)),
             "DLSS 2x configured, recent average 1.0x. 4x requested, cap 2x."
         );
         for _ in 0..4 {
             seen = recent_presents(seen, true, Some((0, 2, 1)));
         }
-        assert!(dlss_status(1, 3, Some(seen)).ends_with("1.5x."));
+        assert!(dlss_status(1, 3, false, Some(seen)).ends_with("1.5x."));
         for _ in 0..4 {
             seen = recent_presents(seen, true, Some((0, 2, 1)));
         }
-        assert!(dlss_status(1, 3, Some(seen)).ends_with("2.0x."));
+        assert!(dlss_status(1, 3, false, Some(seen)).ends_with("2.0x."));
+        assert_eq!(dlss_status(1, 5, true, Some(seen)), "DLSS up to 6x configured, recent average 2.0x.");
     }
 
     #[test]
@@ -3390,7 +3407,7 @@ mod tests {
     #[test]
     fn dlss_status_discards_stale_and_unavailable_counts() {
         let prior = recent_presents(0, true, Some((0, 4, 3)));
-        assert!(dlss_status(3, 3, Some(prior)).ends_with("4.0x."));
+        assert!(dlss_status(3, 3, false, Some(prior)).ends_with("4.0x."));
         assert_eq!(recent_presents(prior, false, Some((0, 4, 3))), 0);
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);

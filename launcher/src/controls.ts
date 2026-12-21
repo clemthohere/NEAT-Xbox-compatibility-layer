@@ -609,6 +609,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '4x', label: '4×' },
     { value: '5x', label: '5×' },
     { value: '6x', label: '6×' },
+    { value: 'auto', label: 'Auto', title: 'DLSS picks the rate that fills your display’s refresh rate (RTX 50; 2× on other cards).' },
   ],
   frame_generator: [
     { value: 'dlss', label: 'DLSS', matches: ['default', 'dlss'] },
