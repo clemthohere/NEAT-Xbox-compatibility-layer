@@ -1669,6 +1669,23 @@ fn latency_line() {
          {:.1} at most; the card {:.0}% busy",
         l.frames, l.to_submit_ms, l.to_card_ms, l.to_present_ms, l.to_card_done_ms, l.longest_ms, l.busy
     );
+    if crate::tickpace::trace() {
+        let first = results.reports[0].simulation[0];
+        let at = |t: u64| t.wrapping_sub(first) as i64;
+        let each: Vec<_> = results
+            .reports
+            .iter()
+            .map(|r| {
+                [at(r.simulation[0]), at(r.simulation[1]), at(r.submit[0]), at(r.submit[1]), at(r.present[1]), at(r.gpu_start), at(r.gpu_end),
+                    i64::from(r.gpu_active_us), i64::from(r.gpu_frame_us)]
+            })
+            .collect();
+        tracing::info!(
+            given = LAST.load(Relaxed),
+            newest = results.reports[REPORTS - 1].frame,
+            "frame reports, us: tick, tick's end, first submission, last, present, card start, card end, card active, card frame: {each:?}"
+        );
+    }
 }
 
 /// The log's line of what was counted since the last, while the mode is on.

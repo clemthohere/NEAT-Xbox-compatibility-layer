@@ -135,6 +135,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REFLEX_PACE",
     "LARP_REFLEX_MARGIN_US",
     "LARP_REFLEX_PACE_MODE",
+    "LARP_REFLEX_RANK",
+    "LARP_REFLEX_TRACE",
     "LARP_THIN_TRACE_MS",
     "LARP_CAPTURE_UHD_TARGETS",
     "LARP_PSO_BIND_TRACE_US",
@@ -1300,7 +1302,7 @@ mod tests {
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
             "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
-            "LARP_REFLEX_PACE", "LARP_REFLEX_MARGIN_US", "LARP_REFLEX_PACE_MODE",
+            "LARP_REFLEX_PACE", "LARP_REFLEX_MARGIN_US", "LARP_REFLEX_PACE_MODE", "LARP_REFLEX_RANK", "LARP_REFLEX_TRACE",
             "LARP_RECORD_CORES",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));

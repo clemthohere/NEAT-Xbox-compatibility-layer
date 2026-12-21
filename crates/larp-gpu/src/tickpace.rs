@@ -52,6 +52,9 @@ struct HandOver {
     update_stood: i64,
     /// The render thread stood for the update thread.
     render_stood: i64,
+    /// The render thread stood for the card in the frame it has just
+    /// finished (the title's fence wait).
+    card_stood: i64,
 }
 
 impl HandOver {
@@ -83,11 +86,12 @@ impl Pace {
 
     /// The next tick's wait. None before a whole window: the title's first
     /// frames, and those after another pacer's, say nothing.
-    fn next(&mut self, margin: i64) -> i64 {
+    fn next(&mut self, margin: i64, rank: usize) -> i64 {
         self.given = if self.seen < WINDOW {
             0
         } else {
-            let room = self.room.iter().copied().min().unwrap_or(0);
+            let mut rooms = self.room;
+            let room = *rooms.select_nth_unstable(rank.min(WINDOW - 1)).1;
             (room - margin).min(self.given + RISE_US).clamp(0, MOST_US)
         };
         self.given
@@ -101,8 +105,11 @@ struct Sums {
     waited: i64,
     update_stood: i64,
     render_stood: i64,
+    card_stood: i64,
     /// Frames for which the render thread stood over a millisecond.
     starved: u32,
+    /// Every hand-over, for [`trace`].
+    each: Vec<HandOver>,
 }
 
 /// The hand-over under way.
@@ -114,6 +121,8 @@ struct Under {
     ready: Option<Instant>,
     /// The update thread's half, until the render thread's is known.
     half: Option<(i64, i64)>,
+    /// The render thread stood for the card since the last hand-over.
+    card: i64,
 }
 
 struct State {
@@ -124,8 +133,8 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     pace: Pace::new(),
-    under: Under { waited: None, ready: None, half: None },
-    sums: Sums { frames: 0, waited: 0, update_stood: 0, render_stood: 0, starved: 0 },
+    under: Under { waited: None, ready: None, half: None, card: 0 },
+    sums: Sums { frames: 0, waited: 0, update_stood: 0, render_stood: 0, card_stood: 0, starved: 0, each: Vec::new() },
 });
 
 fn state() -> MutexGuard<'static, State> {
@@ -159,15 +168,19 @@ impl State {
 
     /// The render thread has stood for `stood` and begins the frame.
     fn render_begins(&mut self, stood: i64) {
+        let card_stood = std::mem::take(&mut self.under.card);
         let Some((waited, update_stood)) = self.under.half.take() else { return };
-        let h = HandOver { waited, update_stood, render_stood: stood };
+        let h = HandOver { waited, update_stood, render_stood: stood, card_stood };
         self.pace.note(h);
         self.sums.frames += 1;
         self.sums.waited += waited;
         self.sums.update_stood += update_stood;
         self.sums.render_stood += stood;
+        self.sums.card_stood += card_stood;
         self.sums.starved += u32::from(stood > 1_000);
-        tracing::debug!(waited, update_stood, render_stood = stood, "hand-over, us");
+        if trace() {
+            self.sums.each.push(h);
+        }
     }
 }
 
@@ -226,6 +239,19 @@ fn margin() -> i64 {
     })
 }
 
+/// `LARP_REFLEX_RANK`: which of the window's rooms the wait goes by, from
+/// the shortest (0).
+fn rank() -> usize {
+    static RANK: OnceLock<usize> = OnceLock::new();
+    *RANK.get_or_init(|| std::env::var("LARP_REFLEX_RANK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `LARP_REFLEX_TRACE=1`: every hand-over in the log's line.
+pub(crate) fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_REFLEX_TRACE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `LARP_REFLEX_PACE_MODE=on`: the driver keeps its low latency mode beside
 /// the title's timing.
 pub(crate) fn keeps_mode() -> bool {
@@ -242,7 +268,7 @@ pub(crate) fn by_title() -> bool {
 /// after it.
 pub(crate) fn wait() {
     static SPIN_US: AtomicU64 = AtomicU64::new(500);
-    let give = if by() == By::Title { state().pace.next(margin()) } else { 0 };
+    let give = if by() == By::Title { state().pace.next(margin(), rank()) } else { 0 };
     let before = Instant::now();
     if give > 0 {
         let _zone = larp_tracy::zone!("Reflex: the wait before the game tick, by the title's threads");
@@ -274,8 +300,28 @@ pub(crate) fn met() {
     }
 }
 
+thread_local! {
+    /// This is the title's render thread.
+    static RENDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The title's fence wait stands for the card from the call to the end of
+/// what this returns; counted on the render thread alone.
+pub fn card_awaited() -> impl Drop {
+    struct Stood(Option<Instant>);
+    impl Drop for Stood {
+        fn drop(&mut self) {
+            if let Some(before) = self.0 {
+                state().under.card += us(before.elapsed());
+            }
+        }
+    }
+    Stood(RENDERS.get().then(Instant::now))
+}
+
 /// Runs the title's `await_update` on the render thread, timed.
 pub fn awaiting<R>(wait: impl FnOnce() -> R) -> R {
+    RENDERS.set(true);
     let before = Instant::now();
     let r = wait();
     let stood = us(before.elapsed());
@@ -294,13 +340,18 @@ pub(crate) fn line() {
         by = ?if by_title() { by() } else { By::Driver },
         margin_us = margin(),
         "game ticks since the last line: {} hand-overs; {:.2} ms waited before a tick; then the update thread stood {:.2} ms for \
-         the render thread, and the render thread {:.2} ms for the update thread (over 1 ms in {})",
+         the render thread, and the render thread {:.2} ms for the update thread (over 1 ms in {}) and {:.2} ms for the card",
         sums.frames,
         ms(sums.waited),
         ms(sums.update_stood),
         ms(sums.render_stood),
         sums.starved,
+        ms(sums.card_stood),
     );
+    if trace() {
+        let each: Vec<_> = sums.each.iter().map(|h| [h.waited, h.update_stood, h.render_stood, h.card_stood]).collect();
+        tracing::info!("hand-overs, us waited, update stood, render stood, card stood: {each:?}");
+    }
 }
 
 #[cfg(test)]
@@ -316,11 +367,11 @@ mod tests {
         let (mut update, mut done) = (0i64, 0i64);
         let (mut met_half, mut age) = (0, 0);
         for i in 0..ticks {
-            let waited = if paced { pace.next(MARGIN_US) } else { 0 };
+            let waited = if paced { pace.next(MARGIN_US, 0) } else { 0 };
             let began = update + waited;
             let ready = began + tick(i);
             let met = ready.max(done);
-            pace.note(HandOver { waited, update_stood: met - ready, render_stood: met - done });
+            pace.note(HandOver { waited, update_stood: met - ready, render_stood: met - done, card_stood: 0 });
             if i == ticks / 2 {
                 met_half = met;
             }
@@ -365,9 +416,9 @@ mod tests {
     fn a_title_limited_by_its_tick_gets_no_wait() {
         let mut pace = Pace::new();
         for _ in 0..100 {
-            let waited = pace.next(MARGIN_US);
+            let waited = pace.next(MARGIN_US, 0);
             assert_eq!(waited, 0);
-            pace.note(HandOver { waited, update_stood: 0, render_stood: 4_000 });
+            pace.note(HandOver { waited, render_stood: 4_000, ..HandOver::default() });
         }
     }
 
@@ -375,8 +426,9 @@ mod tests {
     fn the_wait_goes_at_once_when_the_room_does_and_comes_back_slowly() {
         let mut pace = Pace::new();
         let steady = |pace: &mut Pace, room: i64| {
-            let waited = pace.next(MARGIN_US);
-            pace.note(HandOver { waited, update_stood: (room - waited).max(0), render_stood: (waited - room).max(0) });
+            let waited = pace.next(MARGIN_US, 0);
+            let (update_stood, render_stood) = ((room - waited).max(0), (waited - room).max(0));
+            pace.note(HandOver { waited, update_stood, render_stood, card_stood: 0 });
             waited
         };
         for _ in 0..60 {
