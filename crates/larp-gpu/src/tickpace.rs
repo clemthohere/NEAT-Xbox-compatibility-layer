@@ -317,13 +317,6 @@ pub(crate) fn trace() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_REFLEX_TRACE").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `LARP_REFLEX_PACE_MODE=on`: the driver keeps its low latency mode beside
-/// the title's timing.
-pub(crate) fn keeps_mode() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_REFLEX_PACE_MODE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("on")))
-}
-
 /// Whether the wait before a tick is this module's and not the driver's.
 pub(crate) fn by_title() -> bool {
     PLACED.load(Relaxed) == SYNC | AWAIT && by() != By::Driver

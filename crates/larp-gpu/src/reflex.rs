@@ -281,7 +281,11 @@ pub fn status() -> String {
     let (wanted, paused) = effective_now();
     if paused {
         return if WANTED.load(Relaxed) != Mode::Off as u8 {
-            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+            if title_paces() {
+                "NEAT times the wait before each game tick (NVIDIA's is paused: XeSS frame generation uses Intel XeLL).".to_owned()
+            } else {
+                "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+            }
         } else {
             String::new()
         };
@@ -1162,7 +1166,7 @@ fn api() -> Option<Backend> {
     let streamline = crate::streamline::active();
     let limit = if streamline { limit_now(wanted) } else { 0 };
     let markers = streamline && crate::streamline::markers_to_optimize_now();
-    let quiet = streamline && title_paces() && !crate::tickpace::keeps_mode();
+    let quiet = streamline && title_paces();
     if GIVEN.load(Relaxed) != wanted
         || GIVEN_LIMIT.load(Relaxed) != limit
         || GIVEN_MARKERS.load(Relaxed) != markers

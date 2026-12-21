@@ -3501,7 +3501,12 @@ pub fn set_background_cores(mask: u64, apart: bool) {
 }
 
 pub(crate) fn layer_cores_apart() -> bool {
-    LAYER_CORES.load(Ordering::Relaxed) != 0
+    layer_cores() != 0
+}
+
+/// How many processors the layer has apart from the title's; 0: none.
+pub(crate) fn layer_cores() -> usize {
+    LAYER_CORES.load(Ordering::Relaxed).count_ones() as usize
 }
 
 /// Binds the "D3D Background Thread"s to `mask` as they appear, checked

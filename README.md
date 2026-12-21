@@ -158,6 +158,9 @@ All NEAT A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 
 | `LARP_SUBMIT_AHEAD` | `0` prepares submissions inline on the game's thread | On |
 | `LARP_SUBMIT_AHEAD_WAIT` | `title` waits for deferred-list translation on the game's thread | On `larp-submit-ahead` |
 | `LARP_REFLEX_PACE` | With Reflex on: `title` times the wait before each game tick from the game's own threads, `driver` uses NVIDIA's sleep | `title` (NVIDIA's sleep with DLSS or FSR frame generation) |
+| `LARP_REFLEX_LEAD` | `0` times that wait from the game's threads alone, without waiting longer while the graphics card has work queued | On |
+| `LARP_DEFER_LISTS` | `1` lets the game's recording threads only write commands down, and NEAT's threads translate them; `0` translates on the game's threads; `auto` tries both while playing | On where `LARP_CORES=split` gives NEAT cores of its own, else off |
+| `LARP_THIN_THREADS` | Threads that translate those commands | NEAT's own processors less two, else by CPU size (2 to 8) |
 | `LARP_HEAP_DIRECT` | `0` forces copy-queue graphics heap uploads | On where GPU upload heaps are supported |
 | `LARP_DISTRICT_LOGOS` | `1` shows district entry banners on every district change (also in launcher **Settings → Game & Paths**) | Off (CLI) / On (launcher default) |
 | `LARP_RAIN_FIX` | `1` remaps stuck wet-weather presets to working rain in free roam (also live in F10 & launcher) | Off |

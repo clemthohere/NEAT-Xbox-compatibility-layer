@@ -1,4 +1,4 @@
-//! List calls that only write down their arguments (`LARP_DEFER_LISTS=1`);
+//! List calls that only write down their arguments (`LARP_DEFER_LISTS`);
 //! what they mean is worked out by threads of ours, beside the title's.
 //!
 //! Why: the title's render workers spend most of their time inside our
@@ -67,19 +67,26 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (opt-in `LARP_DEFER_LISTS=1`, with a
-/// host device).
+/// Whether list calls are only written down (`LARP_DEFER_LISTS`, with a host
+/// device). Unset: where the layer's threads have processors of their own
+/// ([`crate::host::layer_cores`]), so that translating the lists takes
+/// nothing from the title's.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default OFF, as in Tequila 0.5 (7c561cc; its warm-cache A/B on a 5800X3D +
-        // RTX 4070: 29.8 to 11.9 hitches/min, CPU prep 9.34 to 7.47 ms, average FPS
-        // 25.85 to 26.00). Here, RTX 5080 Laptop + Ryzen 9 8940HX, scripted route,
-        // two perf runs each (2026-12-21): 29.15 to 29.72 FPS, CPU prep 5.3 to
-        // 4.2 ms, no thin_wait hitches. Opt in with `LARP_DEFER_LISTS=1`/`on`, or `auto`.
-        let enabled = matches!(asked.as_deref(), Some("1" | "on" | "true" | "yes" | "auto"));
+        // One core complex: off, as in Tequila 0.5 (7c561cc; its warm-cache A/B on a
+        // 5800X3D + RTX 4070: 29.8 to 11.9 hitches/min, CPU prep 9.34 to 7.47 ms,
+        // average FPS 25.85 to 26.00). Opt in with `LARP_DEFER_LISTS=1`/`on`, or `auto`.
+        // Two (Ryzen 9 8940HX, RTX 5080 Laptop, scripted route, 2026-12-22): the title's
+        // render thread takes 18 ms a frame in place of 22. The driver's Reflex sleep
+        // waited that away (30.5 to 32.1 FPS either way); with the wait before a tick
+        // timed from the title's threads ([`crate::tickpace`]) 33.6 became 34.7 FPS.
+        let enabled = match asked.as_deref() {
+            Some(asked) => matches!(asked, "1" | "on" | "true" | "yes" | "auto"),
+            None => crate::host::layer_cores() != 0,
+        };
         if !enabled {
             return false;
         }
@@ -3143,6 +3150,10 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
+        // Processors of the layer's own: all but the two its other frame
+        // threads keep busy.
+        let own = if fast_cores_enabled() { crate::host::layer_cores().saturating_sub(2) } else { 0 };
+        let explicit = explicit.filter(|&n: &usize| n != 0).or((own != 0).then_some(own));
         threads_for(translator_logical(), STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
     })
 }
