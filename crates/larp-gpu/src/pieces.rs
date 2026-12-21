@@ -612,35 +612,42 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut spaces = self.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?)));
-        let found = if fullest_first() {
-            pick_place(spaces, n, crate::host::now_ms())
+        let mut spaces = self.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?, b.sparse.is_some())));
+        let now = fullest_first().then(crate::host::now_ms);
+        let found = if let Some(now) = now {
+            pick_place(spaces, n, now)
         } else {
-            spaces.find_map(|(slot, s)| {
+            spaces.find_map(|(slot, s, _)| {
                 let (&first, _) = s.free.iter().find(|&(_, &len)| len >= n)?;
                 Some((slot, first))
             })
         };
-        let (slot, first) = match found {
+        let preferred = match found {
             Some(found) => found,
             None => (self.new_buffer(1, LARGE, true)?, 0),
         };
-        let offset = u64::from(first) * UNIT;
-        let b = self.buffers.get_mut(&slot)?;
-        let space = b.space.as_mut()?;
-        space.take(first, n);
-        let span = match &b.sparse {
-            Some(sparse) => match sparse.span(offset, len) {
-                Some(span) => Some(span),
-                None => {
-                    space.release(first, n, 0);
-                    add(NO_BUFFER, 1);
-                    return None;
-                }
-            },
-            None => None,
+        // STATE protects these free runs. Only take the winning range once
+        // its backing is secured, so a refusal leaves both choices intact.
+        let original = |state: &Self| {
+            let now = now?;
+            found?;
+            let spaces = state.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?, false)));
+            pick_place(spaces, n, now)
         };
-        Some((slot, offset, span))
+        let backed = back_place(self, preferred, original, |state, slot, first| {
+            let b = state.buffers.get_mut(&slot)?;
+            let span = match &b.sparse {
+                Some(sparse) => Some(sparse.span(u64::from(first) * UNIT, len)?),
+                None => None,
+            };
+            b.space.as_mut()?.take(first, n);
+            Some(span)
+        });
+        let Some((slot, first, span)) = backed else {
+            add(NO_BUFFER, 1);
+            return None;
+        };
+        Some((slot, u64::from(first) * UNIT, span))
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -788,13 +795,15 @@ fn first_fit_in_chunk(free: &BTreeMap<u32, u32>, (start, end): (u32, u32), n: u3
 /// Search across all slots before falling back to the next tier. Keep the
 /// lowest slot and address on ties. Only take the winning range in room().
 fn pick_place<'a>(
-    spaces: impl Iterator<Item = (u32, &'a Space)> + Clone,
+    spaces: impl Iterator<Item = (u32, &'a Space, bool)> + Clone,
     n: u32,
     now_ms: u64,
 ) -> Option<(u32, u32)> {
     // 1. Pack the fullest occupied chunk with a contiguous fit.
     let mut best: Option<(u32, u32, u32)> = None;
-    for (slot, s) in spaces.clone() {
+    let mut all_sparse = true;
+    for (slot, s, sparse) in spaces.clone() {
+        all_sparse &= sparse;
         if n > s.chunk_units {
             continue;
         }
@@ -814,7 +823,7 @@ fn pick_place<'a>(
     // 2. Straddle two occupied chunks, maximizing the less occupied side.
     // A free run spanning more than one boundary has an empty middle
     // chunk. With no intra-chunk fit, a qualifying run must straddle.
-    for (slot, s) in spaces.clone() {
+    for (slot, s, _) in spaces.clone() {
         if n > s.chunk_units {
             continue;
         }
@@ -839,7 +848,7 @@ fn pick_place<'a>(
     // 3. A wholly free chunk is one contiguous fit. Prefer the most
     // recently emptied chunk while it is likely to still be mapped.
     let mut empty: Option<(u64, u32, u32)> = None;
-    for (slot, s) in spaces.clone() {
+    for (slot, s, _) in spaces.clone() {
         if n > s.chunk_units {
             continue;
         }
@@ -859,20 +868,27 @@ fn pick_place<'a>(
     }
 
     // 4. For a large or fragmented request minimize new chunks, then total
-    // chunks touched. Check the run start and the first aligned alternative.
+    // chunks touched. Only the ends of a free run can share occupied
+    // chunks. Try its head, the earliest aligned fit and the last aligned
+    // fit, which can reach the far end without spanning an extra chunk.
+    // Keep the old placements if whole buffers are in use: spreading
+    // holes there can cost a full buffer and saves no tile allocations.
     let mut multi: Option<((usize, usize), u32, u32)> = None;
-    for (slot, s) in spaces {
+    for (slot, s, _) in spaces {
         for (&start, &len) in &s.free {
             if len < n {
                 continue;
             }
             let aligned = start.next_multiple_of(s.chunk_units);
-            let extra = (aligned > start && aligned + n <= start + len).then_some(aligned);
-            for first in std::iter::once(start).chain(extra) {
+            let last = (start + len - n) / s.chunk_units * s.chunk_units;
+            let extra = (aligned > start && aligned <= last).then_some(aligned);
+            let tail = (all_sparse && last > aligned).then_some(last);
+            for first in std::iter::once(start).chain(extra).chain(tail) {
                 let a = (first / s.chunk_units) as usize;
                 let b = ((first + n - 1) / s.chunk_units) as usize;
-                let new = s.chunk_used[a..=b].iter().filter(|&&used| used == 0).count();
-                let score = (new, b - a + 1);
+                let touched = b - a + 1;
+                let shared = usize::from(s.chunk_used[a] != 0) + usize::from(b != a && s.chunk_used[b] != 0);
+                let score = (touched - shared, touched);
                 if multi.is_none_or(|(prev, ..)| score < prev) {
                     multi = Some((score, slot, first));
                 }
@@ -880,6 +896,22 @@ fn pick_place<'a>(
         }
     }
     multi.map(|(_, slot, first)| (slot, first))
+}
+
+/// An empty chunk can still be mapped. If the far edge needs unavailable
+/// tiles, the original winner may be backed already. Try it at most once.
+fn back_place<S, T>(
+    state: &mut S,
+    preferred: (u32, u32),
+    original: impl FnOnce(&S) -> Option<(u32, u32)>,
+    mut back: impl FnMut(&mut S, u32, u32) -> Option<T>,
+) -> Option<(u32, u32, T)> {
+    let (slot, first) = preferred;
+    if let Some(span) = back(state, slot, first) {
+        return Some((slot, first, span));
+    }
+    let (slot, first) = original(state).filter(|&place| place != preferred)?;
+    back(state, slot, first).map(|span| (slot, first, span))
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
@@ -1751,7 +1783,7 @@ mod tests {
     }
 
     fn pick(s: &Space, n: u32, now_ms: u64) -> Option<u32> {
-        pick_place(std::iter::once((0, s)), n, now_ms).map(|(_, first)| first)
+        pick_place(std::iter::once((0, s, true)), n, now_ms).map(|(_, first)| first)
     }
 
     #[test]
@@ -1783,7 +1815,7 @@ mod tests {
         let u = low.chunk_units;
         low.take(0, 1);
         high.take(u + 32, u - 32);
-        assert_eq!(pick_place([(1, &low), (5, &high)].into_iter(), 32, 100), Some((5, u)));
+        assert_eq!(pick_place([(1, &low, true), (5, &high, true)].into_iter(), 32, 100), Some((5, u)));
         assert_eq!(pick(&high, 33, 100), Some(0));
         // Two separate holes are not one contiguous fit.
         high.release(u + 64, 16, 100);
@@ -1830,9 +1862,69 @@ mod tests {
         s.take(start + 3 * u, UNITS - (start + 3 * u));
         // 1.5 + 2.5 MiB ends exactly at 4 MiB and needs just one new chunk.
         assert_eq!(pick(&s, n, 100), Some(start));
-        // One unit later would touch three chunks with the same two new maps.
+        // One unit later the head needs two empty chunks. The last
+        // aligned fit can reuse the occupied chunk at the far end.
         s.take(start, 1);
+        assert_eq!(pick(&s, n, 100), Some(2 * u));
+        // With that chunk full, use the first aligned fit to touch two
+        // chunks instead of three for the same two empty chunks.
+        s.take(3 * u, 3 * u / 4);
         assert_eq!(pick(&s, n, 100), Some(u));
+    }
+
+    #[test]
+    fn multi_chunk_piece_reuses_the_far_edge_but_keeps_the_first_equal_fit() {
+        let mut s = Space::new(CHUNK_NORMAL);
+        let u = s.chunk_units;
+        let n = u + u / 2;
+        s.take(5 * u + u / 2, 1);
+        // The left edge is already aligned. Only the fit at 4u touches
+        // an occupied chunk without spanning three chunks.
+        assert_eq!(pick(&s, n, 100), Some(4 * u));
+        assert_eq!(pick(&s, n + 1, 100), Some(0));
+        assert_eq!(pick_place([(0, &s, false)].into_iter(), n, 100), Some((0, 0)));
+        let whole = Space::new(CHUNK_NORMAL);
+        assert_eq!(pick_place([(0, &s, true), (1, &whole, false)].into_iter(), n, 100), Some((0, 0)));
+        s.take(4 * u, n);
+        s.release(4 * u, n, 200);
+        assert_eq!(pick(&s, n, 201), Some(4 * u));
+    }
+
+    #[test]
+    fn refused_far_edge_can_reuse_idle_mappings_at_the_original_fit() {
+        let mut s = Space::new(CHUNK_NORMAL);
+        let u = s.chunk_units;
+        let n = u + u / 2;
+        s.take(5 * u + u / 2, 1);
+        s.take(0, n);
+        s.release(0, n, 90);
+        let preferred = pick_place([(0, &s, true)].into_iter(), n, 100).unwrap();
+        let original = |s: &Space| pick_place([(0, s, false)].into_iter(), n, 100);
+        for idle in [false, true] {
+            let mut tried = Vec::new();
+            let backed = back_place(&mut s, preferred, original, |s, slot, first| {
+                tried.push((slot, first));
+                if !idle || first != 0 {
+                    return None;
+                }
+                s.take(first, n);
+                Some(7)
+            });
+            assert_eq!(tried, [(0, 4 * u), (0, 0)]);
+            assert_eq!(backed, idle.then_some((0, 0, 7)));
+            assert_eq!(s.chunk_used[4], 0);
+            assert_eq!(s.chunk_used[0], if idle { u } else { 0 });
+            assert_eq!(*s.free.first_key_value().unwrap().0, if idle { n } else { 0 });
+        }
+
+        let mut calls = 0;
+        let failed = back_place(&mut calls, (0, 0), |_| Some((0, 0)), |calls, _, _| {
+            *calls += 1;
+            None::<()>
+        });
+        assert_eq!(failed, None);
+        assert_eq!(calls, 1);
+        assert_eq!(back_place(&mut (), preferred, |_| unreachable!(), |_, _, _| Some(8)), Some((0, 4 * u, 8)));
     }
 
     #[test]
