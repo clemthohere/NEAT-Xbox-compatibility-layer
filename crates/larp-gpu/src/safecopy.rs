@@ -519,7 +519,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { read_in_place(dst, src, len) } == 0,
+                || unsafe { read_in_place_split(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -565,10 +565,265 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         false
     }
 }
+/// [`read_in_place`], cut across [`split`]'s helpers when the copy is large
+/// enough and `LARP_SPLIT_COPY` asks for them.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn read_in_place_split(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    match split::pool() {
+        // SAFETY: the caller's ranges and installed handler, as for an unsplit copy.
+        Some(pool) if len >= pool.min => unsafe { pool.copy(dst, src, len) },
+        // SAFETY: as above.
+        _ => unsafe { read_in_place(dst, src, len) },
+    }
+}
+
+/// `LARP_SPLIT_COPY=N` (N helper threads, 1 to 8; `on` is 3; off by
+/// default): an in-place read from a heap the title committed at its
+/// reservation, of `LARP_SPLIT_COPY_MIN_KB` KiB or more (256 by default),
+/// is cut into 64 KiB chunks that the reading thread and the helpers copy at
+/// once. Buffer objects' and taken buffers' bytes go up this way at every
+/// close of a lock: in one run 46 MB a frame on the title's render thread,
+/// 3.3 ms of it at about 14 GB/s, one core's share of the memory bandwidth.
+/// The reader returns only once every chunk is copied, so what is read, and
+/// when, stays as it was. One copy is split at a time; a reader that finds
+/// the helpers busy copies alone.
+#[cfg(target_arch = "x86_64")]
+mod split {
+    use std::sync::atomic::{
+        AtomicBool, AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    };
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    /// Bytes a chunk.
+    pub(super) const CHUNK: usize = 64 << 10;
+    /// How long a helper looks for the next copy before it sleeps: the
+    /// uploads come in bursts at the close of the title's locks.
+    const LINGER: std::time::Duration = std::time::Duration::from_micros(200);
+
+    /// Helper threads asked for by `LARP_SPLIT_COPY`'s value.
+    pub(super) fn helpers(value: Option<&str>) -> usize {
+        let Some(v) = value.map(str::trim) else { return 0 };
+        if v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
+            return 3;
+        }
+        v.parse::<usize>().map_or(0, |n| n.min(8))
+    }
+
+    /// The smallest copy split, in bytes, by `LARP_SPLIT_COPY_MIN_KB`'s value:
+    /// one chunk at least.
+    pub(super) fn min_bytes(value: Option<&str>) -> usize {
+        value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256).max(CHUNK >> 10) << 10
+    }
+
+    /// One split copy.
+    struct Job {
+        dst: usize,
+        src: usize,
+        len: usize,
+        chunks: usize,
+        /// The next chunk to take.
+        next: AtomicUsize,
+        /// Chunks not yet copied.
+        left: AtomicUsize,
+        failed: AtomicBool,
+    }
+
+    impl Job {
+        /// Copies chunks until none is left to take.
+        fn work(&self) {
+            loop {
+                let i = self.next.fetch_add(1, Relaxed);
+                if i >= self.chunks {
+                    return;
+                }
+                let at = i * CHUNK;
+                let n = CHUNK.min(self.len - at);
+                // SAFETY: `[at, at + n)` lies inside both of the job's ranges,
+                // which its reader keeps valid until `left` reaches zero; the
+                // vectored handler is installed (`super::read`).
+                if unsafe { super::read_in_place((self.dst + at) as *mut u8, (self.src + at) as *const u8, n) } != 0 {
+                    self.failed.store(true, Relaxed);
+                }
+                // Publishes the chunk's bytes (a locked instruction also
+                // drains write-combined stores) to the reader.
+                self.left.fetch_sub(1, Release);
+            }
+        }
+    }
+
+    pub(super) struct Pool {
+        pub(super) min: usize,
+        busy: AtomicBool,
+        given: Mutex<Option<Arc<Job>>>,
+        wake: Condvar,
+        /// Jobs given so far, read by the helpers that linger.
+        jobs: AtomicU64,
+    }
+
+    /// The helpers, started at the first in-place read; none unless asked for.
+    pub(super) fn pool() -> Option<&'static Pool> {
+        static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
+        *POOL.get_or_init(|| {
+            let helpers = helpers(std::env::var("LARP_SPLIT_COPY").ok().as_deref());
+            if helpers == 0 {
+                return None;
+            }
+            let min = min_bytes(std::env::var("LARP_SPLIT_COPY_MIN_KB").ok().as_deref());
+            let pool = start(helpers, min);
+            tracing::info!(
+                "LARP_SPLIT_COPY: in-place reads of {} KiB or more are copied by the reader and {helpers} helpers",
+                min >> 10
+            );
+            Some(pool)
+        })
+    }
+
+    /// A pool of `helpers` threads for copies of `min` bytes or more.
+    pub(super) fn start(helpers: usize, min: usize) -> &'static Pool {
+        let pool: &'static Pool = Box::leak(Box::new(Pool {
+            min,
+            busy: AtomicBool::new(false),
+            given: Mutex::new(None),
+            wake: Condvar::new(),
+            jobs: AtomicU64::new(0),
+        }));
+        for i in 0..helpers {
+            // A helper that does not start leaves its chunks to the others and the reader.
+            if let Err(e) = std::thread::Builder::new().name(format!("larp-copy-{i}")).spawn(move || pool.help()) {
+                tracing::warn!("LARP_SPLIT_COPY: helper {i} did not start: {e}");
+            }
+        }
+        pool
+    }
+
+    impl Pool {
+        fn help(&self) {
+            let mut seen = 0u64;
+            loop {
+                let until = std::time::Instant::now() + LINGER;
+                while self.jobs.load(Acquire) == seen && std::time::Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                let job = {
+                    let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+                    while self.jobs.load(Acquire) == seen {
+                        given = self.wake.wait(given).unwrap_or_else(|e| e.into_inner());
+                    }
+                    seen = self.jobs.load(Acquire);
+                    given.clone()
+                };
+                // A job already finished has no chunk left to take.
+                if let Some(job) = job {
+                    job.work();
+                }
+            }
+        }
+
+        /// Copies `len` bytes from `src` to `dst` with the helpers: 0 if done,
+        /// 1 if a page faulted (part of `dst` may be written), as
+        /// [`super::read_in_place`].
+        ///
+        /// # Safety
+        /// As [`super::read_in_place`]: `dst` is writable memory of `len`
+        /// bytes, and the vectored handler is installed.
+        pub(super) unsafe fn copy(&self, dst: *mut u8, src: *const u8, len: usize) -> u32 {
+            if self.busy.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+                // SAFETY: the caller's ranges and handler.
+                return unsafe { super::read_in_place(dst, src, len) };
+            }
+            let chunks = len.div_ceil(CHUNK);
+            let job = Arc::new(Job {
+                dst: dst as usize,
+                src: src as usize,
+                len,
+                chunks,
+                next: AtomicUsize::new(0),
+                left: AtomicUsize::new(chunks),
+                failed: AtomicBool::new(false),
+            });
+            {
+                let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+                *given = Some(job.clone());
+                self.jobs.fetch_add(1, Release);
+            }
+            self.wake.notify_all();
+            job.work();
+            // What the helpers still hold: one chunk each at most.
+            let mut spins = 0u32;
+            while job.left.load(Acquire) != 0 {
+                spins += 1;
+                if spins < 4096 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            *self.given.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.busy.store(false, Release);
+            u32::from(job.failed.load(Relaxed))
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn split_copy_switches_parse_as_documented() {
+        assert_eq!(split::helpers(None), 0);
+        assert_eq!(split::helpers(Some("0")), 0);
+        assert_eq!(split::helpers(Some("off")), 0);
+        assert_eq!(split::helpers(Some(" on ")), 3);
+        assert_eq!(split::helpers(Some("4")), 4);
+        assert_eq!(split::helpers(Some("64")), 8);
+        assert_eq!(split::min_bytes(None), 256 << 10);
+        assert_eq!(split::min_bytes(Some("1024")), 1024 << 10);
+        assert_eq!(split::min_bytes(Some("1")), split::CHUNK);
+        assert_eq!(split::min_bytes(Some("x")), 256 << 10);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn split_copy_matches_a_plain_copy_at_every_chunk_edge() {
+        install();
+        let pool = split::start(3, split::CHUNK);
+        let src: Vec<u8> = (0..(5 * split::CHUNK + 4096)).map(|i| (i ^ (i >> 9) ^ (i >> 17)) as u8).collect();
+        for len in [split::CHUNK, split::CHUNK + 1, 2 * split::CHUNK - 1, 3 * split::CHUNK + 63, 5 * split::CHUNK + 4000] {
+            for from in [0, 1, 33] {
+                let mut dst = vec![0xccu8; len + 2];
+                // SAFETY: both ranges are live vectors with room for `len` bytes; the handler is installed.
+                let result = unsafe { pool.copy(dst[1..].as_mut_ptr(), src[from..].as_ptr(), len) };
+                assert_eq!(result, 0);
+                assert_eq!(dst[0], 0xcc);
+                assert_eq!(&dst[1..=len], &src[from..from + len], "len {len} from {from}");
+                assert_eq!(dst[len + 1], 0xcc);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn split_copies_from_several_readers_never_mix() {
+        install();
+        let pool = split::start(2, split::CHUNK);
+        std::thread::scope(|scope| {
+            for t in 0..4u8 {
+                scope.spawn(move || {
+                    let src = vec![t.wrapping_mul(37).wrapping_add(1); 3 * split::CHUNK + 5];
+                    for _ in 0..64 {
+                        let mut dst = vec![0u8; src.len()];
+                        // SAFETY: live vectors of equal length; the handler is installed.
+                        assert_eq!(unsafe { pool.copy(dst.as_mut_ptr(), src.as_ptr(), src.len()) }, 0);
+                        assert!(dst == src);
+                    }
+                });
+            }
+        });
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
