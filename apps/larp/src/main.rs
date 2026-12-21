@@ -17,6 +17,7 @@ mod mods;
 mod pieces;
 mod rain;
 mod record_room;
+mod record_sets;
 mod run;
 mod shader;
 mod subrender;
@@ -536,6 +537,11 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the switch `name` is on: unless it is set to `0`, `off`, `false` or `no`.
+pub(crate) fn on_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
