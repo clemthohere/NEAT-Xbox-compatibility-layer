@@ -18703,7 +18703,61 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
         }
         return (1, DXGI_PRESENT(0));
     }
-    (0, present_flags())
+    (0, unsynced_flags(present_flags(), crate::xefg::presents(), xess_tears))
+}
+
+/// The flags of a present at interval 0 when Intel's swap chain presents
+/// (`xefg`): without `ALLOW_TEARING` unless `LARP_XESS_ALLOW_TEARING` asks
+/// for it (`xess_tears`). Intel's proxy shows its generated frames with the
+/// flags of the title's present, and with `ALLOW_TEARING` they flip mid-scan
+/// (a tear line through the picture where DLSS frame generation shows none);
+/// without it the flip model shows each at a refresh, newest first, still
+/// without the latency of VSync. Elsewhere `tearing` ([`present_flags`]).
+/// Adapted from Tequila v0.5.0 e1c00fb (GPL-3.0-or-later).
+fn unsynced_flags(tearing: DXGI_PRESENT, xefg: bool, xess_tears: fn() -> bool) -> DXGI_PRESENT {
+    if xefg && tearing != DXGI_PRESENT(0) && !xess_tears() { DXGI_PRESENT(0) } else { tearing }
+}
+
+/// `LARP_XESS_ALLOW_TEARING=1|on|true`: XeSS frame generation's presents at
+/// interval 0 tear as plain presents do ([`unsynced_flags`]). Read once.
+fn xess_tears() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_XESS_ALLOW_TEARING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        tracing::info!(
+            on,
+            "XeSS frame generation: presents without VSync {} (LARP_XESS_ALLOW_TEARING)",
+            if on { "tear (ALLOW_TEARING)" } else { "flip at a refresh, without tearing" }
+        );
+        on
+    })
+}
+
+#[cfg(test)]
+mod xess_tearing_tests {
+    use super::*;
+
+    fn asked() -> bool {
+        true
+    }
+
+    fn not_asked() -> bool {
+        false
+    }
+
+    #[test]
+    fn xess_frame_generation_presents_without_tearing_unless_asked() {
+        let tear = DXGI_PRESENT_ALLOW_TEARING;
+        assert_eq!(unsynced_flags(tear, true, not_asked), DXGI_PRESENT(0));
+        assert_eq!(unsynced_flags(tear, true, asked), tear);
+        // Plain presents and DLSS frame generation keep their flags.
+        assert_eq!(unsynced_flags(tear, false, not_asked), tear);
+        assert_eq!(unsynced_flags(DXGI_PRESENT(0), false, asked), DXGI_PRESENT(0));
+        // A swap chain made without tearing asks nothing of the switch.
+        assert_eq!(unsynced_flags(DXGI_PRESENT(0), true, || unreachable!()), DXGI_PRESENT(0));
+    }
 }
 
 /// Zero leaves the existing present flight queue unbounded.
