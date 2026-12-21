@@ -5648,9 +5648,16 @@ mod closing {
         }
 
         fn enqueue(&self, list: &T) -> Option<Arc<Ticket<T>>> where T: Clone {
+            let mut retired = None;
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.alive.load(Ordering::Acquire) || queue.len() >= CAP {
+            if !self.alive.load(Ordering::Acquire) {
                 return None;
+            }
+            // A join can steal a close without popping its ticket. Once
+            // claimed it never returns to QUEUED. Keep live work in FIFO order.
+            if queue.len() >= CAP {
+                let taken = queue.iter().position(|t| t.state.load(Ordering::Acquire) != QUEUED)?;
+                retired = queue.remove(taken);
             }
             let ticket = Arc::new(Ticket {
                 state: AtomicU8::new(QUEUED),
@@ -5660,6 +5667,7 @@ mod closing {
             queue.push_back(ticket.clone());
             drop(queue);
             self.work.notify_one();
+            drop(retired); // The last list reference can call into the driver.
             Some(ticket)
         }
 
@@ -5943,6 +5951,52 @@ mod closing {
         #[should_panic]
         fn recording_after_enqueue_asserts() {
             State::Closing(Closer::new().enqueue(&()).unwrap()).assert_recording();
+        }
+
+        #[test]
+        fn stolen_closes_do_not_block_the_next_batch() {
+            let c = Closer::new();
+            // Delay the worker across submissions. Each join retires a parked
+            // list, but its ticket stays in the queue until the worker runs.
+            for first in (0..CAP).step_by(MOST_PENDING_CLOSES) {
+                let batch: Vec<_> = (first..(first + MOST_PENDING_CLOSES).min(CAP))
+                    .map(|i| c.enqueue(&i).unwrap()).collect();
+                for t in batch.iter().rev() {
+                    assert_eq!(c.join(t, |_| 0), (Joined::Stolen, 0));
+                }
+            }
+            let next = c.enqueue(&CAP).expect("stolen tickets still occupy the queue");
+            shutdown(&c);
+            let closed = std::cell::RefCell::new(Vec::new());
+            c.worker(|&i| {
+                closed.borrow_mut().push(i);
+                -42
+            });
+            assert_eq!(*closed.borrow(), [CAP]);
+            assert_eq!(c.join(&next, |_| unreachable!()), (Joined::Ready, -42));
+        }
+
+        #[test]
+        fn reclaiming_a_running_close_preserves_live_queue_order() {
+            let c = Closer::new();
+            let jobs: Vec<_> = (0..CAP).map(|i| c.enqueue(&i).unwrap()).collect();
+            let middle = CAP / 2;
+            let mut next = None;
+            let result = c.join(&jobs[middle], |_| {
+                next = c.enqueue(&CAP);
+                -42
+            });
+            assert_eq!(result, (Joined::Stolen, -42));
+            let next = next.expect("the running ticket already has an owner");
+            assert!(c.enqueue(&(CAP + 1)).is_none());
+            shutdown(&c);
+            let order = std::cell::RefCell::new(Vec::new());
+            c.worker(|&i| {
+                order.borrow_mut().push(i);
+                0
+            });
+            assert_eq!(*order.borrow(), (0..=CAP).filter(|&i| i != middle).collect::<Vec<_>>());
+            assert_eq!(c.join(&next, |_| unreachable!()), (Joined::Ready, 0));
         }
 
         #[test]
