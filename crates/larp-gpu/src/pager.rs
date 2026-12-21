@@ -3449,7 +3449,7 @@ mod tests {
     #[test]
     fn background_decommit_gives_a_shrunk_tail_back_off_the_calling_thread() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let _arena = TestArena::open_keeping(false, 8, 16 * PAGE as u64);
         let bg_on = BgOn::new();
         let committed0 = COMMITTED.load(Relaxed);
         let done0 = BG_DONE.load(Relaxed);

@@ -630,7 +630,7 @@ pub(crate) mod inline_cs {
     fn key(container: &[u8], base: &HostShader, settings: &[u8; 32]) -> CacheKey {
         static PASS: OnceLock<blake3::Hash> = OnceLock::new();
         let mut h = blake3::Hasher::new();
-        h.update(PASS.get_or_init(|| super::inline_v2::legacy_pass()).as_bytes());
+        h.update(PASS.get_or_init(|| blake3::hash(include_bytes!("pipeline.rs"))).as_bytes());
         h.update(emit::key::SOURCES_DIGEST.as_bytes());
         h.update(settings);
         h.update(blake3::hash(container).as_bytes());

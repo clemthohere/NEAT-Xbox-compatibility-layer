@@ -300,38 +300,6 @@ fn plan(base: &HostShader, x: Choice) -> Option<(HostShader, Vec<Move>)> {
     Some((s, moved))
 }
 
-// v1 keyed the entire parent file. Omit just the v2 wiring when computing
-// that legacy fingerprint. Changes to the v1 pass still invalidate it.
-pub(super) fn legacy_pass() -> blake3::Hash {
-    let source = include_str!("../pipeline.rs");
-    let crlf = source.contains("\r\n");
-    let s = source
-        .replace("\r\n", "\n")
-        .replace(
-            "super::inline_v2::legacy_pass()",
-            r#"blake3::hash(include_bytes!("pipeline.rs"))"#,
-        )
-        .replace("pub(crate) mod inline_v2;\n\n", "")
-        .replace("pub(crate) mod headroom;\n", "")
-        .replace(
-            "\n/// Whether startup or loading holds the title for pipeline compiles.\npub(crate) fn bulk_building() -> bool {\n    make::bulk_building()\n}\n",
-            "",
-        )
-        .replace(
-            "avail_memory_headroom, drawn_preload_floor, memory_freed, recovering_preloads, resample_drawn_preloads,",
-            "avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,",
-        )
-        .replace(
-            "budget_for(max, headroom::sample(headroom::MAX_AGE).map(|(commit, ram, _)| (commit, ram)))",
-            "budget_for(max, make::avail_memory_headroom())",
-        )
-        .replace(
-            "\n            .or_else(|| inline_v2::specialize(container, hash, host))",
-            "",
-        );
-    blake3::hash(if crlf { s.replace('\n', "\r\n") } else { s }.as_bytes())
-}
-
 fn stage_identity(bytes: &[u8], base: &HostShader, dxil: &[u8]) -> [u8; 32] {
     static PASS: OnceLock<blake3::Hash> = OnceLock::new();
     let mut h = blake3::Hasher::new();
@@ -767,17 +735,6 @@ pub(super) fn try_pair<T>(shaders: &[Arc<Shader>], build: impl FnOnce(&[Arc<Shad
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn legacy_v1_fingerprint() {
-        assert_eq!(
-            legacy_pass().to_hex().as_str(),
-            if include_str!("../pipeline.rs").contains("\r\n") {
-                "132debd2d2b73f6eed995268295d82ad271b02f9d297ac87bd41eb5322460754"
-            } else {
-                "2ebcfeb20d3a289478bd2821699bcedeba3cfb8d6bbb940eb7219c3ad381c42b"
-            }
-        );
-    }
     #[test]
     fn missing_validator_only_relaxes_runtime_availability() {
         let absent = std::env::temp_dir().join("larp-inline-missing-sdk").join("dxil.dll");
