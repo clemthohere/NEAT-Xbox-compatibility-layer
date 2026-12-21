@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod subrender;
 mod shader_manifest;
+mod title_pools;
 mod translate;
 mod weather;
 
