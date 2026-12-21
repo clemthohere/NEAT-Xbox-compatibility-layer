@@ -506,6 +506,15 @@ fn tuning() -> &'static Tuning {
     })
 }
 
+/// A failed Pro Audio registration can cause crackling on busy hosts (#365).
+fn mmcss_failure_hint(requested: bool, registered: bool) -> Option<&'static str> {
+    (requested && !registered).then_some(concat!(
+        "MMCSS registration failed; audio may crackle on CPU-bound systems. ",
+        "On Windows, check the Multimedia Class Scheduler service (Get-Service MMCSS) ",
+        "and repair it if stopped/broken.",
+    ))
+}
+
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
 
 /// Scratch for each context, made before the mixer starts using the voices.
@@ -1301,9 +1310,12 @@ fn wake_decoder_slot(index: u32) {
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
                     // As for Opus, keep real-time Pro Audio scheduling opt-in.
-                    let _audio = super::placement::audio_thread(
-                        tuning().priority, "XMA", super::placement::audio_mmcss(),
-                    );
+                    let priority = tuning().priority;
+                    let mmcss = priority.is_some() && super::placement::audio_mmcss();
+                    let _audio = super::placement::audio_thread(priority, "XMA", mmcss);
+                    if let Some(hint) = mmcss_failure_hint(mmcss, _audio.is_some()) {
+                        tracing::warn!("XMA decoder thread priority: {hint}");
+                    }
                     #[cfg(feature = "diagnostics")]
                     if worker == 0 {
                         larp_gpu::on_report(count::report);
@@ -1969,6 +1981,13 @@ mod tests {
         assert!(input_ready(context, &mut voice, &tuning, 2));
         assert!(!voice.ended);
         assert_eq!(context.field(2, 26, 6), 0);
+    }
+
+    #[test]
+    fn mmcss_failure_hint_only_when_registration_failed() {
+        assert!(mmcss_failure_hint(true, false).is_some_and(|hint| hint.contains("Get-Service MMCSS")));
+        assert!(mmcss_failure_hint(true, true).is_none());
+        assert!(mmcss_failure_hint(false, false).is_none());
     }
 
     #[test]

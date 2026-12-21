@@ -182,10 +182,9 @@ fn allocate(
         Some(state)
     };
     if !commit(from, bytes) {
-        let mut state = held.unwrap_or_else(lock);
-        if state.ranges.get(&at).is_some_and(|r| r.generation == generation) {
-            state.ranges.remove(&at);
-        }
+        // The caller still has the address, and the fault handler commits
+        // these pages later: the range stays live without credit, so a
+        // neighbour's free cannot take a page they share.
         return;
     }
     let mut state = held.unwrap_or_else(lock);
@@ -229,6 +228,9 @@ fn release(
         return;
     }
     if credited == 0 {
+        // Its commit failed: only the fault handler committed any of these.
+        kept.mark(from, to, false);
+        decommit(from, to);
         return;
     }
     kept.keep(from, to);
@@ -553,11 +555,36 @@ mod keep_tests {
         let counters = [const { AtomicU64::new(0) }; 8];
         let state = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, kept: reserved() });
         allocate(&state, 0x10000, PAGE, true, &counters, |_, _| false);
-        release(&mut state.lock().unwrap(), 0x10000, PAGE, &counters, |_, _| unreachable!());
+        let mut freed = Vec::new();
+        release(&mut state.lock().unwrap(), 0x10000, PAGE, &counters, |s, e| freed.push((s, e)));
+        assert_eq!(freed, [(0x10000, 0x11000)], "the fault handler may have committed it");
         assert_eq!(counters[0].load(Relaxed), 0);
         assert!(!state.lock().unwrap().kept.all(0x10000, 0x11000));
         allocate(&state, 0x10000, PAGE, true, &counters, |_, _| true);
         assert_eq!(counters[0].load(Relaxed), PAGE as u64);
+    }
+
+    #[test]
+    fn a_failed_commit_still_protects_the_page_it_shares() {
+        let half = PAGE / 2;
+        for (failed, neighbour) in [(0x10000, 0x10000 + half), (0x10000 + half, 0x10000)] {
+            for fast in [true, false] {
+                let counters = [const { AtomicU64::new(0) }; 8];
+                let state = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, kept: reserved() });
+                allocate(&state, failed, half, fast, &counters, |_, _| false);
+                assert_eq!(counters[0].load(Relaxed), 0);
+                allocate(&state, neighbour, half, fast, &counters, |_, _| true);
+                assert_eq!(counters[0].load(Relaxed), PAGE as u64);
+                let mut live = state.lock().unwrap();
+                release(&mut live, neighbour, PAGE, &counters, |_, _| panic!("the page is still in use"));
+                assert_eq!((counters[0].load(Relaxed), live.kept.bytes), (0, 0));
+                let mut freed = Vec::new();
+                release(&mut live, failed, PAGE, &counters, |s, e| freed.push((s, e)));
+                assert_eq!(freed, [(0x10000, 0x11000)]);
+                assert_eq!(counters[0].load(Relaxed), 0);
+                assert!(live.ranges.is_empty() && !live.kept.all(0x10000, 0x11000));
+            }
+        }
     }
 
     #[test]
