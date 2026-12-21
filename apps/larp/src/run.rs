@@ -358,6 +358,9 @@ pub fn run(
     if crate::on_by_default("LARP_OCCLUSION_AVX512") {
         larp_hle::occlusion::install_for(&hash, image.base());
     }
+    if crate::on_by_default("LARP_JOIN_WAKE") {
+        larp_hle::join_wake::install_for(&hash, image.base());
+    }
     crate::weather::install(&hash, image.base());
     crate::district_logos::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
