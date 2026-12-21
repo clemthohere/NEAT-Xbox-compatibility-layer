@@ -1000,29 +1000,36 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
+/// On unless `0|off|false|no`: NEAT's default, where Streamline's
+/// `sl_reflex.h` and `recompdev/tequila` 0704de8a7e (GPL-3.0) leave it off.
 fn parse_markers_opt(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    })
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|k| v.trim().eq_ignore_ascii_case(k)))
 }
 
-/// Match NVIDIA Streamline's `sl_reflex.h` default and `recompdev/tequila`
-/// 0704de8a7e (GPL-3.0). Using markers for optimization is diagnostic opt-in.
+/// `LARP_SL_REFLEX_MARKERS_OPT`: whether the driver may optimize its sleep
+/// from the title's latency markers. Without them, Reflex on left the card
+/// idle for the title's submissions (`crate::reflex::parse_limit`).
 pub(crate) fn markers_to_optimize() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| parse_markers_opt(std::env::var("LARP_SL_REFLEX_MARKERS_OPT").ok().as_deref()))
 }
 
+/// Whether the markers optimize the sleep now: never with DLSS frame
+/// generation, whose markers follow the title's 60 Hz simulation and held
+/// the generated output with it.
+pub(crate) fn markers_to_optimize_now() -> bool {
+    markers_to_optimize() && !crate::dlssfg::dlss_wanted() && crate::dlssfg::running().is_none()
+}
+
 /// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
 /// False if Streamline refused it.
-pub(crate) fn reflex_mode(mode: u32, frame_limit_us: u32) -> bool {
+pub(crate) fn reflex_mode(mode: u32, frame_limit_us: u32, use_markers_to_optimize: bool) -> bool {
     let Some(api) = api() else { return false };
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
         frame_limit_us,
-        use_markers_to_optimize: markers_to_optimize(),
+        use_markers_to_optimize,
         virtual_key: 0,
         id_thread: 0,
     };
@@ -1311,12 +1318,12 @@ mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
 
     #[test]
-    fn reflex_marker_optimization_requires_explicit_opt_in() {
-        assert!(!super::parse_markers_opt(None));
-        for value in ["0", "false", "off", "", "unknown"] {
+    fn reflex_marker_optimization_is_on_unless_switched_off() {
+        assert!(super::parse_markers_opt(None));
+        for value in ["0", "false", "off", "OFF", " no "] {
             assert!(!super::parse_markers_opt(Some(value)), "{value:?}");
         }
-        for value in ["1", "on", "ON", "true", "TRUE", " 1 "] {
+        for value in ["1", "on", "ON", "true", "TRUE", " 1 ", "", "unknown"] {
             assert!(super::parse_markers_opt(Some(value)), "{value:?}");
         }
     }

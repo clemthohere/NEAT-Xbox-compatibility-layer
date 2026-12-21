@@ -249,6 +249,8 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static GIVEN_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Whether Streamline was last given the markers to optimize its sleep.
+static GIVEN_MARKERS: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
@@ -333,27 +335,41 @@ enum Limit {
     Fixed(u32),
 }
 
-fn parse_limit(value: &str) -> Limit {
+/// `LARP_SL_REFLEX_LIMIT`; unset, the frame pacer's interval ([`Limit::Base`],
+/// NEAT's default), or none with `LARP_REFLEX_FRAME_LIMIT=0|off|false|no`.
+/// Through Streamline Reflex then paces the rate the flip clock does instead
+/// of one holding the update thread for a frame the other delays again. With
+/// no limit and no marker optimization
+/// (`crate::streamline::markers_to_optimize`), Reflex on left the card idle
+/// for the title's submissions: about 4% fewer frames at about 30 fps.
+fn parse_limit(value: &str, frame_limit: Option<&str>) -> Limit {
     match value.trim() {
-        "" | "0" | "off" => Limit::Off,
-        "base" => Limit::Base,
+        "" if frame_limit.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))) => {
+            Limit::Off
+        }
+        "" | "base" => Limit::Base,
+        "0" | "off" => Limit::Off,
         "output" => Limit::Output,
         other => match other.parse::<u32>() {
             Ok(us @ 1_000..=200_000) => Limit::Fixed(us),
             _ => {
-                tracing::warn!(value, "Invalid LARP_SL_REFLEX_LIMIT, leaving the Streamline limit off");
-                Limit::Off
+                tracing::warn!(value, "Invalid LARP_SL_REFLEX_LIMIT, giving the frame pacer's interval");
+                Limit::Base
             }
         },
     }
 }
 
-fn sl_limit_us(limit: Limit, on: bool, interval_us: u32, generated_each: u32) -> u32 {
+/// `generating`: frames are generated or asked for. The pacer's interval
+/// would then cap the frames presented, generated ones included (it held
+/// the output at 60), so [`Limit::Base`] gives none.
+fn sl_limit_us(limit: Limit, on: bool, interval_us: u32, generated_each: u32, generating: bool) -> u32 {
     if !on || interval_us == 0 {
         return 0;
     }
     match limit {
         Limit::Off => 0,
+        Limit::Base if generating => 0,
         Limit::Base => interval_us,
         Limit::Output => interval_us.div_ceil(generated_each.saturating_add(1)),
         Limit::Fixed(us) => us,
@@ -362,10 +378,16 @@ fn sl_limit_us(limit: Limit, on: bool, interval_us: u32, generated_each: u32) ->
 
 fn limit_now(wanted: u8) -> u32 {
     static LIMIT: OnceLock<Limit> = OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| parse_limit(&std::env::var("LARP_SL_REFLEX_LIMIT").unwrap_or_default()));
+    let limit = *LIMIT.get_or_init(|| {
+        parse_limit(
+            &std::env::var("LARP_SL_REFLEX_LIMIT").unwrap_or_default(),
+            std::env::var("LARP_REFLEX_FRAME_LIMIT").ok().as_deref(),
+        )
+    });
     if limit == Limit::Off {
         return 0;
     }
+    let generating = crate::dlssfg::running().is_some() || crate::dlssfg::dlss_wanted() || crate::dlssfg::fsr_wanted();
     let generated_each = if limit == Limit::Output
         && matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss))
     {
@@ -373,7 +395,7 @@ fn limit_now(wanted: u8) -> u32 {
     } else {
         0
     };
-    sl_limit_us(limit, wanted != Mode::Off as u8, crate::frame::interval_us(), generated_each)
+    sl_limit_us(limit, wanted != Mode::Off as u8, crate::frame::interval_us(), generated_each, generating)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -950,8 +972,9 @@ fn api() -> Option<Backend> {
     let wanted = wanted_now();
     let streamline = crate::streamline::active();
     let limit = if streamline { limit_now(wanted) } else { 0 };
-    if GIVEN.load(Relaxed) != wanted || GIVEN_LIMIT.load(Relaxed) != limit {
-        give(wanted, limit);
+    let markers = streamline && crate::streamline::markers_to_optimize_now();
+    if GIVEN.load(Relaxed) != wanted || GIVEN_LIMIT.load(Relaxed) != limit || GIVEN_MARKERS.load(Relaxed) != markers {
+        give(wanted, limit, markers);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
@@ -977,10 +1000,10 @@ pub(crate) fn presenting_frame() -> u64 {
 /// begins. NVAPI is loaded before that lock is taken, and the driver's sleep
 /// ([`tick_begin`]) never holds it. Lock order: this one, then [`Frames`].
 #[cold]
-fn give(wanted: u8, limit: u32) {
+fn give(wanted: u8, limit: u32, markers: bool) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted && GIVEN_LIMIT.load(Relaxed) == limit {
+    if GIVEN.load(Relaxed) == wanted && GIVEN_LIMIT.load(Relaxed) == limit && GIVEN_MARKERS.load(Relaxed) == markers {
         return;
     }
     let on = wanted != Mode::Off as u8;
@@ -989,7 +1012,7 @@ fn give(wanted: u8, limit: u32) {
         // sleep and no markers. DLSS-G, which needs them, has the mode
         // promoted to on ([`effective`]), so its markers keep going.
         let mut frames = frames();
-        let given = crate::streamline::reflex_mode(u32::from(wanted), limit);
+        let given = crate::streamline::reflex_mode(u32::from(wanted), limit, markers);
         if !given {
             tracing::warn!(limit_us = limit, "Reflex: Streamline refused the mode; no sleep and no markers");
         } else if on {
@@ -1001,7 +1024,7 @@ fn give(wanted: u8, limit: u32) {
                 ?sleep,
                 unlocker,
                 sleep_with_dlss_fg = should_sl_sleep(sleep, true, unlocker, limit != 0),
-                markers_opt = crate::streamline::markers_to_optimize(),
+                markers_opt = markers,
                 "Reflex: through Streamline"
             );
         } else {
@@ -1009,6 +1032,7 @@ fn give(wanted: u8, limit: u32) {
         }
         set_active(&mut frames, active_after(wanted, given));
         GIVEN_LIMIT.store(limit, Relaxed);
+        GIVEN_MARKERS.store(markers, Relaxed);
         GIVEN.store(wanted, Relaxed);
         return;
     }
@@ -1043,6 +1067,7 @@ fn give(wanted: u8, limit: u32) {
     };
     set_active(&mut frames, active_after(wanted, active));
     GIVEN_LIMIT.store(0, Relaxed);
+    GIVEN_MARKERS.store(markers, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
 
@@ -1544,29 +1569,46 @@ mod tests {
 
     #[test]
     fn parse_limit_accepts_named_modes_and_bounded_microseconds() {
-        for value in ["", "0", "off", "999", "200001", "-1000", "4294967296", "other"] {
-            assert_eq!(parse_limit(value), Limit::Off, "{value}");
+        for value in ["0", "off"] {
+            assert_eq!(parse_limit(value, None), Limit::Off, "{value}");
         }
-        assert_eq!(parse_limit("base"), Limit::Base);
-        assert_eq!(parse_limit("output"), Limit::Output);
+        for value in ["", "base", "999", "200001", "-1000", "4294967296", "other"] {
+            assert_eq!(parse_limit(value, None), Limit::Base, "{value}");
+        }
+        assert_eq!(parse_limit("output", None), Limit::Output);
         for us in [1_000, 16_667, 200_000] {
-            assert_eq!(parse_limit(&us.to_string()), Limit::Fixed(us));
+            assert_eq!(parse_limit(&us.to_string(), None), Limit::Fixed(us));
+        }
+    }
+
+    #[test]
+    fn the_old_frame_limit_switch_turns_only_the_default_off() {
+        for old in ["0", "off", " FALSE ", "no"] {
+            assert_eq!(parse_limit("", Some(old)), Limit::Off, "{old}");
+            assert_eq!(parse_limit("base", Some(old)), Limit::Base, "{old}");
+            assert_eq!(parse_limit("12000", Some(old)), Limit::Fixed(12_000), "{old}");
+        }
+        for old in ["1", "on", ""] {
+            assert_eq!(parse_limit("", Some(old)), Limit::Base, "{old}");
         }
     }
 
     #[test]
     fn sl_limit_us_tracks_the_base_or_rounds_up_each_output_interval() {
         for limit in [Limit::Off, Limit::Base, Limit::Output, Limit::Fixed(12_000)] {
-            assert_eq!(sl_limit_us(limit, false, 33_333, 1), 0);
-            assert_eq!(sl_limit_us(limit, true, 0, 1), 0);
+            for generating in [false, true] {
+                assert_eq!(sl_limit_us(limit, false, 33_333, 1, generating), 0);
+                assert_eq!(sl_limit_us(limit, true, 0, 1, generating), 0);
+            }
         }
-        assert_eq!(sl_limit_us(Limit::Off, true, 33_333, 1), 0);
-        assert_eq!(sl_limit_us(Limit::Base, true, 33_333, 1), 33_333);
-        assert_eq!(sl_limit_us(Limit::Fixed(12_000), true, 33_333, 1), 12_000);
-        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 0), 33_333);
-        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 1), 16_667);
-        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 3), 8_334);
-        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, u32::MAX), 1);
+        assert_eq!(sl_limit_us(Limit::Off, true, 33_333, 1, false), 0);
+        assert_eq!(sl_limit_us(Limit::Base, true, 33_333, 0, false), 33_333);
+        assert_eq!(sl_limit_us(Limit::Base, true, 33_333, 1, true), 0);
+        assert_eq!(sl_limit_us(Limit::Fixed(12_000), true, 33_333, 1, true), 12_000);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 0, true), 33_333);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 1, true), 16_667);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 3, true), 8_334);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, u32::MAX, true), 1);
     }
 
     #[test]
