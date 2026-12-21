@@ -110,6 +110,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_EVIDENCE_TEST_SOURCE_FALLBACK",
     "LARP_TEX_BLOCK_MB",
     "LARP_RECORD_PRIORITY",
+    // Patches of the title's own code: what it draws may change, no pipeline does.
+    "LARP_RECSET_GUARD", "LARP_POOL_FULL", "LARP_JOBPOOL_SCALE", "LARP_HAIR_TILE_SHADOWS",
+    "LARP_OCCLUSION_AVX512", "LARP_WATER_DISTURBER_ORDER", "LARP_JOIN_WAKE",
     "LARP_TITLE_PRIORITY_MAX",
     "LARP_CORES",
     "LARP_AUDIO_CORES",
@@ -1295,6 +1298,8 @@ mod tests {
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
             "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
+            "LARP_RECSET_GUARD", "LARP_POOL_FULL", "LARP_JOBPOOL_SCALE", "LARP_HAIR_TILE_SHADOWS",
+            "LARP_OCCLUSION_AVX512", "LARP_WATER_DISTURBER_ORDER", "LARP_JOIN_WAKE",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1310,7 +1315,7 @@ mod tests {
             "LARP_SEND_AS_PREPARED_UNKNOWN",
             "LARP_SWAP_BUFFERS_UNKNOWN", "LARP_FLIP_REBASE_UNKNOWN",
             "LARP_XMEM_LAZY_COMMIT_UNKNOWN", "LARP_ALLOCATOR_RETIRE_UNKNOWN",
-            "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG", "LARP_D16_BIAS",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
