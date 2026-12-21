@@ -42,6 +42,10 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    /// The depth bias as the title gave it, and whether its depth buffer is
+    /// 16-bit ([`GraphicsState::scale_bias`]).
+    title_bias: i32,
+    d16: bool,
 }
 
 impl Default for GraphicsState {
@@ -96,6 +100,8 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            title_bias: 0,
+            d16: false,
         }
     }
 }
@@ -193,7 +199,31 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// The title's 16-bit depth with stencil, hosted as `D24_UNORM_S8_UINT`
+/// ([`crate::resource::pc_format`]).
+const D16_S8: u32 = 118;
+
+/// A depth bias counts steps of the depth format, and a step of the 16-bit
+/// format is 256 of the 24-bit one's.
+fn d16_bias(bias: i32) -> i32 {
+    bias.saturating_mul(256)
+}
+
+/// `LARP_D16_BIAS` (on by default; `0` hands the title's bias on unscaled).
+/// Adapted from larp-more-better v0.8.1 (`pipeline/host.rs`, GPL-3.0-or-later).
+fn d16_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_D16_BIAS"))
+}
+
 impl GraphicsState {
+    /// The host's depth bias for the title's. A stream may give its
+    /// rasterizer and its depth format in either order, so both ask for it.
+    fn scale_bias(&mut self) {
+        let scaled = self.d16 && d16_bias_on();
+        self.rasterizer.DepthBias = if scaled { d16_bias(self.title_bias) } else { self.title_bias };
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -206,7 +236,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -269,6 +303,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -2961,6 +2997,37 @@ fn root_signature(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn a_16_bit_depth_bias_counts_24_bit_steps_in_either_stream_order() {
+        #[repr(C)]
+        struct Raster(u32, D3D12_RASTERIZER_DESC);
+        assert_eq!([0, 2, -4, i32::MAX, i32::MIN].map(d16_bias), [0, 512, -1024, i32::MAX, i32::MIN]);
+        let raster = Raster(
+            10,
+            D3D12_RASTERIZER_DESC { DepthBias: -4, DepthBiasClamp: 0.5, SlopeScaledDepthBias: 1.5, ..Default::default() },
+        );
+        assert_eq!(std::mem::offset_of!(Raster, 1), 4);
+        let (d16, d24) = ([16, D16_S8], [16, 45u32]);
+        let raster = (10, std::ptr::from_ref(&raster).cast());
+        let depth = |d: &[u32; 2]| (16, d.as_ptr().cast());
+        for order in [[raster, depth(&d16)], [depth(&d16), raster]] {
+            let mut g = GraphicsState::default();
+            for (kind, at) in order {
+                // SAFETY: whole subobjects, above.
+                assert!(unsafe { g.read(kind, at) });
+            }
+            assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+            assert_eq!(g.rasterizer.DepthBias, if d16_bias_on() { -1024 } else { -4 });
+            // The clamp and the slope's share are depths, not steps.
+            assert_eq!((g.rasterizer.DepthBiasClamp, g.rasterizer.SlopeScaledDepthBias), (0.5, 1.5));
+            // The title's own 24-bit depth keeps its bias.
+            let (kind, at) = depth(&d24);
+            // SAFETY: as above.
+            assert!(unsafe { g.read(kind, at) });
+            assert_eq!(g.rasterizer.DepthBias, -4);
+        }
+    }
 
     fn guard_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
         Arc::new(Shader {

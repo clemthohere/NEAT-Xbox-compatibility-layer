@@ -400,9 +400,20 @@ pub fn run(
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());
+    crate::record_sets::install(&hash, image.base());
+    crate::title_pools::install(&hash, image.base());
+    crate::hair::install(&hash, image.base());
+    if crate::on_by_default("LARP_OCCLUSION_AVX512") {
+        larp_hle::occlusion::install_for(&hash, image.base());
+    }
+    if crate::on_by_default("LARP_JOIN_WAKE") {
+        larp_hle::join_wake::install_for(&hash, image.base());
+    }
     crate::weather::install(&hash, image.base());
     crate::district_logos::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+    // SAFETY: the mapped title image, before its threads run.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]

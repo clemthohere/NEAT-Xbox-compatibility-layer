@@ -13,9 +13,11 @@
 
 pub mod firstperson;
 mod host;
+pub mod join_wake;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
+pub mod occlusion;
 pub mod population;
 mod registry;
 pub mod rainrange;
@@ -25,6 +27,7 @@ pub mod settings;
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod water_order;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
