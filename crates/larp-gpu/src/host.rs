@@ -23716,6 +23716,16 @@ impl Host {
                 Ordering::Release,
             );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // Ask for the foreground once per process, ahead of the startup
+            // display mode, so the fit below already sees an active window.
+            if !FOREGROUND_ASKED.swap(true, Ordering::AcqRel) {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    WPARAM(TAKE_FOREGROUND),
+                    LPARAM(0),
+                );
+            }
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
@@ -25399,6 +25409,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             refit_borderless(HWND(hwnd));
             return true;
         }
+        if wparam == TAKE_FOREGROUND {
+            take_foreground(HWND(hwnd));
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -25572,6 +25586,30 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
+
+/// `WM_APP_BORDERLESS` parameter: activate the window the title is first
+/// shown in ([`take_foreground`]).
+const TAKE_FOREGROUND: usize = 4;
+
+/// Set once [`TAKE_FOREGROUND`] has been posted, so a later swap chain
+/// never pulls the game in front of a program the user switched to.
+static FOREGROUND_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Brings the game window to the foreground at startup. Windows only allows
+/// it while the launcher's grant (`AllowSetForegroundWindow`) still holds,
+/// i.e. the user has not given input to another program since clicking
+/// Play; otherwise the request is refused and the taskbar button flashes.
+/// On the window's thread.
+fn take_foreground(hwnd: HWND) {
+    // SAFETY: plain calls on our caller's window, on its thread.
+    unsafe {
+        if GetForegroundWindow() == hwnd || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let taken = SetForegroundWindow(hwnd).as_bool();
+        tracing::info!(taken, "window: asked for the foreground at startup");
+    }
+}
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
