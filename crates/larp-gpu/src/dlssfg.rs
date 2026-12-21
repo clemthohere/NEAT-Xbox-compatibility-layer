@@ -449,6 +449,31 @@ pub(crate) fn generator_effective() -> bool {
     running().is_some() || (wanted().1 != 0 && crate::dlss::on())
 }
 
+/// Whether the adaptive flip pacer (`crate::frame`) leaves the title's flips
+/// alone. Holding them keeps DLSS from presenting any generated picture, so
+/// waiting to see one first never lets go (VODKA #4946): it is enough that a
+/// generator is asked for and can run, through its pauses too.
+pub(crate) fn paces_flips() -> bool {
+    paces_flips_for(
+        OBSERVED.generating(),
+        generator_effective(),
+        crate::xefg::presents() && asked_xess_multiplier() != 0,
+    )
+}
+
+fn paces_flips_for(observed: bool, layer_effective: bool, xess: bool) -> bool {
+    observed || layer_effective || xess
+}
+
+#[test]
+fn a_generator_asked_for_paces_the_flips_before_its_first_picture() {
+    assert!(paces_flips_for(false, true, false));
+    assert!(paces_flips_for(false, false, true));
+    assert!(paces_flips_for(true, false, false));
+    // None asked for, or none that can run: the pacer may hold.
+    assert!(!paces_flips_for(false, false, false));
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
