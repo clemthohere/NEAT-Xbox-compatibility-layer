@@ -854,7 +854,7 @@ mod drive_tests {
         for root in [r"C:\one", r"C:\two"] {
             mount_at('q', Path::new(root));
             assert!(mounted(b'Q') && mounted(b'q'));
-            let expected: Vec<u16> = format!("{root}/child\0").encode_utf16().collect();
+            let expected: Vec<u16> = format!("{root}\\child\0").encode_utf16().collect();
             assert_eq!(translate(&path).unwrap(), expected);
             assert_eq!(narrow(c"Q:/child".as_ptr()).unwrap(), expected);
         }

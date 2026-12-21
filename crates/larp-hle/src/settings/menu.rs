@@ -179,14 +179,19 @@ fn picture_page(key: &str) -> usize {
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "panel_key" | "perf_alerts" => HDR_FX_PAGE,
+        | "panel_scale" | "panel_key" | "perf_alerts"
+        // Neural rendering's switch and scale stay with the upscaler.
+        | "neural_rendering_passes" | "neural_rendering_style" | "neural_rendering_strength"
+        | "neural_rendering_detail" | "neural_rendering_local_tone" | "neural_rendering_skin_detail"
+        | "neural_rendering_auto_mask" | "neural_rendering_preset" => HDR_FX_PAGE,
         _ => PICTURE_PAGE,
     }
 }
 
-/// Visible option indices in the settings table's order.
+/// Visible option indices in the settings table's order, but the second
+/// page's rows of neural rendering's detail right above the overlay's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
+    let mut rows: Vec<usize> = (0..s.opts.len())
         .filter(|&i| {
             let def = s.opts[i].def;
             if def.at_launch() || def.ini_only() {
@@ -197,7 +202,14 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
                 Page::Untested => page == UNTESTED_PAGE,
             }
         })
-        .collect()
+        .collect();
+    if page == HDR_FX_PAGE {
+        rows.sort_by_key(|&i| match s.opts[i].def.key {
+            "panel_scale" | "panel_key" | "perf_alerts" => 2,
+            key => u8::from(key.starts_with("neural_rendering_")),
+        });
+    }
+    rows
 }
 
 fn index(pick: Pick) -> usize {
@@ -1216,7 +1228,7 @@ mod tests {
         assert_eq!(keys(UNTESTED_PAGE), visible(Page::Untested));
         assert!(keys(CONTROLS_PAGE).is_empty());
 
-        assert!(picture.starts_with(&["display_mode", "frame_rate", "upscaler", "upscaler_mode"]));
+        assert!(picture.starts_with(&["display_mode", "frame_rate", "frame_pacing", "upscaler", "upscaler_mode"]));
         assert!(!picture.iter().any(|key| key.starts_with("hdr")));
         for key in ["ray_reconstruction", "frame_generation", "reflex"] {
             assert!(picture[..VISIBLE].contains(&key), "{key}");

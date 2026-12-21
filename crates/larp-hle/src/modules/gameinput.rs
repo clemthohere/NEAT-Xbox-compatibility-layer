@@ -673,7 +673,7 @@ fn alert_key_waits_for_the_settings_menu() {
     // F10 open: the menu hears F11 before the advisor or the title.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
     // Tab three times to Controls, then move to the first binding and press Enter.
-    for vk in [0x09; 3].into_iter().chain([0x28; 10]).chain([0x0d]) {
+    for vk in [0x09; 3].into_iter().chain([0x28; 12]).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
     // Capture refuses the active overlay key so players cannot create a dead
