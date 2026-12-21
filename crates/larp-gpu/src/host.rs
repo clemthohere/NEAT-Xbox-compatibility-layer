@@ -17614,6 +17614,7 @@ impl Host {
         if crate::poolheap::reset_due() {
             // Later submissions do not name superseded slots. Only drain
             // if the original boundary still hasn't landed after eight frames.
+            // No pool, view or slot lock is held while waiting for the relay.
             let keys = crate::poolheap::reset_views().or_else(|| {
                 if !crate::poolheap::reset_overdue() {
                     return None;
@@ -17623,7 +17624,9 @@ impl Host {
             });
             if let Some(keys) = keys {
                 let slots = crate::descriptor::unmake_reset_views(&keys);
-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+                if slots > 0 {
+                    tracing::info!(slots, "view slots: cleared of the targets the title let go");
+                }
             }
         }
         let behind = late && flying();
