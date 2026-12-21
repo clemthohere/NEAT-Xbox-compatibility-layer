@@ -195,7 +195,17 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if !crate::host::on_wine() {
+        return;
+    }
+    if let Some(config) = crate::host::vkd3d_reports_faults() {
+        tracing::warn!(
+            config,
+            "vkd3d-proton: with fault or breadcrumbs in VKD3D_CONFIG it gives up on a wait for the card \
+             after 5 s and reports the device lost; keep it for a capture run, not for play"
+        );
+    }
+    if DIR.get().is_none() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
@@ -1269,10 +1279,25 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
 /// Checkpoint a short startup even if the next sweep or normal exit
 /// never happens. The progress thread never waits for disk I/O.
 pub(super) fn startup_drained() {
-    if metadata_pending() {
+    // Even an unchanged, fully warm manifest needs a post-drain checkpoint.
+    let checkpoint = super::manifest::mode() != super::manifest::Mode::Off
+        && crate::cache_gc::startup_drained();
+    if checkpoint || metadata_pending() {
         request_save();
     }
     report_cache_reuse("startup");
+}
+
+pub(super) fn gc_idle() -> bool {
+    super::make::waiting() == 0 && super::make::making_now() == 0
+        && !super::make::bulk_building() && COUNTS.queue.load(Acquire) == 0
+        && write_failures() == 0 && !super::manifest::waiting()
+}
+
+pub(super) fn gc_removed(key: &[u8; 16]) {
+    if let Some(index) = DISK_INDEX.get() {
+        index.remove(key);
+    }
 }
 
 fn request_save() {
