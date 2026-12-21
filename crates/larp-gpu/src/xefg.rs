@@ -184,7 +184,7 @@ pub(crate) fn on() -> bool {
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
-/// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
+/// presenting thread holds it through XeLL's wait ([`begin`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
     startup() == Startup::Active
 }
@@ -369,9 +369,63 @@ struct Running {
     flags: u32,
     enabled: bool,
     tagged: bool,
-    /// The frame id last given to `xellSleep`.
-    slept: Option<u32>,
+    /// The frame id last begun: given to `xellSleep`, then marked `XELL_SIMULATION_START` ([`begin`]).
+    begun: Option<u32>,
+    /// The title's frame time, told to Intel's swap chain with each frame ([`FrameConstants::frame_render_time`]).
+    frame_time: FrameTime,
     meter: Meter,
+}
+
+impl Running {
+    fn new(fg: Handle, xell: Handle, flags: u32) -> Running {
+        Running {
+            fg, xell, id: 0, flags, enabled: false, tagged: false, begun: None, frame_time: FrameTime::default(),
+            meter: Meter::new(),
+        }
+    }
+}
+
+/// The frame times XeSS FG is told, in milliseconds: shorter ones are held to the low end, and a gap past the
+/// high end (a loading screen, a pause, a window drag) starts the estimate anew rather than counting as a frame.
+const FRAME_TIME_MS: std::ops::RangeInclusive<f32> = 1.0..=250.0;
+/// The share of a new frame time taken into the estimate (one eighth: about the last eight frames).
+const FRAME_TIME_WEIGHT: f32 = 0.125;
+/// A frame time counts no further than this factor from the estimate. One 40 ms streaming hitch at a steady 26 ms
+/// moves the estimate by under 1 ms (not the 1.75 ms an unclamped eighth would), so the generated frames that pace
+/// off it keep their cadence; a lasting change of rate still moves it by up to about 3% a frame.
+const FRAME_TIME_SPREAD: f32 = 1.25;
+
+/// A smoothed frame time that a single long or short frame cannot throw off, for XeSS FG's `frameRenderTime`
+/// (adapted from Tequila v0.5.0 5652dfb, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameTime {
+    last: Option<std::time::Instant>,
+    /// 0: not known yet.
+    smoothed_ms: f32,
+}
+
+impl FrameTime {
+    /// A frame begins at `now` (once a frame, at the same point of each): the smoothed time of the frames before it
+    /// in milliseconds, within [`FRAME_TIME_MS`], or 0 while not known (the first frame, the first after a gap).
+    fn tick(&mut self, now: std::time::Instant) -> f32 {
+        let Some(last) = self.last.replace(now) else {
+            return 0.0;
+        };
+        let ms = now.saturating_duration_since(last).as_secs_f32() * 1000.0;
+        if ms > *FRAME_TIME_MS.end() {
+            self.smoothed_ms = 0.0;
+            return 0.0;
+        }
+        let ms = ms.max(*FRAME_TIME_MS.start());
+        self.smoothed_ms = if self.smoothed_ms == 0.0 { ms } else { smooth_frame_time(self.smoothed_ms, ms) };
+        self.smoothed_ms
+    }
+}
+
+/// `estimate` moved toward `sample`, the sample first held within [`FRAME_TIME_SPREAD`] of the estimate.
+fn smooth_frame_time(estimate: f32, sample: f32) -> f32 {
+    let held = sample.clamp(estimate / FRAME_TIME_SPREAD, estimate * FRAME_TIME_SPREAD);
+    (estimate + FRAME_TIME_WEIGHT * (held - estimate)).clamp(*FRAME_TIME_MS.start(), *FRAME_TIME_MS.end())
 }
 
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
@@ -575,10 +629,7 @@ fn build(
         multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
-    let running = Running {
-        fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
-        tagged: false, slept: None, meter: Meter::new(),
-    };
+    let running = Running::new(generation.transfer(), latency.transfer(), flags);
     Ok((swap_chain, running, most))
 }
 
@@ -612,13 +663,9 @@ pub(crate) fn tag(
     let r = running.as_mut()?;
     let api = api()?;
     let id = r.id;
-    sleep(api, r);
-    // SAFETY: a live XeLL context; markers of the frame's id.
-    unsafe {
-        for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-            (api.xell_marker)(r.xell, id, marker);
-        }
-    }
+    submitting(api, r);
+    // Every frame, whether it generates or not, so the time stays the title's rate across pauses.
+    let frame_ms = r.frame_time.tick(std::time::Instant::now());
     r.tagged = false;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
@@ -652,7 +699,10 @@ pub(crate) fn tag(
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
         reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        // "Frame time (inverse of the current frame rate) in milliseconds, 0 if not available" (Intel's guide): off
+        // Intel cards its swap chain checks its pacing of the real and generated frames against it. Smoothed, so a
+        // single streaming hitch does not jolt the frames generated after it.
+        frame_render_time: frame_ms,
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
@@ -684,13 +734,18 @@ pub(crate) fn tag(
     Some([input.depth, input.vectors])
 }
 
-fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
-    slept.replace(id) != Some(id)
+fn claim_begin(begun: &mut Option<u32>, id: u32) -> bool {
+    begun.replace(id) != Some(id)
 }
 
-/// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
-fn sleep(api: &Api, r: &mut Running) {
-    if claim_sleep(&mut r.slept, r.id) {
+/// The frame of `r.id` begins, once per id: XeLL's wait (the first XeLL call with a new id while latency reduction
+/// is on), then `XELL_SIMULATION_START`, the first marker of a frame. Normally right after the present before it
+/// ([`after_present`]), so XeLL sees the frame's whole time on the CPU, from its start to its present; the first
+/// frame begins at its tagging ([`submitting`]). Before this, all three of SIMULATION_START, SIMULATION_END and
+/// RENDERSUBMIT_START were sent together at tagging, so XeLL saw frames with no CPU time (adapted from Tequila
+/// v0.5.0 5652dfb, GPL-3.0-or-later).
+fn begin(api: &Api, r: &mut Running) {
+    if claim_begin(&mut r.begun, r.id) {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
         let code = unsafe { (api.xell_sleep)(r.xell, r.id) };
@@ -700,6 +755,29 @@ fn sleep(api: &Api, r: &mut Running) {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         r.meter.sleep_ms += f64::from(ms);
         r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+        // SAFETY: as above; the wait for this id has returned.
+        unsafe { (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_START) };
+    }
+}
+
+/// The frame's work is done on the CPU and its copy into the back buffer is being recorded ([`tag`]): the
+/// simulation ends and the submission starts.
+fn submitting(api: &Api, r: &mut Running) {
+    begin(api, r);
+    // SAFETY: a live XeLL context; markers of the frame's id.
+    unsafe {
+        (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_END);
+        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_START);
+    }
+}
+
+/// Right before the present: the submission ends, the swap chain is told the frame's id, the present starts.
+fn presenting(api: &Api, r: &Running) {
+    // SAFETY: live contexts.
+    unsafe {
+        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
+        (api.set_present_id)(r.fg, r.id);
+        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
     }
 }
 
@@ -722,15 +800,10 @@ pub(crate) fn before_present() {
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
     let Some(r) = running.as_ref() else { return };
     let Some(api) = api() else { return };
-    // SAFETY: live contexts.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
-    }
+    presenting(api, r);
 }
 
-/// Right after the present call: what the present showed.
+/// Right after the present call: what the present showed; the next frame begins ([`begin`]).
 pub(crate) fn after_present() {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
@@ -744,12 +817,12 @@ pub(crate) fn after_present() {
     r.id = r.id.wrapping_add(1);
     if status_code != SUCCESS {
         crate::dlssfg::OBSERVED.clear();
-        sleep(api, r);
+        begin(api, r);
         return;
     }
     r.meter.presented(status.frames_presented);
-    // The next frame starts here on the presenting thread: XeLL's wait for it.
-    sleep(api, r);
+    // The next frame starts here on the presenting thread: XeLL's wait for it, then its SIMULATION_START.
+    begin(api, r);
     if r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
@@ -780,10 +853,10 @@ mod tests {
             assert_eq!(phase(false, state as u8), Startup::Disabled);
             assert_eq!(phase(true, state as u8), state);
         }
-        let mut slept = None;
+        let mut begun = None;
         for id in [0, 1, u32::MAX, 0] {
-            assert!(claim_sleep(&mut slept, id));
-            assert!(!claim_sleep(&mut slept, id));
+            assert!(claim_begin(&mut begun, id));
+            assert!(!claim_begin(&mut begun, id));
         }
     }
 
