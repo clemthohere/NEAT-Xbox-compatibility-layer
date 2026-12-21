@@ -5,7 +5,8 @@
 //! cull against it. Its code for that is written for the console's CPU: 128
 //! and 256 bits wide and spilling most of its registers. Four functions are
 //! replaced, with the same arithmetic in the same order, so every byte they
-//! write is the byte the title would have written:
+//! write is the byte the title would have written (but for a NaN's sign, which
+//! Rust leaves open and no comparison sees):
 //!
 //! - [`MESH`]: transforms a mesh's vertices and bins its triangles;
 //! - [`TRIANGLE`]: sets one triangle up and puts it on the tiles' lists;
@@ -1656,7 +1657,7 @@ mod tests {
     }
 
     /// 16-byte aligned, as the title's graph and tiles are.
-    #[derive(Clone, PartialEq)]
+    #[derive(Clone)]
     struct Graph(Vec<u128>);
 
     impl Graph {
@@ -1668,6 +1669,18 @@ mod tests {
             graph.put(GRAPH_Z_THRESH_OFF, z_thresh.to_bits());
             graph.put(GRAPH_FLAGS_OFF, flags);
             graph
+        }
+
+        /// The first word where `other` differs. In a triangle's numbers any two NaNs are one: Rust's `fmsub`
+        /// may negate its last operand, and with it a NaN's sign, where the instruction does not.
+        fn differs(&self, other: &Self) -> Option<String> {
+            let words = |graph: &Self| -> Vec<u32> {
+                graph.0.iter().flat_map(|&w| [w, w >> 32, w >> 64, w >> 96].map(|w| w as u32)).collect()
+            };
+            words(self).into_iter().zip(words(other)).enumerate().find_map(|(i, (a, b))| {
+                let nan = i * 4 >= GRAPH_TRI_BUFFER_OFF && f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan();
+                (a != b && !nan).then(|| format!("+{:#x}: {a:08x} and {b:08x}", i * 4))
+            })
         }
 
         fn at(&mut self) -> *mut u8 {
@@ -1735,8 +1748,8 @@ mod tests {
     const MATRIX: [[f32; 4]; 4] =
         [[30.0, 0.0, 0.0, 0.0], [0.0, 22.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.1], [64.0, 36.0, 2.0, 1.5]];
 
-    /// Every function of `ours` over random and awkward input, each result bit
-    /// for bit what `reference` writes.
+    /// Every function of `ours` over random and awkward input, each result what
+    /// `reference` writes, bit for bit but for the NaNs of [`Graph::differs`].
     fn same(reference: &Set, ours: &Set) {
         let mut rng = Rng(0xc0de_5120_2026_1219);
         let odd = [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 32.0, 24.0, -5.0, 128.0];
@@ -1760,7 +1773,7 @@ mod tests {
             let (index, base) = (case as i32 % 32, case as i32 / 32 % 64);
             let expected = theirs.triangle(reference, &corners, index, base);
             assert_eq!(mine.triangle(ours, &corners, index, base), expected, "triangle {case}: {corners:?}");
-            assert!(mine == theirs, "triangle {case}: {corners:?} leaves another graph");
+            assert_eq!(mine.differs(&theirs), None, "triangle {case}: {corners:?} leaves another graph");
             binned += expected;
         }
         assert!(binned > 1000, "only {binned} triangles were binned");
@@ -1790,7 +1803,7 @@ mod tests {
                 (0..count.max(3)).map(|_| (rng.next() % vertices.max(1) as u32) as u8).collect();
             theirs.mesh(reference, &verts, &indices, (count, vertices));
             mine.mesh(ours, &verts, &indices, (count, vertices));
-            assert!(mine == theirs, "mesh {case} of {vertices} vertices and {count} indices");
+            assert_eq!(mine.differs(&theirs), None, "mesh {case} of {vertices} vertices and {count} indices");
             emitted += theirs.get(GRAPH_TRI_COUNT_OFF) - before;
         }
         assert!(emitted > 1000, "only {emitted} triangles were emitted");
