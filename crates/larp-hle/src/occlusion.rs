@@ -1723,6 +1723,10 @@ mod tests {
 
         /// Draw triangles into the tile at `origin`, as `small` or large ones.
         fn draw(&mut self, set: &Set, small: bool, ids: &[u16], depth: &mut Tile, origin: [f32; 2]) {
+            // The title's loop over the small ones reads the first before it looks at the count.
+            if ids.is_empty() {
+                return;
+            }
             let origin = [origin[0], origin[1], origin[0], origin[0]];
             // SAFETY: triangles this graph holds, and one tile's samples.
             unsafe {
