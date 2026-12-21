@@ -1370,6 +1370,7 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    larp_hle::modules::placement::recording_thread();
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
     if !larp_tracy::ON {
         return record();
@@ -1384,18 +1385,20 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// Install the phase hook for profiling or opt-in recording priority.
+/// Install the phase hook for profiling, opt-in recording priority or
+/// recording threads that run apart from the title's others.
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
+    let apart = larp_hle::modules::placement::recording_apart();
     // Also with the card's time summed (`LARP_CARD_TIMES`), which reports
     // it by phase.
     let card_times = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
-    if !larp_tracy::ON && !priority && !card_times {
+    if !larp_tracy::ON && !priority && !card_times && !apart {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!(priority, "hook: no render phase hook for this build");
+        tracing::warn!(priority, apart, "hook: no render phase hook for this build");
         return;
     };
     if larp_tracy::ON || card_times {
@@ -1405,8 +1408,8 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
+        Ok(()) => tracing::info!(priority, apart, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!(priority, apart, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
     }
 }
 

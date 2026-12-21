@@ -57,6 +57,16 @@
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
 //!
+//! `LARP_RECORD_CORES` says, in `split`, where the threads that record the
+//! title's render phases run (its recording threads and its render thread,
+//! each from its first phase on, [`recording_thread`]): `layer`, with the
+//! layer's frame threads; `first`, the same with the two core complexes
+//! exchanged, so that these run on the better one ([`better`]) and the
+//! title's others on the second; or `title`, with the title's others. Those,
+//! the update's jobs above all, run at the same time as the recording and
+//! keep four of the eight cores busy: beside them the five recording threads
+//! took 23.5 ms a frame each, and 17.3 where the update slept meanwhile.
+//!
 //! `LARP_AUDIO_CORES` defaults to `fast` (follow the frame pool). `primary`
 //! avoids SMT siblings for audio alone and `all` leaves layer audio workers unbound.
 //! With `LARP_CORES=title`, title audio threads keep their translated masks
@@ -431,12 +441,12 @@ fn chosen() -> Placement {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
     };
-    let selected = select_cores(&cores, allowed as u64, better, fast, mode());
+    let mut selected = select_cores(&cores, allowed as u64, better, fast, mode());
     if matches!(mode(), Mode::Title | Mode::Free) {
         return selected;
     }
     let physical = selected.physical;
-    let Some(wanted) = selected.bound else {
+    let Some(mut wanted) = selected.bound else {
         larp_gpu::list::set_stream_topology(physical, 0);
         tracing::info!(
             processors = listed(allowed as u64),
@@ -444,13 +454,20 @@ fn chosen() -> Placement {
         );
         return selected;
     };
-    let layer = if mode() == Mode::Split {
+    let mut layer = if mode() == Mode::Split {
         assign(better, fast, allowed as u64, true).map_or(0, |(_, l)| l)
     } else {
         0
     };
-    LAYER_MASK.store(layer, Relaxed);
+    // (The second complex in either order: compiles and decompression stay
+    // off the better one.)
     BACKGROUND_MASK.store(if layer != 0 { layer } else { spare_cores(allowed as u64, fast) }, Relaxed);
+    if layer != 0 && RecordCores::get() == RecordCores::First {
+        (wanted, layer) = (layer as usize, wanted as u64);
+        selected.bound = Some(wanted);
+        selected.primary = None;
+    }
+    LAYER_MASK.store(layer, Relaxed);
     larp_gpu::set_layer_cores(layer);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
@@ -477,6 +494,53 @@ fn assign(better: u64, fast: u64, allowed: u64, split: bool) -> Option<(u64, u64
     }
     let rest = fast & allowed & !title;
     Some((title, if split && rest.count_ones() >= 8 { rest } else { 0 }))
+}
+
+/// `LARP_RECORD_CORES` (the module's text).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RecordCores {
+    Title,
+    Layer,
+    First,
+}
+
+impl RecordCores {
+    fn parse(asked: Option<&str>) -> Self {
+        match asked.map(str::trim) {
+            Some("layer") => Self::Layer,
+            Some("first") => Self::First,
+            None | Some("" | "title") => Self::Title,
+            Some(other) => {
+                tracing::warn!("thread placement: unknown LARP_RECORD_CORES={other}, using title (title, layer or first)");
+                Self::Title
+            }
+        }
+    }
+
+    fn get() -> Self {
+        static ASKED: OnceLock<RecordCores> = OnceLock::new();
+        *ASKED.get_or_init(|| Self::parse(std::env::var("LARP_RECORD_CORES").ok().as_deref()))
+    }
+}
+
+/// Whether the threads that record run apart from the title's others.
+pub fn recording_apart() -> bool {
+    LAYER_MASK.load(Relaxed) != 0 && RecordCores::get() != RecordCores::Title
+}
+
+/// The calling thread is about to record a render phase of the title's: from
+/// the first on it runs on the layer's processors ([`recording_apart`]).
+pub fn recording_thread() {
+    thread_local! { static PLACED: Cell<bool> = const { Cell::new(false) }; }
+    if !recording_apart() || PLACED.replace(true) {
+        return;
+    }
+    let mask = LAYER_MASK.load(Relaxed) as usize;
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let done = set(current_thread(), mask) != 0;
+    // SAFETY: no arguments.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    tracing::info!(thread, done, processors = listed(mask as u64), "thread placement: a recording thread runs apart from the title's others");
 }
 
 /// Whose a bound thread is.
@@ -1179,6 +1243,16 @@ pub(crate) mod tests {
         let fast = fastest_mask(&cores).unwrap();
         let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
         (selected.bound.unwrap_or(allowed as usize).count_ones() as usize, selected.physical)
+    }
+
+    #[test]
+    fn recording_stays_with_the_title_unless_asked() {
+        use super::RecordCores;
+        for value in [None, Some(""), Some("title"), Some("what")] {
+            assert_eq!(RecordCores::parse(value), RecordCores::Title);
+        }
+        assert_eq!(RecordCores::parse(Some(" layer ")), RecordCores::Layer);
+        assert_eq!(RecordCores::parse(Some("first")), RecordCores::First);
     }
 
     #[test]
