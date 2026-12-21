@@ -2225,16 +2225,17 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
-/// The processors the layer's frame threads and background work run on,
-/// apart from the title's threads (`larp-hle`'s placement,
-/// `LARP_CORES=split`); 0: not apart.
+/// The processors the layer's background work runs on, apart from the
+/// title's threads (`larp-hle`'s placement, `LARP_CORES=split`); 0: not
+/// apart, or some of the title's threads run there too.
 static LAYER_CORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Says where the layer's threads run apart from the title's (0: not
-/// apart), and has the D3D runtime's background threads bound there too
-/// ([`pin_driver_threads`]).
-pub fn set_layer_cores(mask: u64) {
-    LAYER_CORES.store(mask, Ordering::Relaxed);
+/// Says where the layer's background work runs (0: with the title's
+/// threads), and has the D3D runtime's background threads bound there too
+/// ([`pin_driver_threads`]). `apart`: none of the title's threads are bound
+/// there, so compiles need not make way.
+pub fn set_background_cores(mask: u64, apart: bool) {
+    LAYER_CORES.store(if apart { mask } else { 0 }, Ordering::Relaxed);
     if mask != 0 {
         pin_driver_threads(mask);
     }

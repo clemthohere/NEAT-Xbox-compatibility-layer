@@ -459,8 +459,9 @@ fn chosen() -> Placement {
     } else {
         0
     };
-    // (The second complex in either order: compiles and decompression stay
-    // off the better one.)
+    // The second complex in either order: compiles and decompression stay
+    // off the better one.
+    let second = layer;
     BACKGROUND_MASK.store(if layer != 0 { layer } else { spare_cores(allowed as u64, fast) }, Relaxed);
     if layer != 0 && RecordCores::get() == RecordCores::First {
         (wanted, layer) = (layer as usize, wanted as u64);
@@ -468,7 +469,7 @@ fn chosen() -> Placement {
         selected.primary = None;
     }
     LAYER_MASK.store(layer, Relaxed);
-    larp_gpu::set_layer_cores(layer);
+    larp_gpu::set_background_cores(if layer != 0 { second } else { 0 }, !recording_apart());
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),
