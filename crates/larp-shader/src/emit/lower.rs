@@ -465,6 +465,11 @@ pub(crate) fn env_switch_value(value: Option<&str>) -> bool {
         None => true,
     }
 }
+/// Added to a fetched 16-bit step before `v_cvt_u32_f32` (`Lower::fetched_step`):
+/// larger than 24-bit depth stand-in rounding error across all 65,536 values,
+/// and too small to cross an integer step boundary.
+/// Adapted from larp-ultimate v0.7 (GPL-3.0-or-later).
+const STEP_BIAS: f32 = 1.0 / 64.0;
 
 /// The DXIL shape of an image access `name` of the console's 2D array dimension: a 2D array
 /// (7), or a cube array (9) where the program in hand samples one
@@ -9089,6 +9094,41 @@ impl<'a> Lower<'a> {
         mine
     }
 
+    /// Whether `inst` is a `v_cvt_u32_f32` converting a 16-bit step fetched
+    /// from an image (`v_mul[_legacy]_f32(image_load(...), 65535.0)`).
+    /// Adapted from larp-ultimate v0.7 (GPL-3.0-or-later).
+    fn fetched_step(&self, inst: &Inst) -> bool {
+        let def = |v: Value| {
+            self.x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let source = |i: &Inst, operand: Option<&Operand>| match operand {
+            Some(&Operand::Vector { reg, .. }) => i.read(Reg::V(reg)).and_then(def),
+            _ => None,
+        };
+        let Fields::Valu(convert) = &inst.fields else {
+            return false;
+        };
+        let Some(product) = source(inst, convert.src.first()) else {
+            return false;
+        };
+        let Fields::Valu(factors) = &product.fields else {
+            return false;
+        };
+        let steps = Operand::Literal(65535.0f32.to_bits());
+        matches!(product.name(), "v_mul_f32" | "v_mul_legacy_f32")
+            && factors.src.iter().take(2).any(|s| *s == steps)
+            && factors
+                .src
+                .iter()
+                .take(2)
+                .any(|s| source(product, Some(s)).is_some_and(|d| d.name().starts_with("image_load")))
+    }
+
     // Submerged volume partition from larp-more-better (GPL-3.0-or-later), #90.
     /// Traces a 3D volume coordinate `v_cvt_u32_f32(v_mul[_legacy]_f32(cols_scalar, uv))` back
     /// to its scalar column-count operand `cols_scalar`.
@@ -14600,6 +14640,10 @@ impl<'a> Lower<'a> {
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
+                if name == "v_cvt_u32_f32" && self.fetched_step(inst) {
+                    let bias = self.s.m.f32(STEP_BIAS.to_bits());
+                    a = self.s.m.bin(c, Bin::Add, a, bias);
+                }
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
