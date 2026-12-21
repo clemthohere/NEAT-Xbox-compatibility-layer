@@ -188,9 +188,10 @@ fn picture_page(key: &str) -> usize {
     }
 }
 
-/// Visible option indices in the settings table's order.
+/// Visible option indices in the settings table's order, but the second
+/// page's rows of neural rendering's detail right above the overlay's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
+    let mut rows: Vec<usize> = (0..s.opts.len())
         .filter(|&i| {
             let def = s.opts[i].def;
             if def.at_launch() || def.ini_only() {
@@ -201,7 +202,14 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
                 Page::Untested => page == UNTESTED_PAGE,
             }
         })
-        .collect()
+        .collect();
+    if page == HDR_FX_PAGE {
+        rows.sort_by_key(|&i| match s.opts[i].def.key {
+            "panel_scale" | "panel_key" | "perf_alerts" => 2,
+            key => u8::from(key.starts_with("neural_rendering_")),
+        });
+    }
+    rows
 }
 
 fn index(pick: Pick) -> usize {
