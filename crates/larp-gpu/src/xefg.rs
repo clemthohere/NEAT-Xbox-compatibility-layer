@@ -771,6 +771,24 @@ fn submitting(api: &Api, r: &mut Running) {
     }
 }
 
+/// Right after the present: it ends, what it showed is read (`None`: nothing known of it), and the next frame
+/// begins on the presenting thread ([`begin`]).
+fn presented(api: &Api, r: &mut Running) -> Option<PresentStatus> {
+    let mut status = PresentStatus::default();
+    // SAFETY: live contexts and room for the answer.
+    let status_code = unsafe {
+        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
+        (api.last_status)(r.fg, &mut status)
+    };
+    r.id = r.id.wrapping_add(1);
+    let known = status_code == SUCCESS;
+    if known {
+        r.meter.presented(status.frames_presented);
+    }
+    begin(api, r);
+    known.then_some(status)
+}
+
 /// Right before the present: the submission ends, the swap chain is told the frame's id, the present starts.
 fn presenting(api: &Api, r: &Running) {
     // SAFETY: live contexts.
@@ -808,21 +826,10 @@ pub(crate) fn after_present() {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    let mut status = PresentStatus::default();
-    // SAFETY: live contexts and room for the answer.
-    let status_code = unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status)
-    };
-    r.id = r.id.wrapping_add(1);
-    if status_code != SUCCESS {
+    let Some(status) = presented(api, r) else {
         crate::dlssfg::OBSERVED.clear();
-        begin(api, r);
         return;
-    }
-    r.meter.presented(status.frames_presented);
-    // The next frame starts here on the presenting thread: XeLL's wait for it, then its SIMULATION_START.
-    begin(api, r);
+    };
     if r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
@@ -919,6 +926,154 @@ mod tests {
             let expected: &[usize] = match failure { 2..=3 => &[1], 4..=11 => &[2, 1], _ => &[] };
             assert_eq!(*held_order(), expected);
             held_order().clear();
+        }
+    }
+
+    /// What Intel's libraries were asked, in order (on this thread).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Call {
+        Sleep(u32),
+        Marker(u32, u32),
+        PresentId(u32),
+        Status,
+    }
+
+    thread_local! {
+        static CALLS: std::cell::RefCell<Vec<Call>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn calls() -> Vec<Call> {
+        CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    fn call(c: Call) -> i32 {
+        CALLS.with(|calls| calls.borrow_mut().push(c));
+        SUCCESS
+    }
+
+    /// Intel's libraries as far as the frame's markers go: every call recorded or answered with success.
+    fn recording_api() -> Api {
+        unsafe extern "C" fn one(_: Handle) -> i32 { SUCCESS }
+        unsafe extern "C" fn create(_: *mut c_void, _: *mut Handle) -> i32 { SUCCESS }
+        unsafe extern "C" fn logging(_: Handle, _: u32, _: LogFn, _: *mut c_void) -> i32 { SUCCESS }
+        unsafe extern "C" fn two(_: Handle, _: Handle) -> i32 { SUCCESS }
+        unsafe extern "C" fn init(_: Handle, _: HWND, _: *const DXGI_SWAP_CHAIN_DESC1, _: *const c_void, _: *mut c_void, _: *mut c_void, _: *const InitParams) -> i32 { SUCCESS }
+        unsafe extern "C" fn chain(_: Handle, _: *const GUID, _: *mut *mut c_void) -> i32 { SUCCESS }
+        unsafe extern "C" fn properties(_: Handle, _: *mut Properties) -> i32 { SUCCESS }
+        unsafe extern "C" fn count(_: Handle, _: u32) -> i32 { SUCCESS }
+        unsafe extern "C" fn resource(_: Handle, _: *mut c_void, _: u32, _: *const ResourceData) -> i32 { SUCCESS }
+        unsafe extern "C" fn constants(_: Handle, _: u32, _: *const FrameConstants) -> i32 { SUCCESS }
+        unsafe extern "C" fn present_id(_: Handle, id: u32) -> i32 { call(Call::PresentId(id)) }
+        unsafe extern "C" fn status(_: Handle, out: *mut PresentStatus) -> i32 {
+            // SAFETY: the caller's room for the answer.
+            unsafe { *out = PresentStatus { frames_presented: 2, frame_gen_result: SUCCESS, is_frame_gen_enabled: 1 } };
+            call(Call::Status)
+        }
+        unsafe extern "C" fn mode(_: Handle, _: *const SleepParams) -> i32 { SUCCESS }
+        unsafe extern "C" fn sleep(_: Handle, id: u32) -> i32 { call(Call::Sleep(id)) }
+        unsafe extern "C" fn marker(_: Handle, id: u32, kind: u32) -> i32 { call(Call::Marker(id, kind)) }
+        Api {
+            destroy: one, xell_destroy: one, create, set_logging: logging, set_latency: two, init_from_desc: init,
+            swap_chain_ptr: chain, properties, set_interpolated: count, set_enabled: count, tag_resource: resource,
+            tag_constants: constants, set_present_id: present_id, last_status: status, xell_create: create,
+            xell_sleep_mode: mode, xell_sleep: sleep, xell_marker: marker,
+        }
+    }
+
+    #[test]
+    fn xell_markers_bracket_the_whole_frame_from_its_start_to_its_present() {
+        use Call::{Marker, PresentId, Sleep, Status};
+        let api = recording_api();
+        let mut r = Running::new(null_mut(), null_mut(), INIT_INVERTED_DEPTH);
+        calls();
+        // The first frame begins at its tagging: XeLL's wait, then SIMULATION_START, before its other markers.
+        submitting(&api, &mut r);
+        assert_eq!(calls(), [
+            Sleep(0), Marker(0, XELL_SIMULATION_START), Marker(0, XELL_SIMULATION_END), Marker(0, XELL_RENDERSUBMIT_START),
+        ]);
+        presenting(&api, &r);
+        assert_eq!(calls(), [Marker(0, XELL_RENDERSUBMIT_END), PresentId(0), Marker(0, XELL_PRESENT_START)]);
+        // After the present the next frame begins at once, its simulation timed from here (not from its tagging).
+        assert_eq!(presented(&api, &mut r).map(|s| s.frames_presented), Some(2));
+        assert_eq!(calls(), [Marker(0, XELL_PRESENT_END), Status, Sleep(1), Marker(1, XELL_SIMULATION_START)]);
+        // Its tagging neither waits nor starts it again.
+        submitting(&api, &mut r);
+        assert_eq!(calls(), [Marker(1, XELL_SIMULATION_END), Marker(1, XELL_RENDERSUBMIT_START)]);
+        presenting(&api, &r);
+        presented(&api, &mut r);
+        assert_eq!(calls()[5..], [Sleep(2), Marker(2, XELL_SIMULATION_START)]);
+        submitting(&api, &mut r);
+        presenting(&api, &r);
+        presented(&api, &mut r);
+        calls();
+
+        // Over many frames, each id sees its wait first, then all six markers once and in order, and the swap
+        // chain is given the same id before its present.
+        for _ in 0..5 {
+            submitting(&api, &mut r);
+            presenting(&api, &r);
+            presented(&api, &mut r);
+        }
+        let all = calls();
+        for id in 4..8 {
+            let of: Vec<Call> = all
+                .iter()
+                .copied()
+                .filter(|c| matches!(c, Sleep(i) | Marker(i, _) | PresentId(i) if *i == id))
+                .collect();
+            let mut expected = vec![Sleep(id)];
+            expected.extend((XELL_SIMULATION_START..=XELL_PRESENT_START).map(|m| Marker(id, m)));
+            expected.insert(5, PresentId(id));
+            expected.push(Marker(id, XELL_PRESENT_END));
+            assert_eq!(of, expected, "frame {id}");
+        }
+        // Frame 8 has begun (waited, simulation started) and nothing more.
+        assert_eq!(all[all.len() - 2..], [Sleep(8), Marker(8, XELL_SIMULATION_START)]);
+    }
+
+    #[test]
+    fn the_frame_time_shrugs_off_one_hitch_and_follows_a_lasting_change() {
+        use std::time::{Duration, Instant};
+        let ms = |v: f32| Duration::from_secs_f32(v / 1000.0);
+        let mut at = Instant::now();
+        let mut t = FrameTime::default();
+        // The first frame has no frame before it.
+        assert_eq!(t.tick(at), 0.0);
+        let mut step = |t: &mut FrameTime, v: f32| {
+            at += ms(v);
+            t.tick(at)
+        };
+        // A steady 38.7 FPS base: the estimate is the frame time.
+        for _ in 0..30 {
+            step(&mut t, 25.8);
+        }
+        let steady = step(&mut t, 25.8);
+        assert!((steady - 25.8).abs() < 0.01, "{steady}");
+        // One 40 ms streaming frame: under 1 ms off, and the next ten frames stay within it.
+        let hitch = step(&mut t, 40.0);
+        assert!(hitch > steady && hitch - steady < 1.0, "{hitch}");
+        for _ in 0..10 {
+            let after = step(&mut t, 25.8);
+            assert!((after - steady).abs() < 1.0, "{after}");
+        }
+        // Unclamped, the eighth of one hitch would have moved it 1.75 ms.
+        assert!(smooth_frame_time(25.8, 40.0) - 25.8 < 0.82);
+        assert!(25.8 - smooth_frame_time(25.8, 1.0) < 0.65);
+        // A lasting change of rate (to 40 ms) is followed within thirty frames.
+        let mut last = 0.0;
+        for _ in 0..30 {
+            last = step(&mut t, 40.0);
+        }
+        assert!((last - 40.0).abs() < 1.0, "{last}");
+        // A gap past 250 ms (a pause, a loading screen) is not a frame: unknown, then seeded anew.
+        assert_eq!(step(&mut t, 400.0), 0.0);
+        assert!((step(&mut t, 16.7) - 16.7).abs() < 0.01);
+        // Within range always: a frame time under 1 ms counts as 1 ms.
+        let mut fast = FrameTime::default();
+        fast.tick(at);
+        assert_eq!(fast.tick(at), *FRAME_TIME_MS.start());
+        for (estimate, sample) in [(1.0, 0.0), (250.0, 250.0), (250.0, 1e9), (1.0, f32::MAX)] {
+            assert!(FRAME_TIME_MS.contains(&smooth_frame_time(estimate, sample)), "{estimate} {sample}");
         }
     }
 }
