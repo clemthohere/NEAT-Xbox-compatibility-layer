@@ -4064,11 +4064,16 @@ mod queue_tests {
             // Tie the lane clocks after the hold so the earlier 12 MiB read wins.
             lanes.lanes.insert(2, Lane::new(0, 8));
             push_read(&mut lanes, 2, 10 << 20);
-            let warmup = lanes.start().unwrap();
-            lanes.finish(&warmup, Ok(()));
         }
         push_read(&mut lanes, 1, 10 << 20);
+        if close {
+            // The hold waits meanwhile, so the class does not drain and forget the charge.
+            let warmup = lanes.start().unwrap();
+            assert_eq!(warmup.lane, 2);
+            lanes.finish(&warmup, Ok(()));
+        }
         let hold = lanes.start().unwrap();
+        assert_eq!(hold.lane, 1);
         push_read(&mut lanes, 1, 12 << 20);
         if close {
             for _ in 0..=MAX_HOL_BYPASS {

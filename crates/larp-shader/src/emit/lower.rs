@@ -21659,23 +21659,28 @@ mod s_buffer_load_tests {
         f()
     }
 
+    /// A constant buffer read at a computed offset is not promoted here
+    /// (a root CBV is never range-checked), so no row of one is asked for,
+    /// with or without the host's zero: the read is a clamped one of its
+    /// table's view.
     fn check_computed_cbv(kind: fn() -> OffsetKind) {
         for enabled in [false, true] {
             let dxil = with_user_zero(enabled, || {
                 s_buffer_load_dxil(0x08, 1, 0, kind(), false, ResourceType::Cbv)
             });
             let loads = inspect_loads(&dxil);
-            assert_eq!(loads.group_row_with_zero, enabled, "{loads:?}");
+            assert!(!loads.group_row_with_zero, "{loads:?}");
+            assert!(!loads.raw.is_empty() && loads.raw.iter().all(|l| l.has_umin_clamp), "{loads:?}");
         }
     }
 
     #[test]
-    fn promoted_cbv_scalar_dword_adds_zero_in_bytes_before_selecting_the_row() {
+    fn cbv_scalar_dword_at_a_computed_offset_stays_in_its_checked_table() {
         check_computed_cbv(|| OffsetKind::GroupScalar);
     }
 
     #[test]
-    fn promoted_cbv_vector_dword_adds_zero_in_bytes_before_selecting_the_row() {
+    fn cbv_vector_dword_at_a_computed_offset_stays_in_its_checked_table() {
         check_computed_cbv(|| OffsetKind::GroupVector);
     }
 
@@ -21693,7 +21698,10 @@ mod s_buffer_load_tests {
             assert_eq!(rows.iter().flatten().count(), 1, "{rows:?}");
             assert!(rows.iter().any(Option::is_none), "{rows:?}");
             // And its load is the only one more: a row's dwords still share one.
-            assert_eq!(rows.len(), plain.len() + 1, "{plain:?} {rows:?}");
+            // (At a computed offset the buffer is not promoted, and the user
+            // data the zero joins grows by a row.)
+            let more = if matches!(kind(), OffsetKind::Constant) { 1 } else { 2 };
+            assert_eq!(rows.len(), plain.len() + more, "{plain:?} {rows:?}");
         }
     }
 
