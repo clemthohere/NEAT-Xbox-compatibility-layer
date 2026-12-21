@@ -1273,12 +1273,14 @@ mod tests {
             ("watch.rs", "None if crate::host::on_wine() => 20.0,"),
             (
                 "shader/emit/bitcode/opt.rs",
-                "if hash == 0 || !crate::emit::lower::host_nvidia() {",
+                "if hash == 0 || !crate::emit::lower::host_nvidia() { return None; }",
             ),
             (
                 "shader/emit/bitcode/opt.rs",
-                ".unwrap_or_else(|| (wave_uniform_opt(), crate::emit::lower::host_nvidia()))",
+                "self.wave_uniform.unwrap_or_else(|| (wave_uniform_opt(), crate::emit::lower::host_nvidia()))",
             ),
+            // `optimise` and NEAT's `optimise_with_profile`.
+            ("shader/emit/bitcode/opt.rs", "crate::emit::host_is_amd(),"),
             ("shader/emit/bitcode/opt.rs", "crate::emit::host_is_amd(),"),
             ("shader/emit/by_hash.rs", "asked.unwrap_or_else(super::host_is_amd)"),
             (
@@ -1343,6 +1345,11 @@ mod tests {
                 "resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))",
             ),
             ("shader/emit/lower.rs", "pub fn set_host_max_wave(lanes: u32) {"),
+            // NEAT's exact f16 conversion, NVIDIA only (`LARP_F16_EXPAND`).
+            (
+                "shader/emit/lower.rs",
+                "let r = if exact && host_nvidia() && super::f16native::expand() {",
+            ),
             (
                 "shader/emit/lower.rs",
                 "let (is_buffer, cbv) = heap_load_kind(&mut self.s, self.cur, stride, host_is_amd());",
@@ -1354,11 +1361,7 @@ mod tests {
             ),
             (
                 "shader/emit/mod.rs",
-                "host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia,",
-            ),
-            (
-                "shader/emit/mod.rs",
-                "set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,",
+                "pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia, root_budget_guard, with_promote_cbvs_disabled, promote_bindings_enabled, shader_specialize, flag_gates_lowered};",
             ),
             (
                 "shader/emit/mod.rs",
@@ -1367,7 +1370,7 @@ mod tests {
             ("shader/emit/mod.rs", "pub use lower::{host_is_rdna2, set_host_rdna2};"),
             (
                 "shader/emit/mod.rs",
-                "VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,",
+                "USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,",
             ),
             (
                 "shader/emit/mod.rs",

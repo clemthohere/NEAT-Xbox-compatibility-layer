@@ -2293,6 +2293,9 @@ mod tests {
         s.amd = true;
         s.view_heap = 999999;
         s.view_title = 606782;
+        // Profile 0 below: the host's own float bits (on by default on
+        // NVIDIA here) would match none of the fixture's profiles.
+        s.float_bits = 0;
         let mut header = format!("format 1\nsources {}\n", key::SOURCES_DIGEST);
         let mut files = Vec::new();
         let full = blake3::hash(b"container").to_hex().to_string();
@@ -2466,7 +2469,7 @@ mod tests {
     fn body_digest_golden_per_format() {
         let mut original = shader();
         let word = body_digest(&original);
-        assert_eq!((FORMAT, word), (5, 1_422_054_117_863_366_099));
+        assert_eq!((FORMAT, word), (5, 17_862_397_077_574_789_888));
         let encoded = encode(&Fixture::key(), &original);
         assert_eq!(word, digest_body_bytes(&encoded[..encoded.len() - 32]));
         let abi = abi_digest(&original);

@@ -441,9 +441,10 @@ mod tests {
             assert!(text.contains(field), "{text}");
         }
         assert!(!text.contains("local"));
+        // NEAT's Auto upscaler mode is Quality on both profiles.
         for (console, quality) in [
             (Console::SeriesS, "quality"),
-            (Console::SeriesX, "performance"),
+            (Console::SeriesX, "quality"),
         ] {
             let text = options("", &[], console)
                 .unwrap()

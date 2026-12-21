@@ -17339,6 +17339,7 @@ mod tests {
     fn late_discards_are_exact_local_and_pixel_only() {
         for pixel in [true, false] {
             let mut s = Shader::new(pixel);
+            s.m.set_pixel_stage(pixel);
             let b = s.entry;
             let end = s.m.new_block();
             let p = s.m.global("input", s.t.i32, 3);

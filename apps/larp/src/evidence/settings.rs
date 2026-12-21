@@ -42,7 +42,7 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
         },
         Target::Sharpening if t.eq_ignore_ascii_case("off") => Some(0.0),
         Target::Sharpening => num().filter(|v| (0.0..=1.0).contains(v)),
-        Target::Sharpener if matches!(t, "0" | "1" | "2") => num(),
+        Target::Sharpener if matches!(t, "0" | "1") => num(),
         Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(t).map(f64::from),
         Target::FrameGeneration => match t {
             "0" => Some(0.0),
@@ -92,15 +92,15 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
 }
 
 #[test]
-fn numeric_nis_override_matches_named_sharpener() {
+fn numeric_cas_override_matches_named_sharpener() {
     let resolve = |value: &str| {
         Settings::resolve("", Console::SeriesX, |key| {
             (key == "LARP_SHARPENER").then(|| value.to_owned())
         })
         .unwrap()
     };
-    let numeric = resolve("2");
-    assert_eq!(numeric.fields["overrides"], resolve("nis").fields["overrides"]);
+    let numeric = resolve("1");
+    assert_eq!(numeric.fields["overrides"], resolve("cas").fields["overrides"]);
     assert_ne!(numeric.fields["overrides"], "[]");
 }
 

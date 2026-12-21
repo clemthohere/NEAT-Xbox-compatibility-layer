@@ -5620,14 +5620,15 @@ mod tests {
     fn a_warm_start_fills_the_cpu_when_memory_is_free() {
         // (logical, installed GiB, free GiB) -> (pool, warm start).
         for (logical, ram, free, pool, warm) in [
-            (16, 31, 20, 8, 16),
-            (12, 31, 20, 8, 12),
-            (12, 23, 16, 6, 12),
+            (16, 31, 28, 12, 16),
+            (12, 23, 20, 8, 12),
+            (12, 23, 16, 8, 10),
             // Already one per logical processor.
+            (12, 31, 28, 12, 12),
             (8, 31, 20, 8, 8),
             (16, 63, 50, 16, 16),
             // At most 24, whatever the CPU has.
-            (32, 63, 50, 16, 24),
+            (32, 63, 50, 20, 24),
             (64, 127, 100, 24, 24),
         ] {
             let p = warm_pool(logical, ram, None, None, false, free * GIB);
@@ -5638,22 +5639,25 @@ mod tests {
 
     #[test]
     fn a_warm_start_keeps_memory_for_the_running_pool_and_the_throttle_margin() {
-        // 16 GB PCs: four workers hold 6 GiB and 3 GiB stay clear.
+        // 16 GB PCs: six workers hold 9 GiB and 3 GiB stay clear; with
+        // less free at the start the pool itself is smaller.
         for logical in [8, 16] {
-            for (free, warm) in [(6, 4), (9, 4), (10, 6), (11, 8)] {
+            for (free, pool, warm) in [(6, 4, 4), (9, 6, 6), (12, 6, 6), (13, 6, 8)] {
                 let p = warm_pool(logical, 15, None, None, false, free * GIB);
-                assert_eq!(p.started, 4);
+                assert_eq!(p.started, pool, "{logical} {free}");
                 assert_eq!(p.warm_target(true, 0, Some(free * GIB)), warm, "{logical} {free}");
             }
         }
         // A 4C/8T CPU is never given more than its eight threads.
         assert_eq!(warm_pool(8, 15, None, None, false, 15 * GIB).warm_target(true, 0, Some(15 * GIB)), 8);
+        assert_eq!(warm_pool(16, 15, None, None, false, 15 * GIB).warm_target(true, 0, Some(15 * GIB)), 12);
         // Little free, or not known: nothing added.
-        let p = warm_pool(16, 31, None, None, false, 20 * GIB);
-        assert_eq!(p.warm_target(true, 0, Some(15 * GIB)), 8);
-        assert_eq!(p.warm_target(true, 0, Some(15 * GIB + WARM_BYTES_PER_WORKER)), 9);
-        assert_eq!(p.warm_target(true, 0, Some(0)), 8);
-        assert_eq!(p.warm_target(true, 0, None), 8);
+        let p = warm_pool(16, 31, None, None, false, 30 * GIB);
+        assert_eq!(p.started, 12);
+        assert_eq!(p.warm_target(true, 0, Some(21 * GIB)), 12);
+        assert_eq!(p.warm_target(true, 0, Some(21 * GIB + WARM_BYTES_PER_WORKER)), 13);
+        assert_eq!(p.warm_target(true, 0, Some(0)), 12);
+        assert_eq!(p.warm_target(true, 0, None), 12);
         // Every budget stays inside what is free.
         for logical in [2, 8, 12, 16, 32] {
             for ram in [15, 23, 31, 63, 127] {
@@ -5680,13 +5684,13 @@ mod tests {
         }
         // AMD stays at its cap, and under it where RAM set a lower count.
         assert_eq!(target(warm_pool(32, 127, None, Some(8), false, free)), 8);
-        assert_eq!(target(warm_pool(32, 15, None, Some(8), false, free)), 4);
-        assert_eq!(target(warm_pool(16, 31, None, None, true, free)), 8);
+        assert_eq!(target(warm_pool(32, 15, None, Some(8), false, free)), 6);
+        assert_eq!(target(warm_pool(16, 31, None, None, true, free)), 12);
 
         let p = warm_pool(16, 31, None, None, false, free);
         assert_eq!(p.warm_target(true, 0, Some(free)), 16);
-        assert_eq!(p.warm_target(false, 0, Some(free)), 8, "the startup phase is over");
-        assert_eq!(p.warm_target(true, WARM_UNCACHED_LIMIT + 1, Some(free)), 8, "already compiling");
+        assert_eq!(p.warm_target(false, 0, Some(free)), 12, "the startup phase is over");
+        assert_eq!(p.warm_target(true, WARM_UNCACHED_LIMIT + 1, Some(free)), 12, "already compiling");
         for started in [0, 7] {
             let partial = Pool { started, ..p };
             assert_eq!(partial.warm_target(true, 0, Some(free)), started, "a spawn failed");
@@ -5723,15 +5727,15 @@ mod tests {
 
     #[test]
     fn warm_start_workers_leave_a_cold_cache_and_the_finished_startup() {
-        let pool = warm_pool(16, 31, None, None, false, 20 * GIB);
-        let extras = pool.started..pool.warm_target(true, 0, Some(20 * GIB));
-        assert_eq!(extras, 8..16);
+        let pool = warm_pool(16, 31, None, None, false, 28 * GIB);
+        let extras = pool.started..pool.warm_target(true, 0, Some(28 * GIB));
+        assert_eq!(extras, 12..16);
 
         // A few new pipelines are normal. One refused round is not.
         let mut queue = Queue::new();
-        queue.compiling.extend([(0, 10), (8, 11)]);
-        assert!(!queue.retire_warm_worker(8, 0));
-        assert!(!queue.retire_warm_worker(8, WARM_UNCACHED_LIMIT));
+        queue.compiling.extend([(0, 10), (12, 11)]);
+        assert!(!queue.retire_warm_worker(12, 0));
+        assert!(!queue.retire_warm_worker(12, WARM_UNCACHED_LIMIT));
         assert_eq!(queue.compiling.len(), 2);
         assert!((WARM_UNCACHED_LIMIT as usize) < extras.end, "the first refused round is enough");
         for worker in extras.clone() {
@@ -5743,7 +5747,7 @@ mod tests {
         // render-phase fence retires them but not the planned pool.
         let job = Arc::new(Pending::new(Vec::new(), None));
         queue.push(&job, QUEUED);
-        assert!(queue.pause_for_memory(8, || Some((20 * GIB, COMMIT_LOW_BYTES - 1))));
+        assert!(queue.pause_for_memory(12, || Some((20 * GIB, COMMIT_LOW_BYTES - 1))));
         for worker in extras.clone() {
             assert!(!queue.retire_worker(worker, &pool.plan, true));
             assert!(queue.retire_worker(worker, &pool.plan, false));
