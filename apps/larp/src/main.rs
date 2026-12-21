@@ -9,6 +9,7 @@ mod copyback;
 mod district_logos;
 mod evidence;
 mod first_person_fov;
+mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;
