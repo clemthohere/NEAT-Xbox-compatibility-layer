@@ -3,7 +3,7 @@
 //! changing the normal job layout or reading clocks on the normal path.
 
 use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::modules::placement;
@@ -79,11 +79,14 @@ impl Config {
     }
 }
 
+// Sender is already multi-producer. APU holds its connection lock through
+// dispatch, and DSP has one submitter per stream. Only timed queues need
+// an outer lock to exclude producer contention from the measured interval.
 type Queues<J> = Vec<Sender<J>>;
 
 pub(crate) enum Workers<J> {
     Plain(Queues<J>),
-    Timed(Queues<(Instant, J)>),
+    Timed(Vec<Mutex<Sender<(Instant, J)>>>),
 }
 
 impl<J: Send + 'static> Workers<J> {
@@ -97,7 +100,7 @@ impl<J: Send + 'static> Workers<J> {
         if config.timing
             && let Some(tx) = reporter()
         {
-            return Self::Timed(spawn(name, count, |worker| {
+            let queues = spawn(name, count, |worker| {
                 let mut window = Window::default();
                 move |(sent, job)| {
                     let start = Instant::now();
@@ -106,7 +109,8 @@ impl<J: Send + 'static> Workers<J> {
                         let _ = tx.try_send(Report::Worker(name, worker, stats));
                     }
                 }
-            }));
+            });
+            return Self::Timed(queues.into_iter().map(Mutex::new).collect());
         }
         Self::Plain(spawn(name, count, |_| run))
     }
@@ -114,13 +118,10 @@ impl<J: Send + 'static> Workers<J> {
     /// Each stream maps to one FIFO. Sender is Sync, so unrelated streams
     /// on the same worker need no additional producer lock.
     pub(crate) fn send(&self, stream: usize, job: J) -> Result<(), J> {
-        fn sender<J>(queues: &Queues<J>, stream: usize) -> &Sender<J> {
-            &queues[stream % queues.len()]
-        }
         match self {
-            Self::Plain(q) => sender(q, stream).send(job).map_err(|e| e.0),
+            Self::Plain(q) => q[stream % q.len()].send(job).map_err(|e| e.0),
             Self::Timed(q) => {
-                let queue = sender(q, stream);
+                let queue = q[stream % q.len()].lock().unwrap_or_else(|e| e.into_inner());
                 let sent = Instant::now();
                 queue.send((sent, job)).map_err(|e| e.0.1)?;
                 producer::submitted(sent);
@@ -349,7 +350,7 @@ mod tests {
         let plain = Workers::Plain(vec![a, b]);
         let (a, timed_first) = channel();
         let (b, timed_second) = channel();
-        let timed = Workers::Timed(vec![a, b]);
+        let timed = Workers::Timed(vec![Mutex::new(a), Mutex::new(b)]);
         for pool in [&plain, &timed] {
             pool.send(3, 1).unwrap();
             pool.send(2, 2).unwrap();

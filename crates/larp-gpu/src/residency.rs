@@ -210,6 +210,14 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// [`settle`], queue waits put by [`gate`].
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Run totals only. Gate time includes any CPU fallback. Never add it
+/// to CPU fence waits, which also include waits outside gate in settle.
+static TIMING: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const T_CPU_WAIT_US: usize = 0;
+const T_GATE_US: usize = 1;
+const T_GATE_BUSY: usize = 2;
+const T_PEAK_PENDING: usize = 3;
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     let _stage = crate::critical::stage(crate::critical::Stage::Lock);
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
@@ -298,6 +306,7 @@ impl Pending {
         let mut p = paging();
         p.pending.push(self);
         PENDING.store(p.pending.len() as u64, Ordering::Release);
+        TIMING[T_PEAK_PENDING].fetch_max(p.pending.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -371,6 +380,8 @@ pub(crate) fn gate(queue: &ID3D12CommandQueue, index: Option<usize>) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
+    let started = std::time::Instant::now();
+    TIMING[T_GATE_BUSY].fetch_add(1, Ordering::Relaxed);
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
@@ -397,21 +408,21 @@ pub(crate) fn gate(queue: &ID3D12CommandQueue, index: Option<usize>) {
         }
     }
     drop(p);
-    if fallback.is_empty() {
-        return;
-    }
-    let deadline = Instant::now() + GATE_WAIT;
-    for (fence, value) in fallback {
-        if let Err(err) = wait_for(&fence, value, deadline) {
-            // Bounded: a paging queue stalled past the deadline no longer
-            // holds the submitting thread. Only a failed `queue.Wait` gets
-            // here, which in practice is a lost device.
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(error = %err, "residency: a texture's paging did not finish within the submission's wait (said once)");
+    if !fallback.is_empty() {
+        let deadline = Instant::now() + GATE_WAIT;
+        for (fence, value) in fallback {
+            if let Err(err) = wait_for(&fence, value, deadline) {
+                // Bounded: a paging queue stalled past the deadline no longer
+                // holds the submitting thread. Only a failed `queue.Wait` gets
+                // here, which in practice is a lost device.
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %err, "residency: a texture's paging did not finish within the submission's wait (said once)");
+                }
             }
         }
     }
+    record_elapsed(&TIMING, T_GATE_US, started.elapsed(), crate::host::note_hitch_us);
 }
 
 /// A texture's paging fence, kept by a title slot left unmade until it
@@ -497,6 +508,7 @@ fn settle_pending(resource: &ID3D12Resource, title_slot: bool) -> Result<(), Opt
 /// Waits until `fence` reaches `value` or `deadline` passes. A timeout
 /// backs paging off until the paging queue drains.
 fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core::Result<()> {
+    let started = Instant::now();
     let result = wait_until(
         value,
         deadline,
@@ -505,6 +517,7 @@ fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core
         // SAFETY: a live fence; the event stays open after a timeout.
         |event| unsafe { fence.SetEventOnCompletion(value, event) },
     );
+    record_elapsed(&TIMING, T_CPU_WAIT_US, started.elapsed(), crate::host::note_hitch_us);
     if let Err(error) = &result
         && error.code() == ERROR_TIMEOUT.to_hresult()
     {
@@ -520,6 +533,16 @@ fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core
         }
     }
     result
+}
+
+/// Adds `elapsed` to its run total. Gate time already includes its CPU
+/// fallback, so only CPU fence waits are charged as a residency hitch.
+fn record_elapsed(timing: &[AtomicU64; 4], slot: usize, elapsed: std::time::Duration, note: impl FnOnce(usize, u64)) {
+    let us = elapsed.as_micros() as u64;
+    timing[slot].fetch_add(us, Ordering::Relaxed);
+    if slot == T_CPU_WAIT_US {
+        note(crate::host::HITCH_RESIDENCY, us);
+    }
 }
 
 /// The bounded wait behind [`wait_for`]: `completed` reads the fence,
@@ -569,6 +592,13 @@ fn wait_until(
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+/// Instrumentation for the line of `crate::made`: microseconds the CPU
+/// blocked on residency, microseconds inside [`gate`], [`gate`] calls that
+/// found paging pending, and the most textures pending at once.
+pub(crate) fn timing_counts() -> [u64; 4] {
+    TIMING.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -739,5 +769,19 @@ mod tests {
             assert!(began.elapsed() >= limit);
             assert!(began.elapsed() < Duration::from_secs(2));
         }
+    }
+
+    #[test]
+    fn inclusive_gate_never_double_charges_the_fallback_to_a_hitch() {
+        use super::{T_CPU_WAIT_US, T_GATE_US, record_elapsed};
+        let timing = [const { AtomicU64::new(0) }; 4];
+        let mut charges = Vec::new();
+        let mut note = |slot, us| charges.push((slot, us));
+        record_elapsed(&timing, T_CPU_WAIT_US, Duration::from_micros(5000), &mut note);
+        record_elapsed(&timing, T_GATE_US, Duration::from_micros(5200), &mut note);
+        record_elapsed(&timing, T_CPU_WAIT_US, Duration::from_micros(300), &mut note);
+        assert_eq!(timing[T_GATE_US].load(Ordering::Relaxed), 5200);
+        assert_eq!(timing[T_CPU_WAIT_US].load(Ordering::Relaxed), 5300);
+        assert_eq!(charges, [(crate::host::HITCH_RESIDENCY, 5000), (crate::host::HITCH_RESIDENCY, 300)]);
     }
 }
