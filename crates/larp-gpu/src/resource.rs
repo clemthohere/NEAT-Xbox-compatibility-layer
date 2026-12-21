@@ -768,6 +768,11 @@ mod twin_tests {
             let held = others(&texture);
             assert!(held == 1 || flags == 0);
             assert_eq!(crate::descriptor::unmake_reset_views(&crate::poolheap::waiting_views()), cleared);
+            // What a slot lets go is dropped by the reaper's thread.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while others(&texture) != held - cleared && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             assert_eq!(others(&texture), held - cleared);
             assert_eq!(slots.keeps(2), cleared == 0);
         }

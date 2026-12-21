@@ -941,6 +941,12 @@ mod tests {
         let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        // The pass is made behind the first frame that asks for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while made(&host.device, kinds).is_err_and(|why| why.contains("still being made")) {
+            assert!(std::time::Instant::now() < deadline, "the conversion pass is never made");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let list = host.new_list().unwrap();
         let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
         let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
