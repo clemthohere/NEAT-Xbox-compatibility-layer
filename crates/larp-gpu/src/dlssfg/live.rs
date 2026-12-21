@@ -177,7 +177,7 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: X
         (out(dlss.err()), out(fsr.err()))
     } else {
         (
-            dlss.map(|(most, known)| Cap { most: most + 1, known: known || most == MOST_GENERATED }),
+            dlss.map(|(most, known)| Cap { most: most + 1, known: known || most >= MOST_ELSEWHERE }),
             fsr.map(|most| Cap { most: most + 1, known: true }),
         )
     };
@@ -292,6 +292,7 @@ mod tests {
             (1, false, Cap { most: 2, known: false }), // RTX 50 before its first generated frame
             (1, true, Cap { most: 2, known: true }),   // RTX 40 without the unlocker
             (3, false, Cap { most: 4, known: true }),
+            (5, false, Cap { most: 6, known: true }),
         ] {
             assert_eq!(assess(Ok((most, settled)), Ok(1), IDLE).of(Backend::Dlss), Ok(cap));
         }
