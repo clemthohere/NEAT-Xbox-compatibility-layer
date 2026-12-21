@@ -2,10 +2,10 @@
 //! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
 //! ([`crate::streamline`]), or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
 //! and offers it, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -98,8 +98,11 @@ pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
 pub(crate) use live::OBSERVED;
 use live::Refusal;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate, which
+/// Streamline offers on RTX 50).
+const MOST_GENERATED: u32 = 5;
+/// The most with the MFG Unlocker or XeSS (a 4x rate).
+const MOST_ELSEWHERE: u32 = 3;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -245,7 +248,7 @@ pub fn default_generator() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -283,13 +286,15 @@ pub fn ask_generator(which: Option<u32>) {
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// (`3`) and `frame_generation` is non-zero (more than its 4x is 4x), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
-    let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    match ASKED.load(Relaxed) {
+        0 => 0,
+        generated => generated.min(MOST_ELSEWHERE) + 1,
+    }
 }
 
 /// XeSS presents in this run. The swap chain settles that when it is made.
@@ -503,7 +508,7 @@ fn available_dlss() -> Result<u32, Refusal> {
     }
     // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
-        return Ok(MOST_GENERATED);
+        return Ok(MOST_ELSEWHERE);
     }
     // One until Streamline says more ([`DLSS_MOST`]).
     Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
@@ -3169,6 +3174,14 @@ mod tests {
         ).unwrap();
         assert_eq!(changes, [(1, 21), (7, 27)]);
         assert!(changes.iter().all(|&(_, layout)| holds(layout, ACCESS_SHADER_RESOURCE)));
+    }
+
+    #[test]
+    fn dlss_generates_what_streamline_offers_up_to_five() {
+        use super::{Generator, most_for};
+        assert_eq!([0, 1, 3, 5, 9].map(|said| most_for(Generator::Dlss, 1, said)), [1, 1, 3, 5, 5]);
+        assert_eq!(most_for(Generator::Dlss, 5, 1), 5, "a lower report later takes nothing back");
+        assert_eq!(most_for(Generator::Fsr, 1, 5), 1);
     }
 
     #[test]

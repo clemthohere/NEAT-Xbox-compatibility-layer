@@ -356,7 +356,7 @@ impl StallFilter {
 /// The frame generation row's value: the backend, the multiplier measured
 /// from what was presented over the title's own rate, and the presented rate.
 fn frame_gen_value(backend: &str, presented: f64, title: f64) -> Option<String> {
-    // Real multipliers are 2x to 4x; the clamp keeps an odd window in the row.
+    // Real multipliers are 2x to 6x; the clamp keeps an odd window in the row.
     (title > 0.0 && presented > 0.0)
         .then(|| format!("{backend} {:.1}x  {presented:.0} fps", (presented / title).clamp(0.0, 9.9)))
 }

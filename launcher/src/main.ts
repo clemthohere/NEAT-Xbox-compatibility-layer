@@ -116,6 +116,8 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
+  '6x': '6×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -274,10 +276,11 @@ function isIntelGpu(): boolean {
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  if (gen !== 'xess' || isIntelGpu()) return segmentedTitleControls.frame_generation
-  const reason = 'Intel XeSS Frame Generation runs at 2× on NVIDIA GPUs.'
+  if (gen !== 'xess') return segmentedTitleControls.frame_generation
+  const most = isIntelGpu() ? 4 : 2
+  const reason = `Intel XeSS Frame Generation runs at up to ${most}× on this GPU.`
   return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+    parseInt(opt.value, 10) > most ? { ...opt, disabled: true, title: reason } : opt,
   )
 }
 
@@ -604,10 +607,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
+  // Clamp 3x to 6x down to 2x when switching to a generator that caps this GPU at 2x.
   if (key === 'frame_generator' && nextValue === 'xess' && !isIntelGpu()) {
     const fg = settingValue('frame_generation')
-    if (fg === '3x' || fg === '4x') {
+    if (parseInt(String(fg), 10) > 2) {
       values.frame_generation = '2x'
       pendingSettingWrites.frame_generation = '2x'
     }
