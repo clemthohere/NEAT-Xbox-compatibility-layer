@@ -298,7 +298,7 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
     if crate::submitahead::on() {
         let began = std::time::Instant::now();
-        let ahead = Ahead::take(this, lists);
+        let ahead = Ahead::take(this, lists, 0);
         crate::dlssfg::submitted(lists);
         crate::submitahead::push_lists(ahead, began);
         return;
@@ -399,17 +399,65 @@ unsafe impl Send for Ahead {}
 /// taken and run as [`submit_cut`] takes and runs them, in the order of the
 /// title's calls.
 pub(crate) fn run_written(this: usize, closed: crate::list::ThinClosed) {
-    let (lists, translated) = crate::list::thin_finish_written(closed);
     let this = this as This;
-    let ahead = Ahead::take(this, &lists);
+    // With `LARP_SUBMIT_AHEAD_PREFIX`, the lists before the first wait for a
+    // memory value go to the card as soon as they are translated, while the
+    // rest still are: they go first in any case, and what follows the wait
+    // is held behind it ([`Ahead::run`]).
+    let mut sent = 0;
+    let (lists, translated) = if closed.lists() > 1 && crate::submitahead::prefix() {
+        crate::list::thin_finish_written_with(closed, |ready| sent = send_prefix_ahead(this, ready))
+    } else {
+        crate::list::thin_finish_written(closed)
+    };
+    let ahead = Ahead::take(this, &lists, sent);
     crate::dlssfg::submitted(&lists);
     // Their recordings may go now: the lists of ours are taken.
     drop(translated);
     ahead.run();
 }
 
+/// `LARP_SUBMIT_AHEAD_PREFIX`, on `larp-submit-ahead`: sends `ready`, the
+/// translated lists of a submission before its first wait for a memory value,
+/// as [`Ahead::run`] sends a submission's immediate group: how many were sent.
+/// None if the queue holds work they must go behind, or if they have nothing
+/// for the card (the group then goes with the rest, as before).
+fn send_prefix_ahead(this: This, ready: &[This]) -> usize {
+    if ready.is_empty() || !ready.iter().any(|&l| crate::list::host_lists_of(l).iter().any(|h| h.has_gpu_work())) {
+        return 0;
+    }
+    let Some(host) = crate::host::host() else {
+        return 0;
+    };
+    // Only the worker gives this queue work while it runs a call (the title's
+    // signals and waits wait behind it), so the queue stays empty from here.
+    if !lock(&queue(this).held).is_empty() {
+        return 0;
+    }
+    let counts = crate::host::sendprep::ahead_counts(ready);
+    let (taken, order) = crate::list::detach(ready);
+    crate::list::mark_sent(&taken, &order);
+    crate::host::sendprep::execute_ahead(host, taken, order, counts, crate::queues::for_kind(queue(this).kind));
+    crate::submitahead::prefix_sent(ready.len());
+    ready.len()
+}
+
 impl Ahead {
-    fn take(this: This, lists: &[This]) -> Ahead {
+    /// The submission `lists` for the queue `this`, of which the first `sent`
+    /// went already ([`send_prefix_ahead`]): what follows them starts at a
+    /// wait for a memory value and goes behind it, part by part.
+    fn take(this: This, lists: &[This], sent: usize) -> Ahead {
+        if sent != 0 {
+            let rest = &lists[sent.min(lists.len())..];
+            return Ahead {
+                queue: this as usize,
+                to: crate::queues::for_kind(queue(this).kind),
+                head: None,
+                counts: Vec::new(),
+                tail: if rest.is_empty() { Vec::new() } else { crate::list::detach_parts(rest) },
+                lists: lists.len(),
+            };
+        }
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
         let counts = crate::host::sendprep::ahead_counts(&lists[..cut]);
         let head = (cut > 0).then(|| crate::list::detach(&lists[..cut]));

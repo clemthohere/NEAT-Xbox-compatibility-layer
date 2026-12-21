@@ -3440,6 +3440,13 @@ pub(crate) fn thin_finish_written(closed: ThinClosed) -> (Vec<This>, ThinTransla
     thin::finish_written(closed)
 }
 
+/// [`thin_finish_written`], with the lists before the first memory-value
+/// wait given to `send` as soon as they are translated
+/// (`LARP_SUBMIT_AHEAD_PREFIX`).
+pub(crate) fn thin_finish_written_with(closed: ThinClosed, send: impl FnOnce(&[This])) -> (Vec<This>, ThinTranslated) {
+    thin::finish_written_with(closed, send)
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless

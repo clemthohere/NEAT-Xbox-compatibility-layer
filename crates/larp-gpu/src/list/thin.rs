@@ -2420,6 +2420,16 @@ pub(crate) fn finish_written(closed: Closed) -> (Vec<This>, Translated) {
     (lists, Translated(recordings))
 }
 
+/// [`finish_written`] that gives `send` the translated lists before the
+/// submission's first memory-value wait as soon as they are all translated,
+/// while the rest still are (`LARP_SUBMIT_AHEAD_PREFIX`; [`finish`]'s early
+/// group, as `LARP_THIN_PREFIX_FLUSH` sends it on the title's thread).
+/// `send` is called at most once, and only when such a wait follows.
+pub(crate) fn finish_written_with(closed: Closed, send: impl FnOnce(&[This])) -> (Vec<This>, Translated) {
+    let (lists, recordings) = finish(closed, Some(send));
+    (lists, Translated(recordings))
+}
+
 /// The second half of [`submitted`]: waits until the closed lists are
 /// translated (translating those no thread has begun) and gives the
 /// submission's lists, those of ours in place of the title's, and the

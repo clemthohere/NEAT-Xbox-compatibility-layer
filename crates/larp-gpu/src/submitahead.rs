@@ -104,6 +104,37 @@ pub(crate) fn send_as_prepared() -> bool {
     *ON.get_or_init(|| enabled("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED"))
 }
 
+/// `LARP_SUBMIT_AHEAD_PREFIX`: off by default (`1`, `on`, `true` or `yes`
+/// turns it on). On `larp-submit-ahead`, a submission whose lists' calls are
+/// written down sends its lists before the first wait for a memory value as
+/// soon as they are translated, while the rest still are
+/// (`crate::queue::run_written`): the early group `LARP_THIN_PREFIX_FLUSH`
+/// sends on the title's thread without submit ahead. Read once.
+pub(crate) fn prefix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SUBMIT_AHEAD_PREFIX").is_ok_and(|v| opted_in(&v));
+        if on && self::on() {
+            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD_PREFIX=1): a submission's lists before its first memory wait are sent once translated");
+        }
+        on
+    })
+}
+
+/// Whether a switch value turns an opt-in feature on (`1`, `on`, `true`,
+/// `yes`; any case, surrounding blanks ignored).
+fn opted_in(v: &str) -> bool {
+    let v = v.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+}
+
+/// A submission's first `lists` lists were sent before the rest was
+/// translated ([`prefix`]).
+pub(crate) fn prefix_sent(lists: usize) {
+    add(PREFIX, 1);
+    add(PREFIX_LISTS, lists as u64);
+}
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
@@ -177,7 +208,11 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// Submissions whose first group went before the rest was translated
+/// ([`prefix`]), and their lists in that group.
+const PREFIX: usize = LATE + 1;
+const PREFIX_LISTS: usize = LATE + 2;
+const N: usize = LATE + 3;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -359,7 +394,8 @@ pub(crate) fn line(frames: f64) {
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; \
+         {:.2} submissions sent their first group early ({:.1} lists)",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -379,12 +415,14 @@ pub(crate) fn line(frames: f64) {
         s[DELAY_MOST_US] as f64 / 1e3,
         s[LATE],
         s[QUEUED_MOST],
+        per(s[PREFIX]),
+        per(s[PREFIX_LISTS]),
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, default_on, opted_out, push, wait_all};
+    use super::{Drain, Work, default_on, opted_in, opted_out, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -394,6 +432,17 @@ mod tests {
         }
         for v in ["1", "on", "true", "yes", "", "2", "auto"] {
             assert!(!opted_out(v), "{v:?} leaves it on");
+        }
+    }
+
+    /// `LARP_SUBMIT_AHEAD_PREFIX` is on only when asked for by name.
+    #[test]
+    fn opt_in_parsing_accepts_expected_values() {
+        for v in ["1", " 1 ", "on", "ON", "true", "True", "yes", " YES "] {
+            assert!(opted_in(v), "{v:?} turns it on");
+        }
+        for v in ["0", "off", "false", "no", "", "2", "auto"] {
+            assert!(!opted_in(v), "{v:?} leaves it off");
         }
     }
 
