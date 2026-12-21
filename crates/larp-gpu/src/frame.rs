@@ -69,7 +69,7 @@ fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
 /// Measure actual blocking against the original target, including coarse
 /// overshoot. `adaptive`: the kind's spin tail, learned from that overshoot
 /// ([`adaptive_spin`]); `None` spins the fixed [`SPIN_MARGIN`].
-fn wait_until(
+pub(crate) fn wait_until(
     deadline: Instant,
     adaptive: Option<&AtomicU64>,
     mut now: impl FnMut() -> Instant,

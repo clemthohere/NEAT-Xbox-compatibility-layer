@@ -1503,20 +1503,48 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     original(token)
 }
 
+/// `frame_sync_render_thread` as it was.
+static SYNC_RENDER: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_sync_render_thread(build)`: the function, after the
+/// moment the update thread came to need the render thread is noted
+/// (`larp_gpu::tickpace`).
+extern "system" fn render_syncing(build: usize) -> usize {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(SYNC_RENDER.load(Ordering::Acquire)) };
+    larp_gpu::tickpace::sync_begins();
+    original(build)
+}
+
+/// `render_thread_await_update` as it was.
+static AWAIT_UPDATE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `render_thread_await_update(thread)`: the function, timed
+/// (`larp_gpu::tickpace`).
+extern "system" fn update_awaiting(thread: usize) -> usize {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(AWAIT_UPDATE.load(Ordering::Acquire)) };
+    larp_gpu::tickpace::awaiting(|| original(thread))
+}
+
 /// Detours the title's in-game tick and its render thread's posting of a
 /// frame's token item in the image at `base`, if it is a build we have them
-/// for: the driver's low latency mode then decides when a frame's
-/// simulation starts, the frame's number goes with it to its present, and
-/// the render thread's frame begin is where the upscaler asks for a frame reset
-/// (the third place, the frame heaps' flip, is a heap event's hook). Call
-/// before the title runs.
+/// for: Reflex then decides when a frame's simulation starts, the frame's
+/// number goes with it to its present, and the render thread's frame begin
+/// is where the upscaler asks for a frame reset (the third place, the frame
+/// heaps' flip, is a heap event's hook). And the two sides of the update and
+/// render threads' hand-over, by which that start is timed. Call before the
+/// title runs.
 pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
+    const NO_HAND_OVER: &str = "the driver times Reflex's sleep, not the title's threads";
     let places = [
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
         ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),
+        ("frame_sync_render_thread", hooks.and_then(|h| h.sync_render), render_syncing as *const () as usize, &SYNC_RENDER, NO_HAND_OVER),
+        ("render_thread_await_update", hooks.and_then(|h| h.await_update), update_awaiting as *const () as usize, &AWAIT_UPDATE, NO_HAND_OVER),
     ];
     for (name, function, replacement, original, without) in places {
         let Some(f) = function else {
@@ -1534,6 +1562,12 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                }
+                if std::ptr::eq(original, &SYNC_RENDER) {
+                    larp_gpu::tickpace::sync_placed();
+                }
+                if std::ptr::eq(original, &AWAIT_UPDATE) {
+                    larp_gpu::tickpace::await_placed();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),

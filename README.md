@@ -157,6 +157,7 @@ All NEAT A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 
 | `LARP_IN_WORLD_PIPELINE_WORKERS` | Concurrent compiles while in-world | All steady workers when split |
 | `LARP_SUBMIT_AHEAD` | `0` prepares submissions inline on the game's thread | On |
 | `LARP_SUBMIT_AHEAD_WAIT` | `title` waits for deferred-list translation on the game's thread | On `larp-submit-ahead` |
+| `LARP_REFLEX_PACE` | With Reflex on: `title` times the wait before each game tick from the game's own threads, `driver` uses NVIDIA's sleep | `title` (NVIDIA's sleep with DLSS or FSR frame generation) |
 | `LARP_HEAP_DIRECT` | `0` forces copy-queue graphics heap uploads | On where GPU upload heaps are supported |
 | `LARP_DISTRICT_LOGOS` | `1` shows district entry banners on every district change (also in launcher **Settings → Game & Paths**) | Off (CLI) / On (launcher default) |
 | `LARP_RAIN_FIX` | `1` remaps stuck wet-weather presets to working rain in free roam (also live in F10 & launcher) | Off |

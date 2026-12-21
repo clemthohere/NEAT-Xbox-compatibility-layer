@@ -18,6 +18,7 @@
 mod critical;
 mod submitzones;
 mod submitahead;
+pub mod tickpace;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;

@@ -1241,6 +1241,15 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    /// `frame_sync_render_thread(build)`: the update thread, its tick's
+    /// job graph done, waits until the render thread has finished the frame
+    /// before, flips the frame heaps, lets it into the next one and, with
+    /// `build`, builds that frame's draws. Called by the in-game tick.
+    pub sync_render: Option<Function>,
+    /// `render_thread_await_update(thread)`: the render thread, its frame
+    /// done, waits for the update thread to let it into the next one (and
+    /// stores the milliseconds it stood in the thread's object).
+    pub await_update: Option<Function>,
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
@@ -1517,6 +1526,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
         rip_relative: &[7],
     }),
+    // `push rsi`, `push rdi`, `push rbx`, `sub rsp, 30h`; a load of the
+    // render thread's object follows.
+    sync_render: Some(Function { rva: 0x23C_F6A0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
+    // `push rsi`, `push rdi`, `sub rsp, 28h`; `mov rsi, rcx` and a call follow.
+    await_update: Some(Function { rva: 0x23C_F5A0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] }),
     render_phases: Some(RenderPhases {
         // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
         // [rcx+8]`); a third and a jump follow.

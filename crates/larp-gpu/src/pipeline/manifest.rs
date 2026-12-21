@@ -130,6 +130,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_D3D12_BG_MODE",
     "LARP_REFLEX_WITH_XEFG",
     "LARP_REFLEX_CPU_SLEEP",
+    // Who times the wait before a game tick, and by how much.
+    "LARP_REFLEX_PACE",
+    "LARP_REFLEX_MARGIN_US",
+    "LARP_REFLEX_PACE_MODE",
     "LARP_THIN_TRACE_MS",
     "LARP_CAPTURE_UHD_TARGETS",
     "LARP_PSO_BIND_TRACE_US",
@@ -1295,6 +1299,7 @@ mod tests {
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
             "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
+            "LARP_REFLEX_PACE", "LARP_REFLEX_MARGIN_US", "LARP_REFLEX_PACE_MODE",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

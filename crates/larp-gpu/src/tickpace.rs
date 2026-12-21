@@ -1,0 +1,422 @@
+//! The wait before each of the title's game ticks, timed from the title's
+//! own threads: Reflex's aim (read the input as late as the frame allows)
+//! without the driver's guess at how late that is.
+//!
+//! The title runs a frame on two threads. The update thread's tick reads
+//! the pads, updates the game, waits until the render thread has finished
+//! the frame before, and lets it into this one. While the update thread is
+//! the faster of the two, a tick that starts at once only stands at that
+//! hand-over, with its input growing old. The driver's sleep
+//! (`crate::reflex`) removes that standing, but it aims at the card: it
+//! starts a tick for when the card has finished the frame before, where the
+//! title gives the card its lists all through the render thread's frame.
+//! The render thread then stood 9.4 ms of each 33 ms frame without work,
+//! the card about 7, and Reflex on cost some 12% of the frames.
+//!
+//! Three places of the title's say how a hand-over went
+//! (`larp_game::hooks::Hooks`):
+//!
+//! - `sync_render`: the update thread has done its tick and now needs the
+//!   render thread. From there to the frame heaps' flip it waits for it.
+//! - `await_update`: the render thread has finished its frame. In that
+//!   function it waits for the update thread.
+//!
+//! One of the two waits is about nothing at each hand-over. The wait given
+//! before the tick, plus what the update thread still stood, minus what the
+//! render thread stood, is the wait that would have brought both there
+//! together. [`Pace`] gives the next tick the shortest of the last
+//! [`WINDOW`] of those, less a margin: the render thread does not go
+//! without work for it, and the frame rate is the one without Reflex.
+
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Hand-overs the next wait goes by. A tick's own length changes from frame
+/// to frame, and the shortest room decides.
+const WINDOW: usize = 12;
+/// What the wait leaves of the room, in microseconds.
+const MARGIN_US: i64 = 1_500;
+/// The most the wait grows from one tick to the next: one quiet frame after
+/// a scene of long ones is not taken at its word.
+const RISE_US: i64 = 1_000;
+/// No longer wait than this, whatever the threads say (a loading stall).
+const MOST_US: i64 = 50_000;
+
+/// How one frame's hand-over went, in microseconds.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct HandOver {
+    /// Given before the tick, by this module or the driver.
+    waited: i64,
+    /// The update thread stood for the render thread.
+    update_stood: i64,
+    /// The render thread stood for the update thread.
+    render_stood: i64,
+}
+
+impl HandOver {
+    /// The wait before the tick that would have brought both threads to the
+    /// hand-over together; negative where the tick was late without one.
+    const fn room(self) -> i64 {
+        self.waited + self.update_stood - self.render_stood
+    }
+}
+
+/// The last hand-overs, and the wait they give.
+#[derive(Default)]
+struct Pace {
+    room: [i64; WINDOW],
+    seen: usize,
+    /// The wait last given.
+    given: i64,
+}
+
+impl Pace {
+    const fn new() -> Self {
+        Self { room: [0; WINDOW], seen: 0, given: 0 }
+    }
+
+    fn note(&mut self, h: HandOver) {
+        self.room[self.seen % WINDOW] = h.room();
+        self.seen += 1;
+    }
+
+    /// The next tick's wait. None before a whole window: the title's first
+    /// frames, and those after another pacer's, say nothing.
+    fn next(&mut self, margin: i64) -> i64 {
+        self.given = if self.seen < WINDOW {
+            0
+        } else {
+            let room = self.room.iter().copied().min().unwrap_or(0);
+            (room - margin).min(self.given + RISE_US).clamp(0, MOST_US)
+        };
+        self.given
+    }
+}
+
+/// What the log's line sums, since the last one.
+#[derive(Default)]
+struct Sums {
+    frames: u32,
+    waited: i64,
+    update_stood: i64,
+    render_stood: i64,
+    /// Frames for which the render thread stood over a millisecond.
+    starved: u32,
+}
+
+/// The hand-over under way.
+#[derive(Default)]
+struct Under {
+    /// The wait before the tick being run, `None` between ticks.
+    waited: Option<i64>,
+    /// When the update thread came to the hand-over.
+    ready: Option<Instant>,
+    /// The update thread's half, until the render thread's is known.
+    half: Option<(i64, i64)>,
+}
+
+struct State {
+    pace: Pace,
+    under: Under,
+    sums: Sums,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    pace: Pace::new(),
+    under: Under { waited: None, ready: None, half: None },
+    sums: Sums { frames: 0, waited: 0, update_stood: 0, render_stood: 0, starved: 0 },
+});
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn us(d: Duration) -> i64 {
+    d.as_micros().min(1_000_000) as i64
+}
+
+impl State {
+    /// A tick begins, after `waited`.
+    fn tick(&mut self, waited: i64) {
+        self.under.waited = Some(waited);
+        self.under.ready = None;
+    }
+
+    /// The update thread needs the render thread now.
+    fn ready(&mut self, now: Instant) {
+        if self.under.waited.is_some() {
+            self.under.ready = Some(now);
+        }
+    }
+
+    /// The update thread has the render thread (the heaps' flip).
+    fn met(&mut self, now: Instant) {
+        if let (Some(waited), Some(ready)) = (self.under.waited.take(), self.under.ready.take()) {
+            self.under.half = Some((waited, us(now.saturating_duration_since(ready))));
+        }
+    }
+
+    /// The render thread has stood for `stood` and begins the frame.
+    fn render_begins(&mut self, stood: i64) {
+        let Some((waited, update_stood)) = self.under.half.take() else { return };
+        let h = HandOver { waited, update_stood, render_stood: stood };
+        self.pace.note(h);
+        self.sums.frames += 1;
+        self.sums.waited += waited;
+        self.sums.update_stood += update_stood;
+        self.sums.render_stood += stood;
+        self.sums.starved += u32::from(stood > 1_000);
+        tracing::debug!(waited, update_stood, render_stood = stood, "hand-over, us");
+    }
+}
+
+/// Whether the title's hooks this goes by are placed: without all of them
+/// the driver paces ([`by_title`]).
+static PLACED: AtomicU8 = AtomicU8::new(0);
+const SYNC: u8 = 1;
+const AWAIT: u8 = 2;
+
+/// `sync_render` is hooked.
+pub fn sync_placed() {
+    PLACED.fetch_or(SYNC, Relaxed);
+}
+
+/// `await_update` is hooked.
+pub fn await_placed() {
+    PLACED.fetch_or(AWAIT, Relaxed);
+}
+
+/// Who times the wait before a tick while Reflex is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Title,
+    Driver,
+    /// Nobody (to measure against): the ticks start at once.
+    None,
+}
+
+fn parse_by(value: &str) -> By {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "title" => By::Title,
+        "driver" => By::Driver,
+        "none" | "off" => By::None,
+        _ => {
+            tracing::warn!(value, "Invalid LARP_REFLEX_PACE (title, driver, none), using title");
+            By::Title
+        }
+    }
+}
+
+/// `LARP_REFLEX_PACE`: `title` (unset), `driver` as before it, `none`.
+fn by() -> By {
+    static BY: OnceLock<By> = OnceLock::new();
+    *BY.get_or_init(|| parse_by(&std::env::var("LARP_REFLEX_PACE").unwrap_or_default()))
+}
+
+/// `LARP_REFLEX_MARGIN_US`: what the wait leaves of the room.
+fn margin() -> i64 {
+    static MARGIN: OnceLock<i64> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        std::env::var("LARP_REFLEX_MARGIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|us| (0..=20_000).contains(us))
+            .unwrap_or(MARGIN_US)
+    })
+}
+
+/// `LARP_REFLEX_PACE_MODE=on`: the driver keeps its low latency mode beside
+/// the title's timing.
+pub(crate) fn keeps_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_REFLEX_PACE_MODE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("on")))
+}
+
+/// Whether the wait before a tick is this module's and not the driver's.
+pub(crate) fn by_title() -> bool {
+    PLACED.load(Relaxed) == SYNC | AWAIT && by() != By::Driver
+}
+
+/// The wait before the tick about to run, on the update thread. Returns
+/// after it.
+pub(crate) fn wait() {
+    static SPIN_US: AtomicU64 = AtomicU64::new(500);
+    let give = if by() == By::Title { state().pace.next(margin()) } else { 0 };
+    let before = Instant::now();
+    if give > 0 {
+        let _zone = larp_tracy::zone!("Reflex: the wait before the game tick, by the title's threads");
+        let until = before + Duration::from_micros(give as u64);
+        crate::frame::wait_until(until, Some(&SPIN_US), Instant::now, std::thread::sleep);
+    }
+    let waited = us(before.elapsed());
+    crate::host::note_hitch_us(crate::host::HITCH_REFLEX, waited as u64);
+    state().tick(waited);
+}
+
+/// The tick about to run was paced by the driver, which slept `waited`
+/// microseconds: its hand-over counts as one after a wait of this module's.
+pub(crate) fn driver_waited(waited: u64) {
+    if PLACED.load(Relaxed) == SYNC | AWAIT {
+        state().tick(waited.min(1_000_000) as i64);
+    }
+}
+
+/// `sync_render` begins, on the update thread.
+pub fn sync_begins() {
+    state().ready(Instant::now());
+}
+
+/// The frame heaps flip: the update thread has waited for the render thread.
+pub(crate) fn met() {
+    if PLACED.load(Relaxed) & SYNC != 0 {
+        state().met(Instant::now());
+    }
+}
+
+/// Runs the title's `await_update` on the render thread, timed.
+pub fn awaiting<R>(wait: impl FnOnce() -> R) -> R {
+    let before = Instant::now();
+    let r = wait();
+    let stood = us(before.elapsed());
+    state().render_begins(stood);
+    r
+}
+
+/// The log's line since the last one.
+pub(crate) fn line() {
+    let sums = std::mem::take(&mut state().sums);
+    if sums.frames == 0 {
+        return;
+    }
+    let ms = |us: i64| us as f64 / 1e3 / f64::from(sums.frames);
+    tracing::info!(
+        by = ?if by_title() { by() } else { By::Driver },
+        margin_us = margin(),
+        "game ticks since the last line: {} hand-overs; {:.2} ms waited before a tick; then the update thread stood {:.2} ms for \
+         the render thread, and the render thread {:.2} ms for the update thread (over 1 ms in {})",
+        sums.frames,
+        ms(sums.waited),
+        ms(sums.update_stood),
+        ms(sums.render_stood),
+        sums.starved,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `ticks` frames of a title whose tick takes `tick(i)` and whose
+    /// render thread takes `render(i)`, in microseconds, each frame's render
+    /// after its tick. Returns the frame time and the age of the input at
+    /// the hand-over, averaged over the second half.
+    fn run(ticks: usize, paced: bool, tick: impl Fn(usize) -> i64, render: impl Fn(usize) -> i64) -> (f64, f64) {
+        let mut pace = Pace::new();
+        let (mut update, mut done) = (0i64, 0i64);
+        let (mut met_half, mut age) = (0, 0);
+        for i in 0..ticks {
+            let waited = if paced { pace.next(MARGIN_US) } else { 0 };
+            let began = update + waited;
+            let ready = began + tick(i);
+            let met = ready.max(done);
+            pace.note(HandOver { waited, update_stood: met - ready, render_stood: met - done });
+            if i == ticks / 2 {
+                met_half = met;
+            }
+            if i > ticks / 2 {
+                age += met - began;
+            }
+            done = met + render(i);
+            update = met;
+            if i + 1 == ticks {
+                let n = (ticks - ticks / 2 - 1) as f64;
+                return ((met - met_half) as f64 / n, age as f64 / n);
+            }
+        }
+        unreachable!()
+    }
+
+    /// Noise of up to `most`, the same in every run.
+    fn noise(i: usize, most: i64) -> i64 {
+        (i as i64).wrapping_mul(2_654_435_761).rem_euclid(1 << 32) * most >> 32
+    }
+
+    #[test]
+    fn a_steady_title_keeps_its_rate_and_loses_the_standing() {
+        let (free, old) = run(400, false, |_| 14_000, |_| 28_000);
+        let (paced, new) = run(400, true, |_| 14_000, |_| 28_000);
+        assert_eq!((free, paced), (28_000.0, 28_000.0));
+        assert_eq!(old, 28_000.0);
+        assert_eq!(new, (14_000 + MARGIN_US) as f64);
+    }
+
+    #[test]
+    fn an_uneven_title_loses_under_one_percent_of_its_rate() {
+        let tick = |i| 12_000 + noise(i, 4_000);
+        let render = |i| 26_000 + noise(i * 7 + 3, 5_000);
+        let (free, old) = run(4_000, false, tick, render);
+        let (paced, new) = run(4_000, true, tick, render);
+        assert!(paced < free * 1.01, "{free} -> {paced}");
+        assert!(new < old - 6_000.0, "{old} -> {new}");
+    }
+
+    #[test]
+    fn a_title_limited_by_its_tick_gets_no_wait() {
+        let mut pace = Pace::new();
+        for _ in 0..100 {
+            let waited = pace.next(MARGIN_US);
+            assert_eq!(waited, 0);
+            pace.note(HandOver { waited, update_stood: 0, render_stood: 4_000 });
+        }
+    }
+
+    #[test]
+    fn the_wait_goes_at_once_when_the_room_does_and_comes_back_slowly() {
+        let mut pace = Pace::new();
+        let steady = |pace: &mut Pace, room: i64| {
+            let waited = pace.next(MARGIN_US);
+            pace.note(HandOver { waited, update_stood: (room - waited).max(0), render_stood: (waited - room).max(0) });
+            waited
+        };
+        for _ in 0..60 {
+            steady(&mut pace, 14_000);
+        }
+        assert_eq!(steady(&mut pace, 3_000), 12_500);
+        // The frame after the late one already waits by what it had.
+        assert_eq!(steady(&mut pace, 3_000), 1_500);
+        for _ in 0..WINDOW {
+            assert_eq!(steady(&mut pace, 14_000), 1_500);
+        }
+        assert_eq!(steady(&mut pace, 14_000), 1_500 + RISE_US);
+    }
+
+    #[test]
+    fn a_hand_over_counts_once_and_only_after_a_tick() {
+        let mut s = State { pace: Pace::new(), under: Under::default(), sums: Sums::default() };
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        // The loading screen: hand-overs without a tick.
+        s.ready(at(1));
+        s.met(at(2));
+        s.render_begins(500);
+        assert_eq!(s.sums.frames, 0);
+        // A tick, its hand-over, and a second flip in it.
+        s.tick(3_000);
+        s.ready(at(10));
+        s.met(at(14));
+        s.met(at(15));
+        s.render_begins(20);
+        s.render_begins(20);
+        assert_eq!((s.sums.frames, s.sums.update_stood, s.pace.seen), (1, 4_000, 1));
+        assert_eq!(s.pace.room[0], 3_000 + 4_000 - 20);
+    }
+
+    #[test]
+    fn who_paces() {
+        assert_eq!(parse_by(""), By::Title);
+        assert_eq!(parse_by(" Driver "), By::Driver);
+        assert_eq!(parse_by("none"), By::None);
+        assert_eq!(parse_by("what"), By::Title);
+    }
+}
