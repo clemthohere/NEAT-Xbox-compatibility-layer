@@ -1709,9 +1709,10 @@ mod tests {
         /// Set `corners` up as triangle `index` of the graph's own.
         fn triangle(&mut self, set: &Set, corners: &[[f32; 4]; 3], index: i32, base: i32) -> u64 {
             let graph = self.at();
-            let [a, b, c] = corners;
+            // The title loads them as aligned.
+            let [a, b, c] = corners.map(AlignedVec4);
             // SAFETY: a graph with room for the triangle.
-            unsafe { (set.triangle)(graph, a, b, c, graph.add(GRAPH_TRI_BUFFER_OFF), index, base) }
+            unsafe { (set.triangle)(graph, &a.0, &b.0, &c.0, graph.add(GRAPH_TRI_BUFFER_OFF), index, base) }
         }
 
         fn mesh(&mut self, set: &Set, verts: &[[f32; 4]], indices: &[u8], counts: (i32, i32)) {
