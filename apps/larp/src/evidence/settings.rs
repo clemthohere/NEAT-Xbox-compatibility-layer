@@ -49,6 +49,8 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             _ => choice(s, t),
         },
         Target::TextureDetail | Target::FirstPerson
