@@ -329,6 +329,16 @@ pub fn awaiting<R>(wait: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Submissions to the graphics queue since the last line, by how many sent
+/// before them the card had still to finish: none (it stood), one, more.
+static DEPTHS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A submission goes to the graphics queue behind `depth` the card has not
+/// finished.
+pub(crate) fn sending(depth: u64) {
+    DEPTHS[depth.min(2) as usize].fetch_add(1, Relaxed);
+}
+
 /// The log's line since the last one.
 pub(crate) fn line() {
     let sums = std::mem::take(&mut state().sums);
@@ -336,11 +346,13 @@ pub(crate) fn line() {
         return;
     }
     let ms = |us: i64| us as f64 / 1e3 / f64::from(sums.frames);
+    let [dry, last, deep] = DEPTHS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / f64::from(sums.frames));
     tracing::info!(
         by = ?if by_title() { by() } else { By::Driver },
         margin_us = margin(),
         "game ticks since the last line: {} hand-overs; {:.2} ms waited before a tick; then the update thread stood {:.2} ms for \
-         the render thread, and the render thread {:.2} ms for the update thread (over 1 ms in {}) and {:.2} ms for the card",
+         the render thread, and the render thread {:.2} ms for the update thread (over 1 ms in {}) and {:.2} ms for the card; \
+         graphics submissions a frame that found the card's queue empty {dry:.2}, on its last submission {last:.2}, behind more {deep:.2}",
         sums.frames,
         ms(sums.waited),
         ms(sums.update_stood),

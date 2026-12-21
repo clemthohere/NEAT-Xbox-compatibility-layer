@@ -16826,6 +16826,16 @@ impl Host {
         Ok(value)
     }
 
+    /// Lists are about to go to host queue `queue`: how much of what was sent
+    /// to it before the card has still to finish (`crate::tickpace`).
+    fn note_depth(&self, queue: usize) {
+        if queue == crate::queues::GRAPHICS {
+            // SAFETY: a plain query of a live host fence.
+            let done = unsafe { self.fences[queue].GetCompletedValue() };
+            crate::tickpace::sending(self.signalled[queue].load(Ordering::Acquire).saturating_sub(done));
+        }
+    }
+
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -16841,6 +16851,7 @@ impl Host {
         if !lists.is_empty() {
             crate::residency::gate(&self.queues[queue], Some(queue));
             crate::cardzones::sending(self, queue);
+            self.note_depth(queue);
             // SAFETY: closed lists and our queue (already gated by residency::gate above).
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -16880,6 +16891,7 @@ impl Host {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::residency::gate(&self.queues[queue], Some(queue));
                     crate::cardzones::sending(self, queue);
+                    self.note_depth(queue);
                     // SAFETY: closed lists and our queue (already gated by residency::gate above).
                     unsafe { self.queues[queue].ExecuteCommandLists(&lists[a..b]) };
                     marks.push(self.signal(submitted, queue)?);
