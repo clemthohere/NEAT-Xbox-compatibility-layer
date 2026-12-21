@@ -159,6 +159,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
+    "LARP_RR_CLEAN_COLOR", "LARP_RR_FIREFLY_GUARD",
     "LARP_KEEP_MIN_FREE_MB",
     "LARP_RT_BATCH_COPIES",
     "LARP_RT_PARALLEL",
@@ -1300,6 +1301,7 @@ mod tests {
             "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
             "LARP_RECSET_GUARD", "LARP_POOL_FULL", "LARP_JOBPOOL_SCALE", "LARP_HAIR_TILE_SHADOWS",
             "LARP_OCCLUSION_AVX512", "LARP_WATER_DISTURBER_ORDER", "LARP_JOIN_WAKE",
+            "LARP_RR_CLEAN_COLOR", "LARP_RR_FIREFLY_GUARD",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
