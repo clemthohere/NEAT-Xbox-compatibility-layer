@@ -1598,11 +1598,14 @@ pub(crate) fn present_finish(frame: u64) {
 }
 
 /// The age of the input a frame shows, by the driver's reports of its last
-/// frames: from the simulation's start, just after the wait, to the title's
-/// present and to the card's end of that frame's work.
+/// frames: from the simulation's start, just after the wait, to the frame's
+/// first submission, the card's start on it, the title's present and the
+/// card's end of that frame's work.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Latency {
     frames: u32,
+    to_submit_ms: f64,
+    to_card_ms: f64,
     to_present_ms: f64,
     to_card_done_ms: f64,
     longest_ms: f64,
@@ -1623,6 +1626,8 @@ fn latency_of(reports: &[FrameReport], after: u64) -> Option<Latency> {
     for r in reports.iter().filter(whole) {
         let done = (r.gpu_end - r.simulation[0]) as f64 / 1e3;
         l.frames += 1;
+        l.to_submit_ms += r.submit[0].saturating_sub(r.simulation[0]) as f64 / 1e3;
+        l.to_card_ms += r.gpu_start.saturating_sub(r.simulation[0]) as f64 / 1e3;
         l.to_present_ms += (r.present[1] - r.simulation[0]) as f64 / 1e3;
         l.to_card_done_ms += done;
         l.longest_ms = l.longest_ms.max(done);
@@ -1630,8 +1635,9 @@ fn latency_of(reports: &[FrameReport], after: u64) -> Option<Latency> {
         frame += u64::from(r.gpu_frame_us);
     }
     (l.frames > 0).then(|| {
-        l.to_present_ms /= f64::from(l.frames);
-        l.to_card_done_ms /= f64::from(l.frames);
+        for sum in [&mut l.to_submit_ms, &mut l.to_card_ms, &mut l.to_present_ms, &mut l.to_card_done_ms] {
+            *sum /= f64::from(l.frames);
+        }
         l.busy = active as f64 * 100.0 / frame.max(1) as f64;
         l
     })
@@ -1658,9 +1664,10 @@ fn latency_line() {
     };
     LAST_FRAME.store(results.reports.iter().map(|r| r.frame).max().unwrap_or(after), Relaxed);
     tracing::info!(
-        "Reflex latency by the driver's reports of {} frames: from the tick's start to the title's present {:.1} ms, to the card's \
-         end of the frame {:.1} ms on average and {:.1} at most; the card {:.0}% busy",
-        l.frames, l.to_present_ms, l.to_card_done_ms, l.longest_ms, l.busy
+        "Reflex latency by the driver's reports of {} frames: from the tick's start to its first submission {:.1} ms, to the \
+         card's start on it {:.1}, to the title's present {:.1} ms, to the card's end of the frame {:.1} ms on average and \
+         {:.1} at most; the card {:.0}% busy",
+        l.frames, l.to_submit_ms, l.to_card_ms, l.to_present_ms, l.to_card_done_ms, l.longest_ms, l.busy
     );
 }
 
@@ -1919,12 +1926,16 @@ mod tests {
         let mut all = reports(200, 5_000);
         for r in &mut all {
             r.simulation = [r.gpu_end - 40_000, r.gpu_end - 25_000];
+            r.submit = [r.gpu_end - 26_000, r.gpu_end - 10_000];
             r.present = [r.gpu_end - 9_000, r.gpu_end - 8_000];
         }
         all[63].simulation[0] -= 10_000;
         let l = latency_of(&all, 190).unwrap();
         assert_eq!((l.frames, l.longest_ms, l.busy), (10, 50.0, 20.0));
-        assert!((l.to_card_done_ms - 41.0).abs() < 1e-9 && (l.to_present_ms - 33.0).abs() < 1e-9, "{l:?}");
+        let whole = [l.to_submit_ms, l.to_card_ms, l.to_present_ms, l.to_card_done_ms];
+        for (ms, is) in whole.into_iter().zip([15.0, 16.5, 33.0, 41.0]) {
+            assert!((ms - is).abs() < 1e-9, "{l:?}");
+        }
         // Frames without a tick or a present say nothing, nor do old ones.
         all[62].simulation[0] = 0;
         all[61].present = [0; 2];
