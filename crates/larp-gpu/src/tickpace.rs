@@ -52,8 +52,11 @@ use std::time::{Duration, Instant};
 const WINDOW: usize = 12;
 /// What the wait leaves of the room, in microseconds.
 const MARGIN_US: i64 = 1_500;
-/// The most the wait grows from one tick to the next: one quiet frame after
-/// a scene of long ones is not taken at its word.
+/// The most the wait for the render thread grows from one tick to the next:
+/// one quiet frame after a scene of long ones is not taken at its word. The
+/// wait for the card is not held to it: its time of the day goes by many
+/// frames as it is, and after a stall each tick short of it leaves a whole
+/// frame more before the card (0.3 to 0.8 s of 20 ms older input each).
 const RISE_US: i64 = 1_000;
 /// No longer wait than this, whatever the threads say (a loading stall).
 const MOST_US: i64 = 50_000;
@@ -117,7 +120,8 @@ impl Pace {
             0
         } else {
             let room = self.room.iter().copied().min().unwrap_or(0) - margin;
-            card.map_or(room, |card| card.max(room)).min(self.given + RISE_US).clamp(0, MOST_US)
+            let room = room.min(self.given + RISE_US);
+            card.map_or(room, |card| card.max(room)).clamp(0, MOST_US)
         };
         self.given
     }
@@ -791,12 +795,29 @@ mod tests {
     /// frame time and the age of the input when the card has ended the
     /// frame, averaged over the frames from the `from`th on.
     fn run_with_card(ticks: usize, from: usize, card_looked_at: bool, tick: i64, render: i64, card: i64) -> (f64, f64) {
+        let frames = frames_with_card(ticks, card_looked_at, tick, render, card, None);
+        let n = (ticks - from - 1) as f64;
+        let age: i64 = frames[from + 1..].iter().map(|f| f.1).sum();
+        ((frames[ticks - 1].0 - frames[from].0) as f64 / n, age as f64 / n)
+    }
+
+    /// The same frames one by one: when the card has ended each, and the age
+    /// of its input then. The render thread stands still for 60 ms in the
+    /// frame `stall`.
+    fn frames_with_card(
+        ticks: usize,
+        card_looked_at: bool,
+        tick: i64,
+        render: i64,
+        card: i64,
+        stall: Option<usize>,
+    ) -> Vec<(i64, i64)> {
         let mut s = State::new();
         let start = Instant::now();
         s.at(start);
         let at = |us: i64| start + Duration::from_micros(us as u64);
         let (mut update, mut rendered, mut card_done) = (0i64, 0i64, 0i64);
-        let (mut since, mut age) = (0, 0);
+        let mut frames = Vec::new();
         // What the card had left at the submissions, by when it is known.
         let mut under_way = VecDeque::<(i64, u64, [i64; 4])>::new();
         for i in 0..ticks {
@@ -815,7 +836,7 @@ mod tests {
             let met = ready.max(rendered);
             s.under.half = Some((waited, met - ready));
             s.render_begins(met - rendered, card_looked_at);
-            let long = render + noise(i * 7 + 3, render / 10);
+            let long = render + noise(i * 7 + 3, render / 10) + if stall == Some(i) { 60_000 } else { 0 };
             let work = card + noise(i * 5 + 1, card / 20);
             let before = card_done;
             let mut begun = met + long;
@@ -830,15 +851,9 @@ mod tests {
             if card_looked_at {
                 under_way.push_back((begun, s.number, lefts));
             }
-            if i == from {
-                since = card_done;
-            }
-            if i > from {
-                age += card_done - began;
-            }
+            frames.push((card_done, card_done - began));
         }
-        let n = (ticks - from - 1) as f64;
-        ((card_done - since) as f64 / n, age as f64 / n)
+        frames
     }
 
     #[test]
@@ -862,6 +877,14 @@ mod tests {
         let (_, long_run) = run_with_card(4_000, 2_000, true, 11_000, 18_000, 27_000);
         let (_, soon) = run_with_card(120, 70, true, 11_000, 18_000, 27_000);
         assert!(soon < long_run + 3_000.0, "{soon} against {long_run}");
+    }
+
+    #[test]
+    fn a_stall_leaves_no_frame_more_before_the_card() {
+        let frames = frames_with_card(400, true, 11_000, 18_000, 27_000, Some(300));
+        let age = |from: usize| frames[from..from + 10].iter().map(|f| f.1).sum::<i64>() / 10;
+        assert!(frames[300].1 > age(290) + 40_000, "the stall itself");
+        assert!(age(305) < age(290) + 3_000, "{} before, {} after", age(290), age(305));
     }
 
     #[test]
