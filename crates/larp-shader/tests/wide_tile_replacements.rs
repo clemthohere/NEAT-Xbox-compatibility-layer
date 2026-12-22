@@ -8,8 +8,12 @@ use std::path::Path;
 /// The single writer: packs the tile word back into the buffer.
 const WRITER: &str = "b8f3f7979d6bbc50.compute.hlsl";
 
+/// What the three raw sun traces, which run while Ray Reconstruction upscales,
+/// read the list with.
+const RAW_SUN: &str = "raw/sun_trace.hlsli";
+
 /// The replacement shaders that access the tile list.
-const SHADERS: [&str; 16] = [
+const SHADERS: [&str; 17] = [
     "1250dc0656b3c091.compute.hlsl",
     "17829ac71aab4e8d.compute.hlsl",
     "191ecaed66eea3b1.compute.hlsl",
@@ -26,10 +30,11 @@ const SHADERS: [&str; 16] = [
     "e8c962358d862e3f.compute.hlsl",
     "fb515ca95d694c18.compute.hlsl",
     "ffd9788ba9fec033.compute.hlsl",
+    RAW_SUN,
 ];
 
 /// Every line the port changed: (file, pre-port line, post-port line).
-/// 46 sites - three decode lines per reader, one pack line for the writer.
+/// 48 sites - three decode lines per reader (two in the raw sun trace), one pack line for the writer.
 const SITES: &[(&str, &str, &str)] = &[
     ("1250dc0656b3c091.compute.hlsl",
         "_236 = (_225 >> 16u) & 65535u;",
@@ -169,6 +174,12 @@ const SITES: &[(&str, &str, &str)] = &[
     ("ffd9788ba9fec033.compute.hlsl",
         "_247 = (_234 & 255u) << 4u;",
         "_247 = (_234 & 511u) << 4u;"),
+    (RAW_SUN,
+        "uint flags = (entry >> 16u) & 65535u;",
+        "uint flags = ((entry >> 16u) & 65535u) | 1u;"),
+    (RAW_SUN,
+        "uint2 block = (uint2(entry & 255u, (entry >> 8u) & 255u) << 4u) + (uint2(group << 3u, group << 2u) & 8u);",
+        "uint2 block = (uint2(entry & 511u, (entry >> 9u) & 255u) << 4u) + (uint2(group << 3u, group << 2u) & 8u);"),
 ];
 
 fn dir() -> std::path::PathBuf {
@@ -181,13 +192,18 @@ fn trimmed_lines(name: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_pins_cover_one_writer_and_fifteen_readers() {
+fn the_pins_cover_one_writer_and_sixteen_readers() {
     let names: std::collections::HashSet<_> = SHADERS.into_iter().collect();
-    assert_eq!(names.len(), 16);
-    assert_eq!(SITES.len(), 46);
+    assert_eq!(names.len(), 17);
+    assert_eq!(SITES.len(), 48);
     for name in SHADERS {
         let count = SITES.iter().filter(|(file, _, _)| *file == name).count();
-        assert_eq!(count, if name == WRITER { 1 } else { 3 }, "{name}");
+        let expected = match name {
+            WRITER => 1,
+            RAW_SUN => 2,
+            _ => 3,
+        };
+        assert_eq!(count, expected, "{name}");
     }
 }
 
