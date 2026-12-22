@@ -10588,12 +10588,9 @@ impl State {
         if !all {
             picks.sweep(heap, host, &slots);
         }
-        let looked = started.elapsed();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let was = std::sync::Arc::as_ptr(&picks.copies);
         let copies = picks.copies();
-        let fresh = was != std::sync::Arc::as_ptr(&copies);
         drop(kept);
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
@@ -10605,25 +10602,9 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        let took = started.elapsed();
-        HEAP_BUFFER_MICROS.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
-        crate::host::note_hitch_us(crate::host::HITCH_HEAP_PASS, took.as_micros() as u64);
-        if took.as_micros() >= 1000 {
-            let [written, released, changed, ..] = why;
-            tracing::debug!(
-                ms = format_args!("{:.2}", took.as_secs_f64() * 1e3),
-                looks_ms = format_args!("{:.2}", looked.as_secs_f64() * 1e3),
-                slots = slots.len(),
-                written,
-                released,
-                changed,
-                all,
-                wide,
-                copies = spans.len(),
-                fresh,
-                "buffer views picked by index: a pass of 1 ms or more"
-            );
-        }
+        let took = started.elapsed().as_micros() as u64;
+        HEAP_BUFFER_MICROS.fetch_add(took, Ordering::Relaxed);
+        crate::host::note_hitch_us(crate::host::HITCH_HEAP_PASS, took);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
