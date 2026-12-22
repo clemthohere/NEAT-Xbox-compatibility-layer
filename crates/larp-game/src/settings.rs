@@ -716,7 +716,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_pacing",
         page: Page::Picture,
         label: "Smooth frame pacing",
-        about: "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay. Off while NVIDIA Reflex times the frames.",
+        about: "Keeps frames evenly spaced below the frame rate limit. May add a little input delay. Rests while NVIDIA Reflex times the frames.",
         target: Target::FramePacing,
         choices: SWITCH,
         when: When::Now,
