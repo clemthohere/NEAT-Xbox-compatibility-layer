@@ -3682,7 +3682,7 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
         }
-        discard(dest);
+        refused(dest);
         None
     };
     match range_at(dest) {
@@ -4141,6 +4141,161 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
 #[cfg(feature = "diagnostics")]
 static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
+// ---- calls written into their lists ----
+//
+// Where the title's lists are written down (`crate::list::thin_on`), what a ray tracing call
+// records is written into its list too, and the thread of ours that translates the list
+// records it there: the refreshes, decodes, instance passes, builds and copies, most of a
+// call's time. The title's descriptions are read, and its scratch and destinations looked up,
+// at the call as before. So [`MAP`] learns of the call's structures later than the call: each
+// call first waits for those made before it that it could see ([`settle`]).
+
+/// `LARP_DEFER_RT=0`: ray tracing calls are recorded by the thread that makes them.
+fn written(ready: &Ready) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // (The prebuilt structures' own compaction moves a structure between a call that sizes a
+    // copy of it and the copy's recording, which would then be dropped.)
+    !ready.rt_host.compact_prebuilt_rt
+        && *ON.get_or_init(|| rt_default_on(std::env::var("LARP_DEFER_RT").ok().as_deref()))
+}
+
+/// The calls of one recording ([`crate::list::Place`]) not known to be over.
+struct Later<P = crate::list::Place> {
+    /// Where the last of them stands.
+    place: P,
+    /// The host list's number once one of them is recorded ([`HostList::id`]).
+    list: Arc<AtomicU64>,
+    /// The structures they build, copy from and copy to, by the title's address.
+    names: crate::host::FastSet<u64>,
+}
+
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+
+fn later() -> std::sync::MutexGuard<'static, Vec<Later>> {
+    LATER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A list with no build of a structure of its own ([`Versions::for_list`]).
+const NO_LIST: u64 = u64::MAX;
+
+/// Which of `later` a call that names `names` waits for: every one of another recording, and
+/// its own recording's where they share a name. With the latter, that recording's number.
+fn waits_for<P: Clone>(
+    later: &[Later<P>], own: impl Fn(&P) -> bool, names: &[u64],
+) -> (smallvec::SmallVec<[P; 2]>, Option<Arc<AtomicU64>>) {
+    let mut places = smallvec::SmallVec::new();
+    let mut number = None;
+    for l in later {
+        if !own(&l.place) {
+            places.push(l.place.clone());
+        } else if names.iter().any(|n| l.names.contains(n)) {
+            places.push(l.place.clone());
+            number = Some(l.list.clone());
+        }
+    }
+    (places, number)
+}
+
+/// Before a call on `list` over the structures `names`: what was called before it is recorded,
+/// as far as it could tell. The number to look the structures up by for this list
+/// ([`Versions::for_list`]); none without a host list.
+fn settle(ready: &Ready, list: usize, names: &[u64]) -> Option<u64> {
+    let this = list as crate::object::This;
+    if written(ready) {
+        let own = crate::list::Place::of(this);
+        let (places, number) = {
+            let mut later = later();
+            later.retain(|l| l.place.live());
+            waits_for(&later, |p| own.as_ref().is_some_and(|own| own.beside(p)), names)
+        };
+        // (With no lock held: a thread of ours may need any of them to go on.)
+        for place in places {
+            place.wait();
+        }
+        if own.is_some() {
+            return Some(number.map_or(NO_LIST, |n| n.load(Ordering::Acquire)));
+        }
+    }
+    crate::list::with_recording(this, |l, _| l.id())
+}
+
+/// The title's call is refused and the structure at `dest` ends, once every call before it is
+/// recorded: a top level among them may still name it. Never from a thread that records them.
+fn refused(dest: u64) {
+    let places: smallvec::SmallVec<[crate::list::Place; 2]> = later().iter().map(|l| l.place.clone()).collect();
+    for place in places {
+        place.wait();
+    }
+    discard(dest);
+}
+
+/// Records `work` for a call on `list` over the structures `names`: in the list's stream, or
+/// here if `at_once` or the list is not written down.
+fn record_on(
+    ready: &Ready, list: usize, names: &[u64], at_once: bool,
+    work: impl FnOnce(&HostList, &mut crate::draw::State) + Send + 'static,
+) {
+    let this = list as crate::object::This;
+    let place = if written(ready) { crate::list::Place::of(this) } else { None };
+    let done = if let Some(place) = place {
+        let number = {
+            let mut later = later();
+            let i = later.iter().position(|l| l.place.beside(&place)).unwrap_or_else(|| {
+                later.push(Later {
+                    place: place.clone(), list: Arc::new(AtomicU64::new(NO_LIST)), names: Default::default(),
+                });
+                later.len() - 1
+            });
+            later[i].names.extend(names);
+            later[i].list.clone()
+        };
+        let work = move |l: &HostList, state: &mut crate::draw::State| {
+            number.store(l.id(), Ordering::Release);
+            work(l, state);
+        };
+        let written = if at_once { Err(Box::new(work) as _) } else { crate::list::write_external(this, Box::new(work)) };
+        match written {
+            Ok(at) => {
+                if let Some(l) = later().iter_mut().find(|l| l.place.beside(&at)) {
+                    l.place = at;
+                }
+                Some(())
+            }
+            Err(work) => crate::list::with_recording(this, work),
+        }
+    } else {
+        crate::list::with_recording(this, work)
+    };
+    if done.is_none() {
+        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod later_tests {
+    use super::{Arc, AtomicU64, Later, waits_for};
+
+    #[test]
+    fn a_call_waits_for_other_lists_and_for_its_own_where_they_share_a_structure() {
+        let later = |place: u32, number: u64, names: &[u64]| Later {
+            place, list: Arc::new(AtomicU64::new(number)), names: names.iter().copied().collect(),
+        };
+        let all = [later(1, 11, &[0x100, 0x200]), later(2, 22, &[0x300]), later(3, 33, &[])];
+        let ask = |own: u32, names: &[u64]| {
+            let (places, number) = waits_for(&all, |&p| p == own, names);
+            (places.to_vec(), number.map(|n| n.load(super::Ordering::Relaxed)))
+        };
+        // Its own calls over other structures go on being written behind each other.
+        assert_eq!(ask(1, &[0x300, 0x400]), (vec![2, 3], None));
+        // Its own build of the structure is found by its list's number.
+        assert_eq!(ask(1, &[0x400, 0x200]), (vec![1, 2, 3], Some(11)));
+        assert_eq!(ask(2, &[0x300]), (vec![1, 2, 3], Some(22)));
+        // A list without a call yet, or one not written down.
+        assert_eq!(ask(4, &[0x100]), (vec![1, 2, 3], None));
+        assert_eq!(waits_for::<u32>(&[], |_| true, &[0x100]).0.len(), 0);
+    }
+}
+
 // ---- the hooks ----
 
 /// Reads a `T` of title memory (VEH-guarded in-place copy first to avoid
@@ -4228,7 +4383,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
-    let list_id = crate::list::with_recording(list as crate::object::This, |l, _| l.id());
+    let names: smallvec::SmallVec<[u64; 16]> =
+        (0..count).filter_map(|i| read::<u64>(descs as u64 + i * 80).filter(|&a| a != 0)).collect();
+    let list_id = settle(ready, list, &names);
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -4446,6 +4603,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
         })
         .collect();
+    if written(ready) {
+        settle(ready, list, &dests.iter().map(|e| e.2).collect::<Vec<_>>());
+    }
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
@@ -4805,6 +4965,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
+    if written(ready) {
+        settle(ready, list, &[source, dest]);
+    }
     // Size against a retained generation, then guarantee its execution order
     // under MAP and COPY_ACCESS before encoding either native copy.
     // Never hold MAP over the title's arena entries ([`placed`]).
@@ -4832,7 +4995,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     });
     let Some((CopyPlan { compact, size, keep_query }, from, reason)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-        discard(dest);
+        refused(dest);
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
@@ -4843,7 +5006,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         Placement::Block { resource, span, .. } => (resource, dest, span, None),
         Placement::Slab => {
             let Some(lease) = Lease::take(size, true, compact.is_some() || from.auto_compacted).map(Arc::new) else {
-                discard(dest);
+                refused(dest);
                 return;
             };
             (lease.resource.clone(), lease.gpu, None, Some(lease))
@@ -4867,7 +5030,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         discard_previous(dest, previous.as_ref());
         return;
     }
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+    record_on(ready, list, &[source, dest], false, move |l, state| {
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             discard_previous(dest, previous.as_ref());
             return;
@@ -5029,9 +5192,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             });
         }
     });
-    if done.is_none() {
-        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
@@ -5039,7 +5199,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 fn job(dest: u64, inputs: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
-        discard(dest);
+        refused(dest);
         None
     };
     let Header { top, flags, count, descs: at } = match header(inputs) {
@@ -5894,7 +6054,11 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+    let names: Vec<u64> = jobs.iter().map(|j| j.dest).collect();
+    // The title may copy a compacted size it asks for on another list: known at the call, as
+    // that copy looks for it when it is recorded ([`size_copied`]).
+    let at_once = jobs.iter().any(|j| !j.posts.is_empty());
+    record_on(ready, list, &names, at_once, move |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
@@ -5917,9 +6081,6 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
             state.host_compute_lost();
         }
     });
-    if done.is_none() {
-        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 /// Takes the next entry for a job index from an index-sorted table list.

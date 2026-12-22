@@ -3599,7 +3599,9 @@ pub use thin::{
     background_phase_requested, enable_background_phase, enter_recording_task, set_stream_topology,
     update_dstorage_pressure,
 };
-pub(crate) use thin::{DetileQueued, WorkerSlot, inline_compile, pack_owner, unpack_owner};
+pub(crate) use thin::{
+    DetileQueued, Place, WorkerSlot, inline_compile, pack_owner, unpack_owner, write_external,
+};
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {

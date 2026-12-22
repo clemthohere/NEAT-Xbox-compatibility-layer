@@ -550,13 +550,8 @@ impl Front {
         // Only this unfinished chunk is still ours. Handed-off chunks move
         // out of self.words and their uploads belong to the translator.
         for (op, args) in commands(&self.words) {
-            if op == UPLOAD {
-                // SAFETY: allocate_upload records each owned box exactly once.
-                unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
-            } else if op == COPY_TEXTURE_SNAPSHOT {
-                // SAFETY: copy_texture_region records each owned snapshot once.
-                unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
-            }
+            // SAFETY: nobody else reads these words.
+            unsafe { free_owned(op, args) };
         }
         self.words.clear();
         self.clear_refs();
@@ -2757,7 +2752,11 @@ impl Recording {
     /// `whole`, until it is done); translates it here if no thread of ours
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
-        let target = self.handed.load(Acquire);
+        self.wait_to(self.handed.load(Acquire), whole);
+    }
+
+    /// [`Self::wait`] for the first `target` chunks.
+    fn wait_to(self: &Arc<Self>, target: u64, whole: bool) {
         loop {
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
@@ -3028,13 +3027,8 @@ impl Drop for Recording {
             // words, so the blocks they name are still theirs to free.
             for chunk in &inner.chunks {
                 for (op, args) in commands(chunk) {
-                    if op == UPLOAD {
-                        // SAFETY: allocate_upload records each owned box exactly once.
-                        unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
-                    } else if op == COPY_TEXTURE_SNAPSHOT {
-                        // SAFETY: copy_texture_region records each owned snapshot once.
-                        unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
-                    }
+                    // SAFETY: no thread took these words.
+                    unsafe { free_owned(op, args) };
                 }
             }
         }
@@ -3368,6 +3362,68 @@ pub(crate) fn for_external(this: This) -> This {
     recording.solo.store(true, Relaxed);
     recording.wait(false);
     recording.back()
+}
+
+/// Where a recording written down stood: what was in its stream then.
+#[derive(Clone)]
+pub(crate) struct Place {
+    recording: std::sync::Weak<Recording>,
+    handed: u64,
+}
+
+impl Place {
+    /// Where the recording of `this` stands, as far as it is handed over. None: `this` is
+    /// not written down, or records nothing.
+    pub(crate) fn of(this: This) -> Option<Self> {
+        if !is_front(this) {
+            return None;
+        }
+        let front = locked_front(this);
+        front.recording.as_ref().filter(|_| !front.closed).map(Self::at)
+    }
+
+    fn at(recording: &Arc<Recording>) -> Self {
+        Self { recording: Arc::downgrade(recording), handed: recording.handed.load(Acquire) }
+    }
+
+    /// Whether both are places of one recording.
+    pub(crate) fn beside(&self, other: &Self) -> bool {
+        self.recording.ptr_eq(&other.recording)
+    }
+
+    /// Whether the recording is still written to or translated.
+    pub(crate) fn live(&self) -> bool {
+        self.recording.upgrade().is_some_and(|r| !r.done())
+    }
+
+    /// Waits until the recording is translated up to here (or nobody has it any more).
+    pub(crate) fn wait(&self) {
+        if let Some(recording) = self.recording.upgrade()
+            && recording.translated.load(Acquire) < self.handed
+        {
+            recording.wait_to(self.handed, false);
+        }
+    }
+}
+
+/// Writes `work` into the list `this`, to be recorded on the list of ours where its calls
+/// stand, by the thread that translates them. It is handed over at once. A recording let go
+/// of drops it unrun, as its other calls are passed over. `work` back when `this` is not
+/// written down or records nothing: the caller records it itself ([`super::with_recording`]).
+pub(crate) fn write_external(this: This, work: External) -> Result<Place, External> {
+    if !is_front(this) {
+        return Err(work);
+    }
+    let mut front = locked_front(this);
+    if front.closed {
+        return Err(work);
+    }
+    let Some(recording) = front.recording.clone() else { return Err(work) };
+    // As for a call made outside the stream ([`for_external`]).
+    recording.solo.store(true, Relaxed);
+    front.put([EXTERNAL, Box::into_raw(Box::new(work)) as u64]);
+    front.hand_over();
+    Ok(Place::at(&recording))
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -4559,6 +4615,29 @@ const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
 
 struct HairCopySnapshot(Box<[u8]>);
 
+/// Work of the layer's written into a list where a hooked call of the title's stands
+/// ([`write_external`]).
+const EXTERNAL: u64 = after(23);
+
+/// What such a call records on the host list ([`super::with_recording`]).
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>;
+
+/// Frees what the words of a call that is not made own.
+///
+/// # Safety
+/// `args` are the words of one call `op` of a stream, read by nobody else before or after.
+unsafe fn free_owned(op: u64, args: &[u64]) {
+    // SAFETY: each writer of these calls puts the box it made in one call's first word.
+    unsafe {
+        match op {
+            UPLOAD => drop(Box::from_raw(args[0] as *mut Upload)),
+            COPY_TEXTURE_SNAPSHOT => drop(Box::from_raw(args[0] as *mut HairCopySnapshot)),
+            EXTERNAL => drop(Box::from_raw(args[0] as *mut External)),
+            _ => {}
+        }
+    }
+}
+
 /// Only translation that can be discarded with a fresh, unshared back.
 /// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
 /// TOPOLOGY can warn once, TABLE can populate persistent layouts and TARGETS
@@ -5085,10 +5164,8 @@ fn translate_run<'a>(
             continue;
         }
         if *skip && op != CLOSE && op != RESET {
-            if op == COPY_TEXTURE_SNAPSHOT {
-                // SAFETY: copy_texture_region records each owned snapshot once.
-                unsafe { drop(Box::from_raw(w[0] as *mut HairCopySnapshot)) };
-            }
+            // SAFETY: the call is passed over: its words are read here alone.
+            unsafe { free_owned(op, w) };
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -5369,6 +5446,11 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
         COPY_TEXTURE_SNAPSHOT => {
             let (snapshot, dst, x, y, z, src, source_box) = decode_copy_texture_snapshot(w);
             super::copy_texture_region_snapshot(list, dst, x, y, z, src, source_box, Some(&snapshot.0));
+        }
+        EXTERNAL => {
+            // SAFETY: written once by `write_external`, run or freed ([`free_owned`]) once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut External) };
+            let _ = super::with_recording(list, work);
         }
         plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64 => {
             let _ = run_plain(op, list, w);
@@ -8956,7 +9038,8 @@ mod elision_tests {
             Plain::RESOLVE_QUERIES as u64, Plain::EXECUTE_INDIRECT as u64, Plain::WRITE32 as u64,
             Plain::WRITE64 as u64, Plain::WAIT_VALUE as u64, Plain::WAIT_VALUE64 as u64,
             Plain::SYNC_CACHE as u64, Plain::SYNC_WAIT as u64, UPLOAD, BARRIER, BARRIER_GROUPS,
-            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, COPY_TEXTURE_SNAPSHOT, TABLE, after(19), after(20), after(21), 0xffff,
+            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, COPY_TEXTURE_SNAPSHOT, EXTERNAL, TABLE, after(19), after(20), after(21),
+            0xffff,
         ];
         if cfg!(feature = "diagnostics") {
             work.extend([
@@ -8975,7 +9058,7 @@ mod elision_tests {
                 f.begin(0, std::ptr::null());
                 let rec = f.recording.clone().unwrap();
                 // Reserve the translator to inspect both writers' handoffs.
-                // UPLOAD and COPY_TEXTURE_SNAPSHOT own data, so give each a real box and drain it.
+                // UPLOAD, COPY_TEXTURE_SNAPSHOT and EXTERNAL own data, so give each a real box and drain it.
                 held(&rec.inner).scheduled = true;
                 let arg = if op == UPLOAD {
                     Box::into_raw(Box::new(Upload {
@@ -8983,6 +9066,8 @@ mod elision_tests {
                     })) as u64
                 } else if op == COPY_TEXTURE_SNAPSHOT {
                     Box::into_raw(Box::new(HairCopySnapshot(vec![0; 16].into_boxed_slice()))) as u64
+                } else if op == EXTERNAL {
+                    Box::into_raw(Box::new(Box::new(|_: &_, _: &mut _| {}) as External)) as u64
                 } else {
                     0
                 };
@@ -8997,8 +9082,8 @@ mod elision_tests {
                 assert!(!rec.done());
                 assert_eq!(rec.handed.load(Acquire), 1);
                 assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
-                if op == UPLOAD || op == COPY_TEXTURE_SNAPSHOT {
-                    if op == COPY_TEXTURE_SNAPSHOT {
+                if op == UPLOAD || op == COPY_TEXTURE_SNAPSHOT || op == EXTERNAL {
+                    if op != UPLOAD {
                         rec.abandoned.store(true, Release);
                     }
                     assert!(rec.run(true).is_none() && rec.done());
@@ -9077,6 +9162,73 @@ mod elision_tests {
         let ptr2 = Box::into_raw(Box::new(HairCopySnapshot(vec![0x77; 64].into_boxed_slice()))) as u64;
         abandoned_front.put_with(COPY_TEXTURE_SNAPSHOT, &[ptr2, 0, 0], &[]);
         abandoned_front.leave();
+    }
+
+    #[test]
+    fn external_work_keeps_its_place_and_is_freed_once_however_the_list_ends() {
+        let owner = Arc::new(());
+        let work = || {
+            let held = owner.clone();
+            Box::new(move |_: &crate::host::HostList, _: &mut crate::draw::State| drop(held)) as External
+        };
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        // Nothing recorded: the caller keeps the work.
+        assert!(Place::of(this).is_none());
+        assert!(write_external(this, work()).is_err());
+        assert!(write_external(std::ptr::null(), work()).is_err());
+        assert_eq!(Arc::strong_count(&owner), 1);
+
+        let begin = || {
+            let mut f = locked_front(this);
+            f.begin(0, std::ptr::null());
+            let rec = f.recording.clone().unwrap();
+            // Keep it from the threads: this test translates.
+            held(&rec.inner).scheduled = true;
+            rec
+        };
+        let first = begin();
+        let before = Place::of(this).unwrap();
+        let place = write_external(this, work()).ok().unwrap();
+        // Handed over at once, with what stood before it, and never in a list shared with others.
+        assert_eq!((before.handed, place.handed, first.handed.load(Acquire)), (0, 1, 1));
+        assert!(first.solo.load(Relaxed) && place.beside(&before) && place.live());
+        let chunk = held(&first.inner).chunks[0].clone();
+        assert_eq!(commands(&chunk).map(|(op, _)| op).collect::<Vec<_>>(), [RESET, EXTERNAL]);
+        assert_eq!(Arc::strong_count(&owner), 2);
+        // Translated (no host list here to run it on): waited for no longer, and freed.
+        assert!(first.run(true).is_none());
+        place.wait();
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert!(place.live(), "still open");
+
+        // Abandoned with the work handed over and not translated.
+        held(&first.inner).scheduled = true;
+        let place = write_external(this, work()).ok().unwrap();
+        let second = begin();
+        assert!(first.abandoned.load(Acquire) && !place.beside(&Place::of(this).unwrap()));
+        assert!(first.run(true).is_none());
+        assert_eq!(Arc::strong_count(&owner), 1);
+        drop(first);
+        assert!(!place.live());
+        place.wait();
+
+        // Held for a submission that never came, and left in the front's own words.
+        for held_back in [true, false] {
+            let ptr = Box::into_raw(Box::new(work())) as u64;
+            let mut f = Front::default();
+            f.begin(0, std::ptr::null());
+            f.put([EXTERNAL, ptr]);
+            assert_eq!(Arc::strong_count(&owner), 2);
+            if held_back {
+                f.close_holding(Some(usize::MAX));
+                assert!(Place::at(f.recording.as_ref().unwrap()).live());
+            }
+            drop(f);
+            assert_eq!(Arc::strong_count(&owner), 1);
+        }
+        drop(second);
+        locked_front(this).leave();
     }
 
     #[test]
