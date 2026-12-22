@@ -119,6 +119,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UNLOCK_COPY_OFFLOCK",
     "LARP_UNLOCK_COPY_BEHIND",
     "LARP_UNLOCK_SKIP_UNCHANGED",
+    // Which thread reads the pages a batch releases (`crate::heapfeed`).
+    "LARP_HEAP_PAGES_BEHIND",
     // How a piece's system copy is read on its way up (`crate::pieces`).
     "LARP_PIECES_READ_IN_PLACE",
     "LARP_DESCRIPTOR_SINGLE_PASS",
@@ -1763,7 +1765,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in
-            ["LARP_SKIP_TITLE_CLWB", "LARP_UNLOCK_COPY_OFFLOCK", "LARP_UNLOCK_COPY_BEHIND", "LARP_UNLOCK_SKIP_UNCHANGED", "LARP_PIECES_READ_IN_PLACE"]
+            ["LARP_SKIP_TITLE_CLWB", "LARP_UNLOCK_COPY_OFFLOCK", "LARP_UNLOCK_COPY_BEHIND", "LARP_UNLOCK_SKIP_UNCHANGED", "LARP_HEAP_PAGES_BEHIND", "LARP_PIECES_READ_IN_PLACE"]
         {
             assert!(RUNTIME_ONLY.contains(&key), "{key}");
             // (Only the names listed: another that begins the same is not excused.)

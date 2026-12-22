@@ -18128,6 +18128,7 @@ impl Host {
         }
         // Drain all fed-heap writes pending at the end of preparation. The
         // submission's lists run behind both the scatter and copy queues.
+        crate::heapfeed::settle_pages();
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }

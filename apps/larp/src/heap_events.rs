@@ -621,7 +621,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
     }
     let bytes = release_bytes(pool, memory, page);
     if bytes != 0 {
-        heapfeed::written(memory, bytes, Event::TransientRelease);
+        heapfeed::released(memory, bytes);
     }
 }
 

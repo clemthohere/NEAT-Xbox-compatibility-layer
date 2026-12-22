@@ -63,6 +63,9 @@ use crate::staging::{Made, Piece, Staging, Want};
 /// `LARP_HEAP_DIRECT` (on by default where supported, `=0` off): announcements written in place.
 mod direct;
 
+/// `LARP_HEAP_PAGES_BEHIND` (on by default, `=0` off): released pages read by threads of ours.
+mod pages;
+
 // Most announcements cover a single range. Spill only when the card's
 // own ranges split a write into more than four pieces.
 type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
@@ -4004,6 +4007,7 @@ pub(crate) fn line(frames: f64) {
     );
     lie_line(frames);
     direct::line(frames);
+    pages::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -4074,6 +4078,18 @@ fn lie_line(frames: f64) {
         c[9],
         c[0] + c[9],
     );
+}
+
+/// [`written`] for the bytes of a transient page the title releases with the
+/// batch it is about to enqueue ([`pages`]).
+pub fn released(address: usize, len: usize) {
+    pages::released(address, len, Event::TransientRelease);
+}
+
+/// `Host::submit`, ahead of its last look at [`queued`]: the pages released
+/// so far are read ([`pages`]).
+pub(crate) fn settle_pages() {
+    pages::settle();
 }
 
 /// Whether copies wait for a submission ([`send`]).

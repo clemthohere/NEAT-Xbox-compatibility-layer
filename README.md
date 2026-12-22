@@ -161,6 +161,7 @@ All NEAT A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 
 | `LARP_REFLEX_LEAD` | `0` times that wait from the game's threads alone, without waiting longer while the graphics card has work queued | On |
 | `LARP_DEFER_LISTS` | `1` lets the game's recording threads only write commands down, and NEAT's threads translate them; `0` translates on the game's threads; `auto` tries both while playing | On where `LARP_CORES=split` gives NEAT cores of its own, else off |
 | `LARP_UNLOCK_COPY_BEHIND` | Where NEAT's threads have cores of their own, they copy the big buffers the game has just written; `0` copies them on the game's threads | On |
+| `LARP_HEAP_PAGES_BEHIND` | Where NEAT's threads have cores of their own, they copy the per-frame constants pages the game has finished; `0` copies them on the game's render thread | On |
 | `LARP_DEFER_RT` | With deferred lists, NEAT's threads also record the ray tracing builds and copies; `0` records them on the game's threads | On |
 | `LARP_THIN_THREADS` | Threads that translate those commands | NEAT's own processors less two, else by CPU size (2 to 8) |
 | `LARP_HEAP_DIRECT` | `0` forces copy-queue graphics heap uploads | On where GPU upload heaps are supported |
