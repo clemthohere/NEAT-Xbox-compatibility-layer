@@ -4724,6 +4724,7 @@ fn record(handle: u64) -> [u64; RECORD] {
 
 extern "system" fn list_close(this: This) -> HRESULT {
     locked_front(this).close();
+    crate::tickpace::trace_recorded(false);
     S_OK
 }
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -4732,6 +4733,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     }
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
+    crate::tickpace::trace_recorded(true);
     locked_front(this).begin(kind, pipeline);
     S_OK
 }

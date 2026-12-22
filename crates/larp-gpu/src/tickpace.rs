@@ -252,6 +252,10 @@ struct Sums {
     /// queue's kind, whether that held anything as it was begun, and the first
     /// list cut at a memory wait.
     batches: Vec<[i64; 8]>,
+    /// The title's threads at their lists: which thread, when it reset the
+    /// first list of a run with no pause ([`trace_recorded`]), when it closed
+    /// the last, and how many it closed.
+    recorded: Vec<[i64; 4]>,
 }
 
 /// The hand-over under way.
@@ -355,6 +359,7 @@ impl State {
                 known: Vec::new(),
                 sent: Vec::new(),
                 batches: Vec::new(),
+                recorded: Vec::new(),
             },
         }
     }
@@ -630,6 +635,39 @@ pub(crate) fn trace_batch(lists: usize, given: Instant, began: Instant) {
     }
 }
 
+/// The title resets (`begins`) or closes a list on the calling thread, for
+/// [`trace`]: which of its threads the submissions waited for.
+pub(crate) fn trace_recorded(begins: bool) {
+    thread_local! {
+        static BEGAN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    /// A thread that does without a list for longer than this began anew.
+    const PAUSE: i64 = 300;
+    if !trace() {
+        return;
+    }
+    let now = Instant::now();
+    if begins {
+        BEGAN.set(BEGAN.get().or(Some(now)));
+        return;
+    }
+    let began = BEGAN.take().unwrap_or(now);
+    // SAFETY: no preconditions.
+    let thread = i64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+    let mut s = state();
+    let (began, now) = (s.at(began), s.at(now));
+    let runs = &mut s.sums.recorded;
+    let room = runs.len() < 6_000;
+    match runs.iter_mut().rev().take(32).find(|run| run[0] == thread) {
+        Some(run) if began - run[2] <= PAUSE => {
+            run[2] = now;
+            run[3] += 1;
+        }
+        _ if room => runs.push([thread, began, now, 1]),
+        _ => {}
+    }
+}
+
 /// The calling thread has stood for the card since `from`, with a frame of
 /// the title's waiting behind it.
 pub(crate) fn card_waited(from: Instant) {
@@ -762,6 +800,7 @@ pub(crate) fn line() {
         tracing::info!("frames, us: number, tick, update stood, left, room, card stood, forecast, render began: {:?}", sums.known);
         tracing::info!("submissions, us: frame, sent, run by the card: {:?}", sums.sent);
         tracing::info!("batches, us: lists, given, begun, translated, through, queue kind, held, cut: {:?}", sums.batches);
+        tracing::info!("recorded, us: thread, from, to, lists: {:?}", sums.recorded);
     }
 }
 
