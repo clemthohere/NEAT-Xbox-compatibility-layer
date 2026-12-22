@@ -2976,7 +2976,7 @@ struct ClockState {
     /// The graphics queue's marks the card is not seen at yet, oldest first,
     /// each with when it was sent and the title's frame it was for
     /// (`crate::tickpace`).
-    line: std::collections::VecDeque<(ClockMark, std::time::Instant, Option<u64>)>,
+    line: std::collections::VecDeque<(ClockMark, std::time::Instant, Option<crate::tickpace::Queued>)>,
 }
 
 impl ClockState {
@@ -2996,7 +2996,7 @@ impl ClockState {
     fn sent_at(&mut self, queue: usize, mark: ClockMark) {
         let idle = self.idle[queue].take();
         if queue == crate::queues::GRAPHICS {
-            let frame = match idle {
+            let queued = match idle {
                 Some(since) => {
                     crate::tickpace::card_stood(since.elapsed());
                     None
@@ -3004,7 +3004,7 @@ impl ClockState {
                 None if self.line.is_empty() => None,
                 None => crate::tickpace::card_queued(),
             };
-            self.line.push_back((mark.clone(), std::time::Instant::now(), frame));
+            self.line.push_back((mark.clone(), std::time::Instant::now(), queued));
         }
         self.sent[queue] = mark;
         if idle.is_some() {
@@ -3061,8 +3061,8 @@ impl ClockState {
     /// behind it begins.
     fn began(&mut self) {
         self.line.pop_front();
-        if let Some((_, sent, Some(frame))) = self.line.front() {
-            crate::tickpace::card_had(*frame, sent.elapsed());
+        if let Some((_, sent, Some(queued))) = self.line.front() {
+            crate::tickpace::card_had(*queued, sent.elapsed());
         }
     }
 }
@@ -12799,6 +12799,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(line);
     drop(zone);
     stood(waiting);
+    crate::tickpace::card_waited(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
