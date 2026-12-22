@@ -2973,6 +2973,10 @@ struct ClockState {
     /// While both have something sent and not run and neither stands at a
     /// wait for the other: since when.
     both: Option<std::time::Instant>,
+    /// The graphics queue's marks the card is not seen at yet, oldest first,
+    /// each with when it was sent and the title's frame it was for
+    /// (`crate::tickpace`).
+    line: std::collections::VecDeque<(ClockMark, std::time::Instant, Option<u64>)>,
 }
 
 impl ClockState {
@@ -2985,15 +2989,25 @@ impl ClockState {
             watched: [false; 2],
             held: [None; 2],
             both: None,
+            line: Default::default(),
         }
     }
 
     fn sent_at(&mut self, queue: usize, mark: ClockMark) {
+        let idle = self.idle[queue].take();
+        if queue == crate::queues::GRAPHICS {
+            let frame = match idle {
+                Some(since) => {
+                    crate::tickpace::card_stood(since.elapsed());
+                    None
+                }
+                None if self.line.is_empty() => None,
+                None => crate::tickpace::card_queued(),
+            };
+            self.line.push_back((mark.clone(), std::time::Instant::now(), frame));
+        }
         self.sent[queue] = mark;
-        if let Some(since) = self.idle[queue].take() {
-            if queue == crate::queues::GRAPHICS {
-                crate::tickpace::card_stood(since.elapsed());
-            }
+        if idle.is_some() {
             if let Some((since, worked_then)) = self.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -3029,6 +3043,26 @@ impl ClockState {
         clock_both(self);
         if self.idle[crate::queues::other(queue)].is_some() {
             self.none = Some((now, worked()));
+        }
+    }
+
+    /// The mark the card reaches next on `queue`, `seen` being the last
+    /// waited for: the oldest of the graphics queue's, the compute queue's
+    /// newest.
+    fn next(&self, queue: usize, seen: &ClockMark) -> Option<ClockMark> {
+        if queue == crate::queues::GRAPHICS {
+            self.line.front().map(|(mark, ..)| mark.clone())
+        } else {
+            (self.sent[queue] != *seen).then(|| self.sent[queue].clone())
+        }
+    }
+
+    /// The oldest of the graphics queue's marks is waited for: what was sent
+    /// behind it begins.
+    fn began(&mut self) {
+        self.line.pop_front();
+        if let Some((_, sent, Some(frame))) = self.line.front() {
+            crate::tickpace::card_had(*frame, sent.elapsed());
         }
     }
 }
@@ -3200,9 +3234,9 @@ unsafe impl Send for CardClock {}
 // SAFETY: as above.
 unsafe impl Sync for CardClock {}
 
-/// The clock's thread for host queue `queue`: waits for the newest signal
-/// sent to it and notes when the card got there with nothing newer behind
-/// it.
+/// The clock's thread for host queue `queue`: waits for the signals sent to
+/// it (the compute queue's newest alone) and notes when the card got there,
+/// and when with nothing newer behind.
 fn card_clock_watch(clock: &'static CardClock, queue: usize) {
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
@@ -3213,15 +3247,21 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            while state.sent[queue] == seen {
+            loop {
+                if let Some(mark) = state.next(queue, &seen) {
+                    break mark;
+                }
                 state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.sent[queue].clone()
         };
         let (fence, value) = target.resolve(&clock.host[queue]);
         let reached = card_clock_reached(fence, value, event);
         seen = target;
-        clock.state.lock().unwrap_or_else(|e| e.into_inner()).landed(queue, &seen, reached);
+        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.landed(queue, &seen, reached);
+        if queue == crate::queues::GRAPHICS {
+            state.began();
+        }
     }
 }
 
@@ -22703,6 +22743,7 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        crate::tickpace::presented();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let paced_us = crate::frame::take_paced_us(h_us[HITCH_FRAME_WAIT]);
         #[cfg(feature = "diagnostics")]

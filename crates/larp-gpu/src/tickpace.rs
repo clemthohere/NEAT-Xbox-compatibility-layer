@@ -32,11 +32,15 @@
 //! pile up before it instead: it runs each on time, and the card begins it
 //! a frame later. The input is then younger if the render thread stands a
 //! while too, for as long as the card still has something to run when the
-//! next lists come. [`Pace::card`] finds that while, the lead, by how long
-//! the card's graphics queue stood empty in each frame (the card's clock,
-//! `crate::host`): a little longer after each frame it did not, shorter
-//! after one it did.
+//! next lists come. How long that is, the card's clock says (`crate::host`):
+//! for each submission of a frame, when the card had run what was sent
+//! before it. The least of these in a frame is how much later its tick could
+//! have begun with the card none the wiser. That gives a time of the day,
+//! known about two frames later, and the ticks after it have theirs a card's
+//! frame apart ([`Card`]): the next one is let go at its own, sooner by how
+//! far off such a forecast was of late. The longer of the two waits is given.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -51,16 +55,14 @@ const MARGIN_US: i64 = 1_500;
 const RISE_US: i64 = 1_000;
 /// No longer wait than this, whatever the threads say (a loading stall).
 const MOST_US: i64 = 50_000;
-/// How long the card's graphics queue may stand empty in a frame before the
-/// lead is taken back: about one percent of a frame.
-const CARD_STANDS_US: i64 = 300;
-/// What the lead grows by after a frame in which the card did not stand.
-const LEAD_RISE_US: i64 = 60;
-/// The share of the card's standing the lead loses after a frame, and the
-/// most it loses at once. What a tick changes is seen two frames later, so
-/// the whole of it would swing.
-const LEAD_FALL: i64 = 3;
-const LEAD_FALL_US: i64 = 1_500;
+/// Frames the render thread has begun and the title has not presented: one
+/// present is in flight while it begins the next. More are of a frame that
+/// was never presented.
+const MOST_AHEAD: usize = 3;
+/// Frames the card's time for one is averaged over.
+const AVERAGED: usize = 8;
+/// How much sooner than the forecast, less its error, a tick is let go.
+const CARD_MARGIN_US: i64 = 500;
 
 /// How one frame's hand-over went, in microseconds.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -71,11 +73,6 @@ struct HandOver {
     update_stood: i64,
     /// The render thread stood for the update thread.
     render_stood: i64,
-    /// The render thread stood for the card in the frame it has just
-    /// finished (the title's fence wait).
-    card_awaited: i64,
-    /// The card's graphics queue stood empty since the hand-over before.
-    card_stood: i64,
 }
 
 impl HandOver {
@@ -93,20 +90,11 @@ struct Pace {
     seen: usize,
     /// The wait last given.
     given: i64,
-    /// How much longer than the threads' room the wait is, for the card.
-    lead: i64,
 }
 
 impl Pace {
     const fn new() -> Self {
-        Self { room: [0; WINDOW], seen: 0, given: 0, lead: 0 }
-    }
-
-    /// The card's graphics queue stood empty for `stood` in the last frame.
-    fn card(&mut self, stood: i64) {
-        let over = stood - CARD_STANDS_US;
-        let change = if over <= 0 { LEAD_RISE_US } else { -(over / LEAD_FALL).min(LEAD_FALL_US) };
-        self.lead = (self.lead + change).clamp(0, MOST_US);
+        Self { room: [0; WINDOW], seen: 0, given: 0 }
     }
 
     fn note(&mut self, h: HandOver) {
@@ -114,16 +102,82 @@ impl Pace {
         self.seen += 1;
     }
 
-    /// The next tick's wait. None before a whole window: the title's first
-    /// frames, and those after another pacer's, say nothing.
-    fn next(&mut self, margin: i64) -> i64 {
+    /// The next tick's wait, `card` being the one the card has time for.
+    /// None before a whole window: the title's first frames, and those after
+    /// another pacer's, say nothing.
+    fn next(&mut self, margin: i64, card: Option<i64>) -> i64 {
         self.given = if self.seen < WINDOW {
             0
         } else {
-            let room = self.room.iter().copied().min().unwrap_or(0);
-            (room + self.lead - margin).min(self.given + RISE_US).clamp(0, MOST_US)
+            let room = self.room.iter().copied().min().unwrap_or(0) - margin;
+            card.map_or(room, |card| card.max(room)).min(self.given + RISE_US).clamp(0, MOST_US)
         };
         self.given
+    }
+}
+
+/// When a frame's tick could have begun with the card none the wiser.
+#[derive(Clone, Copy)]
+struct Known {
+    number: u64,
+    /// In microseconds of [`State::at`].
+    due: i64,
+    /// The card's graphics queue stood empty in the frame.
+    stood: i64,
+}
+
+/// What the card's clock said of the last frames, and the forecasts from it.
+#[derive(Default)]
+struct Card {
+    /// The last [`AVERAGED`] frames and the one before, oldest first.
+    known: VecDeque<Known>,
+    /// By how much the last [`WINDOW`] forecasts were too soon (negative:
+    /// too late), oldest first.
+    off: VecDeque<i64>,
+}
+
+impl Card {
+    const fn new() -> Self {
+        Self { known: VecDeque::new(), off: VecDeque::new() }
+    }
+
+    fn know(&mut self, frame: Known, forecast: Option<i64>) {
+        if let Some(forecast) = forecast {
+            if self.off.len() == WINDOW {
+                self.off.pop_front();
+            }
+            self.off.push_back(frame.due - forecast);
+        }
+        if self.known.len() > AVERAGED {
+            self.known.pop_front();
+        }
+        self.known.push_back(frame);
+    }
+
+    /// When the tick of frame `number` is due.
+    fn forecast(&self, number: u64) -> Option<i64> {
+        let (first, last) = (self.known.front()?, self.known.back()?);
+        if self.known.len() <= AVERAGED {
+            return None;
+        }
+        // The card's own time for a frame: from one to the next without what
+        // it stood.
+        let stood: i64 = self.known.iter().skip(1).map(|k| k.stood).sum();
+        let frames = last.number.checked_sub(first.number).filter(|&n| n != 0)?;
+        let ahead = number.checked_sub(last.number)?;
+        Some(last.due + (last.due - first.due - stood) * ahead as i64 / frames as i64)
+    }
+
+    /// How long before their forecasts ticks are let go, once enough of them
+    /// are known: the second worst of the window, as one long frame in it
+    /// would keep the input old for all of it.
+    fn sooner(&self) -> Option<i64> {
+        if self.off.len() < WINDOW {
+            return None;
+        }
+        let mut off: Vec<_> = self.off.iter().copied().collect();
+        off.sort_unstable();
+        Some(CARD_MARGIN_US - off[1].min(0))
     }
 }
 
@@ -134,12 +188,16 @@ struct Sums {
     waited: i64,
     update_stood: i64,
     render_stood: i64,
+    /// The render thread stood for the card (the title's fence wait).
     card_awaited: i64,
+    /// The card's graphics queue stood empty.
     card_stood: i64,
-    lead: i64,
+    /// Frames the card was looked at for, and what it had left in them.
+    looked: u32,
+    card_left: i64,
     /// Frames for which the render thread stood over a millisecond.
     starved: u32,
-    /// Every hand-over, for [`trace`].
+    /// Every frame, for [`trace`].
     each: Vec<HandOver>,
 }
 
@@ -148,35 +206,47 @@ struct Sums {
 struct Under {
     /// The wait before the tick being run, `None` between ticks.
     waited: Option<i64>,
+    /// When it began, and when it was forecast to be due ([`Card`]).
+    began: i64,
+    forecast: Option<i64>,
     /// When the update thread came to the hand-over.
     ready: Option<Instant>,
     /// The update thread's half, until the render thread's is known.
     half: Option<(i64, i64)>,
-    /// The render thread stood for the card since the last hand-over.
-    card: i64,
+}
+
+/// A frame from its hand-over until the card has begun all of it.
+struct Frame {
+    number: u64,
+    /// When its tick began, and when it was forecast to be due.
+    began: i64,
+    forecast: Option<i64>,
+    /// The least the card still had to run as one of its submissions came;
+    /// negative: it had stood so long before one.
+    left: Option<i64>,
+    /// The card's graphics queue stood empty in it.
+    stood: i64,
+    /// Submissions of it that came while the card had others to run, whose
+    /// end is not seen yet.
+    open: u32,
+    /// The title has presented it: no more submissions of it come.
+    presented: bool,
 }
 
 struct State {
     pace: Pace,
+    card: Card,
     under: Under,
+    /// What [`State::at`] counts from.
+    epoch: Option<Instant>,
+    /// Oldest first.
+    frames: VecDeque<Frame>,
+    /// The number last given to a frame.
+    number: u64,
     sums: Sums,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    pace: Pace::new(),
-    under: Under { waited: None, ready: None, half: None, card: 0 },
-    sums: Sums {
-        frames: 0,
-        waited: 0,
-        update_stood: 0,
-        render_stood: 0,
-        card_awaited: 0,
-        card_stood: 0,
-        lead: 0,
-        starved: 0,
-        each: Vec::new(),
-    },
-});
+static STATE: Mutex<State> = Mutex::new(State::new());
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -187,8 +257,46 @@ fn us(d: Duration) -> i64 {
 }
 
 impl State {
-    /// A tick begins, after `waited`.
-    fn tick(&mut self, waited: i64) {
+    const fn new() -> Self {
+        Self {
+            pace: Pace::new(),
+            card: Card::new(),
+            under: Under { waited: None, began: 0, forecast: None, ready: None, half: None },
+            epoch: None,
+            frames: VecDeque::new(),
+            number: 0,
+            sums: Sums {
+                frames: 0,
+                waited: 0,
+                update_stood: 0,
+                render_stood: 0,
+                card_awaited: 0,
+                card_stood: 0,
+                looked: 0,
+                card_left: 0,
+                starved: 0,
+                each: Vec::new(),
+            },
+        }
+    }
+
+    /// `now` in microseconds.
+    fn at(&mut self, now: Instant) -> i64 {
+        now.saturating_duration_since(*self.epoch.get_or_insert(now)).as_micros() as i64
+    }
+
+    /// The wait before the tick about to begin.
+    fn next(&mut self, margin: i64, now: Instant) -> i64 {
+        let now = self.at(now);
+        // It is the next frame's, if it has one.
+        self.under.forecast = self.card.forecast(self.number + 1);
+        let card = self.under.forecast.zip(self.card.sooner()).map(|(due, sooner)| due - sooner - now);
+        self.pace.next(margin, card)
+    }
+
+    /// A tick begins at `now`, after `waited`.
+    fn tick(&mut self, waited: i64, now: Instant) {
+        self.under.began = self.at(now);
         self.under.waited = Some(waited);
         self.under.ready = None;
     }
@@ -207,26 +315,62 @@ impl State {
         }
     }
 
-    /// The render thread has stood for `stood` and begins the frame.
-    fn render_begins(&mut self, stood: i64) {
-        let card_awaited = std::mem::take(&mut self.under.card);
+    /// The render thread has stood for `stood` and begins the frame, whose
+    /// submissions are looked at with `card`.
+    fn render_begins(&mut self, stood: i64, card: bool) {
         let Some((waited, update_stood)) = self.under.half.take() else { return };
-        let card_stood = CARD_STOOD_US.swap(0, Relaxed) as i64;
-        let h = HandOver { waited, update_stood, render_stood: stood, card_awaited, card_stood };
-        self.pace.note(h);
-        if follows_card() {
-            self.pace.card(card_stood);
-        }
+        let over = HandOver { waited, update_stood, render_stood: stood };
+        self.pace.note(over);
         self.sums.frames += 1;
         self.sums.waited += waited;
         self.sums.update_stood += update_stood;
         self.sums.render_stood += stood;
-        self.sums.card_awaited += card_awaited;
-        self.sums.card_stood += card_stood;
-        self.sums.lead += self.pace.lead;
         self.sums.starved += u32::from(stood > 1_000);
         if trace() {
-            self.sums.each.push(h);
+            self.sums.each.push(over);
+        }
+        self.number += 1;
+        if !card {
+            self.frames.clear();
+            self.card = Card::new();
+            return;
+        }
+        let (began, forecast) = (self.under.began, self.under.forecast);
+        let number = self.number;
+        self.frames.push_back(Frame { number, began, forecast, left: None, stood: 0, open: 0, presented: false });
+        if self.frames.iter().filter(|f| !f.presented).count() > MOST_AHEAD
+            && let Some(lost) = self.frames.iter().position(|f| !f.presented)
+        {
+            self.frames.remove(lost);
+            self.settle();
+        }
+    }
+
+    /// The frame whose submissions come now.
+    fn submitted(&mut self) -> Option<&mut Frame> {
+        self.frames.iter_mut().find(|f| !f.presented)
+    }
+
+    /// The card had `left` to run (negative: it had stood so long) as a
+    /// submission of frame `number` came, for which `open` was counted.
+    fn card_had(&mut self, number: u64, left: i64, open: u32) {
+        if let Some(f) = self.frames.iter_mut().find(|f| f.number == number) {
+            f.left = Some(f.left.map_or(left, |least| least.min(left)));
+            f.stood += (-left).max(0);
+            f.open -= open;
+            self.settle();
+        }
+    }
+
+    /// Takes the frames all is known of.
+    fn settle(&mut self) {
+        while self.frames.front().is_some_and(|f| f.presented && f.open == 0) {
+            let Some(f) = self.frames.pop_front() else { return };
+            if let Some(left) = f.left {
+                self.sums.looked += 1;
+                self.sums.card_left += left;
+                self.card.know(Known { number: f.number, due: f.began + left, stood: f.stood }, f.forecast);
+            }
         }
     }
 }
@@ -302,13 +446,37 @@ pub(crate) fn wants_clock() -> bool {
     follows_card() || trace()
 }
 
-/// How long the card's graphics queue has stood empty since the last
-/// hand-over, in microseconds.
-static CARD_STOOD_US: AtomicU64 = AtomicU64::new(0);
-
 /// The graphics queue got something to run after standing empty for `stood`.
 pub(crate) fn card_stood(stood: Duration) {
-    CARD_STOOD_US.fetch_add(us(stood) as u64, Relaxed);
+    let mut s = state();
+    s.sums.card_stood += us(stood);
+    if let Some(number) = s.submitted().map(|f| f.number) {
+        s.card_had(number, -us(stood), 0);
+    }
+}
+
+/// The graphics queue got something to run behind what it has: the frame it
+/// is for, to be given to [`card_had`] when the card has run the rest.
+pub(crate) fn card_queued() -> Option<u64> {
+    let mut s = state();
+    let f = s.submitted()?;
+    f.open += 1;
+    Some(f.number)
+}
+
+/// The card has run all that was before a submission of frame `number`,
+/// `left` after that came.
+pub(crate) fn card_had(number: u64, left: Duration) {
+    state().card_had(number, us(left), 1);
+}
+
+/// The title has presented a frame.
+pub(crate) fn presented() {
+    let mut s = state();
+    if let Some(f) = s.submitted() {
+        f.presented = true;
+        s.settle();
+    }
 }
 
 /// `LARP_REFLEX_TRACE=1`: every hand-over in the log's line.
@@ -326,8 +494,8 @@ pub(crate) fn by_title() -> bool {
 /// after it.
 pub(crate) fn wait() {
     static SPIN_US: AtomicU64 = AtomicU64::new(500);
-    let give = if by() == By::Title { state().pace.next(margin()) } else { 0 };
     let before = Instant::now();
+    let give = if by() == By::Title { state().next(margin(), before) } else { 0 };
     if give > 0 {
         let _zone = larp_tracy::zone!("Reflex: the wait before the game tick, by the title's threads");
         let until = before + Duration::from_micros(give as u64);
@@ -335,14 +503,14 @@ pub(crate) fn wait() {
     }
     let waited = us(before.elapsed());
     crate::host::note_hitch_us(crate::host::HITCH_REFLEX, waited as u64);
-    state().tick(waited);
+    state().tick(waited, Instant::now());
 }
 
 /// The tick about to run was paced by the driver, which slept `waited`
 /// microseconds: its hand-over counts as one after a wait of this module's.
 pub(crate) fn driver_waited(waited: u64) {
     if PLACED.load(Relaxed) == SYNC | AWAIT {
-        state().tick(waited.min(1_000_000) as i64);
+        state().tick(waited.min(1_000_000) as i64, Instant::now());
     }
 }
 
@@ -370,7 +538,7 @@ pub fn card_awaited() -> impl Drop {
     impl Drop for Stood {
         fn drop(&mut self) {
             if let Some(before) = self.0 {
-                state().under.card += us(before.elapsed());
+                state().sums.card_awaited += us(before.elapsed());
             }
         }
     }
@@ -383,7 +551,8 @@ pub fn awaiting<R>(wait: impl FnOnce() -> R) -> R {
     let before = Instant::now();
     let r = wait();
     let stood = us(before.elapsed());
-    state().render_begins(stood);
+    let card = follows_card();
+    state().render_begins(stood, card);
     r
 }
 
@@ -399,7 +568,7 @@ pub(crate) fn line() {
         margin_us = margin(),
         "game ticks since the last line: {} hand-overs; {:.2} ms waited before a tick; then the update thread stood {:.2} ms for \
          the render thread, and the render thread {:.2} ms for the update thread (over 1 ms in {}) and {:.2} ms for the card; \
-         the card's graphics queue stood empty {:.2} ms, the lead {:.2} ms",
+         the card's graphics queue stood empty {:.2} ms and had {:.2} ms left to run at a frame's tightest submission ({} frames)",
         sums.frames,
         ms(sums.waited),
         ms(sums.update_stood),
@@ -407,11 +576,12 @@ pub(crate) fn line() {
         sums.starved,
         ms(sums.card_awaited),
         ms(sums.card_stood),
-        ms(sums.lead),
+        sums.card_left as f64 / 1e3 / f64::from(sums.looked.max(1)),
+        sums.looked,
     );
     if trace() {
-        let each: Vec<_> = sums.each.iter().map(|h| [h.waited, h.update_stood, h.render_stood, h.card_awaited, h.card_stood]).collect();
-        tracing::info!("hand-overs, us waited, update stood, render stood, card awaited, card stood: {each:?}");
+        let each: Vec<_> = sums.each.iter().map(|h| [h.waited, h.update_stood, h.render_stood]).collect();
+        tracing::info!("hand-overs, us waited, update stood, render stood: {each:?}");
     }
 }
 
@@ -428,11 +598,11 @@ mod tests {
         let (mut update, mut done) = (0i64, 0i64);
         let (mut met_half, mut age) = (0, 0);
         for i in 0..ticks {
-            let waited = if paced { pace.next(MARGIN_US) } else { 0 };
+            let waited = if paced { pace.next(MARGIN_US, None) } else { 0 };
             let began = update + waited;
             let ready = began + tick(i);
             let met = ready.max(done);
-            pace.note(HandOver { waited, update_stood: met - ready, render_stood: met - done, ..HandOver::default() });
+            pace.note(HandOver { waited, update_stood: met - ready, render_stood: met - done });
             if i == ticks / 2 {
                 met_half = met;
             }
@@ -477,65 +647,121 @@ mod tests {
     /// about so many microseconds a frame. The render thread gives the card
     /// a fifth of the frame when it begins and the rest as it goes, and does
     /// not end a frame before the card has ended the one before. Returns the
-    /// frame time, the age of the input when the card has ended the frame,
-    /// both averaged over the second half, and the last lead.
-    fn run_with_card(ticks: usize, leads: bool, tick: i64, render: i64, card: i64) -> (f64, f64, i64) {
-        let mut pace = Pace::new();
-        let (mut update, mut rendered, mut card_done, mut stood) = (0i64, 0i64, 0i64, 0i64);
-        let (mut half, mut age) = (0, 0);
+    /// frame time and the age of the input when the card has ended the
+    /// frame, averaged over the frames from the `from`th on.
+    fn run_with_card(ticks: usize, from: usize, card_looked_at: bool, tick: i64, render: i64, card: i64) -> (f64, f64) {
+        let mut s = State::new();
+        let start = Instant::now();
+        s.at(start);
+        let at = |us: i64| start + Duration::from_micros(us as u64);
+        let (mut update, mut rendered, mut card_done) = (0i64, 0i64, 0i64);
+        let (mut since, mut age) = (0, 0);
+        // What the card had left at the submissions, by when it is known.
+        let mut under_way = VecDeque::<(i64, u64, [i64; 4])>::new();
         for i in 0..ticks {
-            let waited = pace.next(MARGIN_US);
+            while under_way.front().is_some_and(|&(known, ..)| known <= update) {
+                let (_, number, lefts) = under_way.pop_front().unwrap();
+                for left in lefts {
+                    s.card_had(number, left, 0);
+                }
+                s.submitted().unwrap().presented = true;
+                s.settle();
+            }
+            let waited = s.next(MARGIN_US, at(update));
             let began = update + waited;
+            s.tick(waited, at(began));
             let ready = began + tick + noise(i, tick / 10);
             let met = ready.max(rendered);
-            pace.note(HandOver { waited, update_stood: met - ready, render_stood: met - rendered, ..HandOver::default() });
-            let stood_before = std::mem::take(&mut stood);
-            if leads {
-                pace.card(stood_before);
-            }
+            s.under.half = Some((waited, met - ready));
+            s.render_begins(met - rendered, card_looked_at);
             let long = render + noise(i * 7 + 3, render / 10);
             let work = card + noise(i * 5 + 1, card / 20);
             let before = card_done;
-            for (at, share) in [(long / 20, 20), (long / 2, 25), (long * 4 / 5, 25), (long, 30)] {
-                stood += (met + at - card_done).max(0);
+            let mut begun = met + long;
+            let lefts = [(long / 20, 20), (long / 2, 25), (long * 4 / 5, 25), (long, 30)].map(|(at, share)| {
+                let left = card_done - (met + at);
+                begun = begun.max(card_done);
                 card_done = card_done.max(met + at) + work * share / 100;
-            }
+                left
+            });
             rendered = (met + long).max(before);
             update = met;
-            if i == ticks / 2 {
-                half = card_done;
+            if card_looked_at {
+                under_way.push_back((begun, s.number, lefts));
             }
-            if i > ticks / 2 {
+            if i == from {
+                since = card_done;
+            }
+            if i > from {
                 age += card_done - began;
             }
         }
-        let n = (ticks - ticks / 2 - 1) as f64;
-        ((card_done - half) as f64 / n, age as f64 / n, pace.lead)
+        let n = (ticks - from - 1) as f64;
+        ((card_done - since) as f64 / n, age as f64 / n)
     }
 
     #[test]
     fn a_title_limited_by_the_card_reads_its_input_later_at_the_same_rate() {
-        for card in [27_000, 45_000] {
-            let (free, old, _) = run_with_card(4_000, false, 11_000, 18_000, card);
-            let (paced, new, lead) = run_with_card(4_000, true, 11_000, 18_000, card);
-            assert!(paced < free * 1.02, "{free} -> {paced}");
-            assert!(new < old - 15_000.0, "{old} -> {new}, lead {lead}");
+        for card in [19_000, 27_000, 45_000] {
+            let (free, old) = run_with_card(4_000, 2_000, false, 11_000, 18_000, card);
+            let (paced, new) = run_with_card(4_000, 2_000, true, 11_000, 18_000, card);
+            assert!(paced < free * 1.003, "{free} -> {paced}");
+            assert!(new < old - 10_000.0, "{old} -> {new}");
         }
     }
 
     #[test]
-    fn a_title_limited_by_its_render_thread_gets_no_lead() {
-        let (free, old, _) = run_with_card(2_000, false, 11_000, 30_000, 20_000);
-        assert_eq!(run_with_card(2_000, true, 11_000, 30_000, 20_000), (free, old, 0));
+    fn a_title_limited_by_its_render_thread_waits_the_same_with_the_card_looked_at() {
+        let without = run_with_card(2_000, 1_000, false, 11_000, 30_000, 20_000);
+        assert_eq!(run_with_card(2_000, 1_000, true, 11_000, 30_000, 20_000), without);
+    }
+
+    #[test]
+    fn the_wait_is_right_two_seconds_after_the_start() {
+        let (_, long_run) = run_with_card(4_000, 2_000, true, 11_000, 18_000, 27_000);
+        let (_, soon) = run_with_card(120, 70, true, 11_000, 18_000, 27_000);
+        assert!(soon < long_run + 3_000.0, "{soon} against {long_run}");
+    }
+
+    #[test]
+    fn what_the_card_had_left_goes_to_the_frame_it_was_for() {
+        let mut s = State::new();
+        let hand_over = |s: &mut State, began| {
+            (s.under.half, s.under.began) = (Some((0, 0)), began);
+            s.render_begins(0, true);
+        };
+        hand_over(&mut s, 1_000);
+        let first = s.submitted().map(|f| f.number).unwrap();
+        s.submitted().unwrap().open += 2;
+        // The render thread begins the next frame before the first is presented.
+        hand_over(&mut s, 31_000);
+        s.card_had(first, 7_000, 1);
+        s.submitted().unwrap().presented = true;
+        s.settle();
+        assert!(s.card.known.is_empty());
+        // The second's, after a stand; then the last of the first's.
+        let second = s.submitted().map(|f| f.number).unwrap();
+        s.card_had(second, -400, 0);
+        s.card_had(first, 5_000, 1);
+        let known = |s: &State| s.card.known.back().map(|k| (k.number, k.due, k.stood)).unwrap();
+        assert_eq!(known(&s), (first, 6_000, 0));
+        s.submitted().unwrap().presented = true;
+        s.settle();
+        assert_eq!(known(&s), (second, 30_600, 400));
+        // Frames never presented do not pile up.
+        for _ in 0..10 {
+            hand_over(&mut s, 0);
+        }
+        assert_eq!(s.frames.len(), MOST_AHEAD);
     }
 
     #[test]
     fn a_title_limited_by_its_tick_gets_no_wait() {
         let mut pace = Pace::new();
         for _ in 0..100 {
-            let waited = pace.next(MARGIN_US);
+            let waited = pace.next(MARGIN_US, None);
             assert_eq!(waited, 0);
-            pace.note(HandOver { waited, render_stood: 4_000, ..HandOver::default() });
+            pace.note(HandOver { waited, render_stood: 4_000, update_stood: 0 });
         }
     }
 
@@ -543,9 +769,9 @@ mod tests {
     fn the_wait_goes_at_once_when_the_room_does_and_comes_back_slowly() {
         let mut pace = Pace::new();
         let steady = |pace: &mut Pace, room: i64| {
-            let waited = pace.next(MARGIN_US);
+            let waited = pace.next(MARGIN_US, None);
             let (update_stood, render_stood) = ((room - waited).max(0), (waited - room).max(0));
-            pace.note(HandOver { waited, update_stood, render_stood, ..HandOver::default() });
+            pace.note(HandOver { waited, update_stood, render_stood });
             waited
         };
         for _ in 0..60 {
@@ -562,21 +788,21 @@ mod tests {
 
     #[test]
     fn a_hand_over_counts_once_and_only_after_a_tick() {
-        let mut s = State { pace: Pace::new(), under: Under::default(), sums: Sums::default() };
+        let mut s = State::new();
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
         // The loading screen: hand-overs without a tick.
         s.ready(at(1));
         s.met(at(2));
-        s.render_begins(500);
+        s.render_begins(500, false);
         assert_eq!(s.sums.frames, 0);
         // A tick, its hand-over, and a second flip in it.
-        s.tick(3_000);
+        s.tick(3_000, at(5));
         s.ready(at(10));
         s.met(at(14));
         s.met(at(15));
-        s.render_begins(20);
-        s.render_begins(20);
+        s.render_begins(20, false);
+        s.render_begins(20, false);
         assert_eq!((s.sums.frames, s.sums.update_stood, s.pace.seen), (1, 4_000, 1));
         assert_eq!(s.pace.room[0], 3_000 + 4_000 - 20);
     }
