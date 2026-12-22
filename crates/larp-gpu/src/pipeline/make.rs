@@ -161,10 +161,55 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     }
 }
 
-fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
-    match headroom {
-        Some((commit, phys)) => commit >= floor && phys >= floor,
-        None => true,
+/// The least free physical RAM for a pipeline drawn in an earlier run, in the
+/// world of a PC with 16 GiB or less. Such a PC has 0.4 to 0.9 GiB free there
+/// all along, so the 2 GiB of [`PRELOAD_DRAWN_FLOOR_BYTES`] had every one of
+/// them made for its blob, let go and made again at its first draw, on the
+/// thread that draws (50 to 160 ms each). They are few (under 150 a session),
+/// and the commit floor stands.
+const PRELOAD_DRAWN_SMALL_PC_BYTES: u64 = 256 << 20;
+
+/// The free memory a preload needs, and what more of it lets a paused group
+/// go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreloadFloor {
+    commit: u64,
+    physical: u64,
+    margin: u64,
+}
+
+impl From<u64> for PreloadFloor {
+    fn from(floor: u64) -> Self {
+        Self { commit: floor, physical: floor, margin: PRELOAD_RECOVERY_MARGIN }
+    }
+}
+
+impl PreloadFloor {
+    /// [`PRELOAD_DRAWN_FLOOR_BYTES`], or in the world the physical RAM of
+    /// `asked` (`LARP_PRELOAD_DRAWN_MIN_MB`), else what suits `ram_gib`.
+    fn drawn(floor: u64, bulk: bool, asked: Option<&str>, ram_gib: Option<u64>) -> Self {
+        let physical = if bulk {
+            floor
+        } else if let Some(mb) = asked.and_then(|raw| raw.trim().parse::<u64>().ok()) {
+            mb.saturating_mul(1 << 20)
+        } else if ram_gib.is_some_and(|gb| gb <= 16) {
+            PRELOAD_DRAWN_SMALL_PC_BYTES
+        } else {
+            floor
+        };
+        Self { commit: floor, physical, margin: PRELOAD_RECOVERY_MARGIN.min(physical / 2) }
+    }
+
+    /// Whether a group that is not paused goes on.
+    fn allows(self, headroom: Option<(u64, u64)>) -> bool {
+        headroom.is_none_or(|(commit, physical)| commit >= self.commit && physical >= self.physical)
+    }
+
+    /// Whether a paused one does. An unknown sample never resumes it.
+    fn resumes(self, headroom: Option<(u64, u64)>) -> bool {
+        headroom.is_some_and(|(commit, physical)| {
+            commit >= self.commit.saturating_add(self.margin) && physical >= self.physical.saturating_add(self.margin)
+        })
     }
 }
 
@@ -333,13 +378,14 @@ impl PreloadChecks {
     /// `now_ms` and `generation` are read before any sample: a sample can be
     /// newer than what the group records for it, never older.
     fn allows(
-        &self, tier: u8, floor: u64, now_ms: u64, generation: u64,
+        &self, tier: u8, floor: impl Into<PreloadFloor>, now_ms: u64, generation: u64,
         sample: impl Fn() -> Option<(u64, u64)>,
     ) -> bool {
         // The low bits count *attempts*, including skips. Retain that
         // generation across both transitions so a delayed healthy sample
         // cannot undo another worker's newer low-memory decision.
         let paused_bit = Self::PAUSED;
+        let floor = floor.into();
         let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
         let mut state = group.state.load(Ordering::Relaxed);
         loop {
@@ -352,11 +398,10 @@ impl PreloadChecks {
             if due {
                 headroom = sample();
                 if paused {
-                    let resume = floor.saturating_add(PRELOAD_RECOVERY_MARGIN);
-                    if headroom.is_some_and(|(commit, ram)| commit.min(ram) >= resume) {
+                    if floor.resumes(headroom) {
                         next &= !paused_bit;
                     }
-                } else if !headroom_allows_preload(headroom, floor) {
+                } else if !floor.allows(headroom) {
                     next |= paused_bit;
                 }
             }
@@ -369,7 +414,7 @@ impl PreloadChecks {
                     let now_paused = next & paused_bit != 0;
                     if paused != now_paused {
                         tracing::info!(
-                            tier, paused = now_paused, floor_mb = floor >> 20,
+                            tier, paused = now_paused, floor_mb = floor.physical >> 20,
                             headroom_mb = ?headroom.map(|(c, p)| (c >> 20, p >> 20)),
                             "pipelines: graphics preload admission changed"
                         );
@@ -396,6 +441,14 @@ pub(crate) fn drawn_preload_floor() -> Option<u64> {
 fn preload_allowed_for(tier: u8) -> bool {
     let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
         return false;
+    };
+    let floor = if tier == TIER_DRAWN {
+        static PC: OnceLock<(Option<String>, Option<u64>)> = OnceLock::new();
+        let (asked, ram_gib) =
+            PC.get_or_init(|| (std::env::var("LARP_PRELOAD_DRAWN_MIN_MB").ok(), total_ram_gib()));
+        PreloadFloor::drawn(floor, bulk_building(), asked.as_deref(), *ram_gib)
+    } else {
+        floor.into()
     };
     static CLOCK: OnceLock<Instant> = OnceLock::new();
     let now_ms = CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64;
@@ -4562,7 +4615,9 @@ fn spawn_worker(
                     return;
                 };
                 job.prepare();
-                worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
+                worker_makes(&job.p, asked, |p| {
+                    super::blobs::publish_before_wait(job.requested, || p.make(prebind_on_worker));
+                });
             }
         });
     spawned
@@ -4656,7 +4711,7 @@ mod tests {
 
     impl PreloadChecks {
         /// [`PreloadChecks::allows`] with no time passing and no trim.
-        fn admits(&self, tier: u8, floor: u64, sample: impl Fn() -> Option<(u64, u64)>) -> bool {
+        fn admits(&self, tier: u8, floor: impl Into<PreloadFloor>, sample: impl Fn() -> Option<(u64, u64)>) -> bool {
             self.allows(tier, floor, 0, 0, sample)
         }
     }
@@ -6623,9 +6678,41 @@ mod tests {
         assert_eq!(preload_floor_for(PreloadNoDepthMode::Off, TIER_DRAWN), None);
 
         // RAM headroom check enforces both commit and physical free RAM floors.
-        assert!(headroom_allows_preload(Some((8 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+        let unseen = PreloadFloor::from(PRELOAD_UNSEEN_FLOOR_BYTES);
+        assert!(unseen.allows(Some((8 * GIB, 8 * GIB))));
+        assert!(!unseen.allows(Some((3 * GIB, 8 * GIB))));
+        assert!(!unseen.allows(Some((8 * GIB, 3 * GIB))));
+        assert!(unseen.allows(None));
+    }
+
+    /// The free RAM of a 16 GiB PC in the world (0.4 to 0.9 GiB) keeps the
+    /// pipelines of earlier runs, but not once Windows is really out of it.
+    #[test]
+    fn a_16_gib_pc_keeps_drawn_pipelines_in_the_world() {
+        const MB: u64 = 1 << 20;
+        let floor = PRELOAD_DRAWN_FLOOR_BYTES;
+        let small = PreloadFloor::drawn(floor, false, None, Some(15));
+        for free in [435, 604, 846] {
+            assert!(small.allows(Some((20 * GIB, free * MB))), "{free} MB");
+            assert!(small.resumes(Some((20 * GIB, free * MB))), "{free} MB");
+        }
+        assert!(!small.allows(Some((20 * GIB, 255 * MB))));
+        assert!(!small.resumes(Some((20 * GIB, 383 * MB))));
+        assert!(!small.allows(Some((floor - 1, 846 * MB))), "commit still counts");
+        // At startup, on a larger PC or an unknown one: as before.
+        for before in [
+            PreloadFloor::drawn(floor, true, None, Some(15)),
+            PreloadFloor::drawn(floor, false, None, Some(31)),
+            PreloadFloor::drawn(floor, false, None, None),
+            PreloadFloor::drawn(floor, false, Some("2048"), Some(15)),
+        ] {
+            assert_eq!(before, floor.into());
+        }
+        let checks = PreloadChecks::new();
+        assert!(checks.admits(TIER_DRAWN, small, || Some((20 * GIB, 604 * MB))));
+        checks.resample_drawn();
+        assert!(!checks.admits(TIER_DRAWN, small, || Some((20 * GIB, 200 * MB))));
+        checks.resample_drawn();
+        assert!(checks.admits(TIER_DRAWN, small, || Some((20 * GIB, 435 * MB))));
     }
 }

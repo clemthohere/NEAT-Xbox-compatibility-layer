@@ -651,7 +651,7 @@ pub(crate) extern "system" fn wait(
         let previous = clock.last[index];
         let timer = clock.timer_at(now);
         let interval = timer.interval;
-        let generating = kind == FLIP && crate::dlssfg::OBSERVED.generating();
+        let generating = kind == FLIP && crate::dlssfg::paces_flips();
         let hold_ns = if kind == FLIP && !generating && !adaptive_holding() {
             VBLANK_HOLD_NS.load(Ordering::Relaxed)
         } else {

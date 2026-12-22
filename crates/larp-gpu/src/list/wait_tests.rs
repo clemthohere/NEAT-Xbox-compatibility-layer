@@ -124,6 +124,9 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
     assert_eq!(close(list.0), S_OK);
     let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
     execute(queue.0, 1, &list.0);
+    // Queue calls run on the submit-ahead worker: what follows looks at the
+    // queues as the call leaves them.
+    crate::submitahead::drain(crate::submitahead::Drain::Other);
 }
 
 struct GuestWords {
