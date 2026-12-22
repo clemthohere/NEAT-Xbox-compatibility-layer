@@ -433,3 +433,25 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+#[test]
+fn a_branch_to_the_next_instruction_is_a_jump() {
+    // A loop entered through a branch whose target is the loop's first
+    // instruction, which also follows the branch. As a two-way exit, both
+    // edges would reach the loop with different values in its phis.
+    let p = built(&[
+        0x7C2E_028D, // v_cmpx_o_f32 exec, 13, v1
+        0xBF89_0000, // s_cbranch_execnz to the next instruction
+        0x7C2E_028D, // v_cmpx_o_f32 exec, 13, v1 (the loop)
+        0xBF89_FFFE, // s_cbranch_execnz back to the loop
+    ]);
+    assert_eq!(p.blocks[0].exit, Exit::Jump(1));
+    assert!(matches!(
+        p.blocks[1].exit,
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2
+        }
+    ));
+    assert_eq!(p.blocks[1].preds.iter().filter(|&&b| b == 0).count(), 1);
+}

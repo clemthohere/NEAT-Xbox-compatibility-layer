@@ -3858,6 +3858,14 @@ impl Drop for State {
 }
 
 impl State {
+    /// At final back-list return, the recording can no longer be submitted.
+    /// Drop the draw state's own buffer references even if a synchronous
+    /// submission already gave back the descriptor tables.
+    pub(crate) fn release_back_buffers(&mut self) {
+        crate::host::Reuse::reuse(&mut self.upload_blocks);
+        self.rect_indirect_cache = None;
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -5999,6 +6007,14 @@ impl HeapPassGate {
         }
     }
 
+    // A pass can finish after the fast check. Read the owner before
+    // rechecking completion so a closer that sees the next owner also
+    // sees what its predecessor finished. Some(0) means no current owner.
+    fn pending_owner(&self, stamp: u64) -> Option<u64> {
+        let active = self.in_flight.load(Ordering::Acquire);
+        (self.completed.load(Ordering::Acquire) < stamp).then_some(active)
+    }
+
     fn turn(&self, stamp: u64, wait: bool) -> PassTurn<'_> {
         loop {
             if self.completed.load(Ordering::Acquire) >= stamp {
@@ -6019,7 +6035,9 @@ impl HeapPassGate {
                 self.in_flight.store(stamp, Ordering::Release);
                 return PassTurn::Run(PassRun { gate: self, stamp, finished: false, _lock: guard });
             }
-            let active = self.in_flight.load(Ordering::Acquire);
+            let Some(active) = self.pending_owner(stamp) else {
+                return PassTurn::Done;
+            };
             if active >= stamp {
                 // SAFETY: `in_flight` and `active` are live aligned 8-byte values.
                 unsafe {
@@ -6130,6 +6148,29 @@ mod heap_pass_tests {
             for wait in [false, true] {
                 assert!(matches!(gate.turn(stamp, wait), PassTurn::Done));
             }
+        }
+    }
+
+    #[test]
+    fn a_later_owner_only_delays_unfinished_stamps() {
+        for finish in [false, true] {
+            let gate = HeapPassGate::new();
+            let old = start(&gate, 7);
+            assert!(matches!(gate.turn(7, false), PassTurn::Owed));
+            assert_eq!(gate.pending_owner(7), Some(7));
+
+            // The closer paused after seeing the debt, before reading the owner.
+            if finish {
+                old.finish();
+            } else {
+                drop(old);
+            }
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(0) });
+            let next = start(&gate, 8);
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(8) });
+            assert_eq!(gate.pending_owner(8), Some(8));
+            next.finish();
+            assert_eq!(gate.pending_owner(7), None);
         }
     }
 
@@ -17729,6 +17770,47 @@ mod tests {
                 assert!(!b.sized_for(count + 1), "count {count}: another count still builds whole");
             }
         }
+    }
+
+    #[test]
+    fn back_return_keeps_only_small_upload_block_allocations() {
+        let mut state = Box::<State>::default();
+        state.upload_block(0x1000, 256);
+        let small = state.upload_blocks.capacity();
+        crate::list::release_back_for_test(&mut state);
+        assert!(state.upload_blocks.is_empty());
+        assert_eq!(state.upload_blocks.capacity(), small);
+
+        state.upload_blocks.reserve(crate::host::KEEP_BYTES / size_of::<UploadBlock>() + 1);
+        crate::list::release_back_for_test(&mut state);
+        assert_eq!(state.upload_blocks.capacity(), 0);
+    }
+
+    #[test]
+    fn back_return_drops_cached_buffers_after_table_retirement() {
+        let mut state = Box::<State>::default();
+        state.upload_block(0x1000, 256);
+        state.upload_blocks[0].copy = Some((crate::mips::test_buffer(), 0, 0x2000));
+        state.rect_indirect_cache = Some(RectIndirectCache {
+            list_id: 1,
+            epoch: 0,
+            kind: 0,
+            stride: 16,
+            max: 1,
+            arguments: 0x3000,
+            count: None,
+            buffer: crate::mips::test_buffer(),
+            offset: 0,
+            dst_stride: 16,
+        });
+
+        state.tables_done();
+        assert!(state.upload_blocks[0].copy.is_some());
+        assert!(state.rect_indirect_cache.is_some());
+        // Final return may encounter tables already given back.
+        crate::list::release_back_for_test(&mut state);
+        assert!(state.upload_blocks.is_empty());
+        assert!(state.rect_indirect_cache.is_none());
     }
 
     #[test]

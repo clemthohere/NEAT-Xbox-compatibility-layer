@@ -1648,11 +1648,21 @@ mod tests {
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
+        waits_for_restart("reflection_quality", 0x4c4);
+    }
+
+    /// Live, or at any frame reset, a change across Low breaks the title's own lists.
+    #[test]
+    fn ray_traced_local_shadows_wait_for_restart_in_both_directions() {
+        waits_for_restart("rt_local_shadows", 0x58c);
+    }
+
+    fn waits_for_restart(key: &str, at: usize) {
         use crate::settings::{BLOCK_SIZE, applying, load};
         use std::sync::atomic::Ordering;
 
         // load and applying touch process-wide settings shared with other tests.
-        const CHILD: &str = "LARP_TEST_REFLECTION_RESTART";
+        const CHILD: &str = "LARP_TEST_SETTING_RESTART";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
@@ -1668,16 +1678,16 @@ mod tests {
             return;
         }
 
-        let root = std::env::temp_dir().join(format!("larp-reflections-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("larp-{key}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("settings.ini");
-        std::fs::write(&path, "[untested]\nreflection_quality = default\n").unwrap();
+        std::fs::write(&path, format!("[untested]\n{key} = default\n")).unwrap();
         let apply = |title: i32| {
             let mut block = [0u8; BLOCK_SIZE];
-            block[0x4c4..0x4c8].copy_from_slice(&title.to_le_bytes());
+            block[at..at + 4].copy_from_slice(&title.to_le_bytes());
             // SAFETY: this test owns a complete, writable settings block.
             unsafe { applying(block.as_mut_ptr()) };
-            i32::from_le_bytes(block[0x4c4..0x4c8].try_into().unwrap())
+            i32::from_le_bytes(block[at..at + 4].try_into().unwrap())
         };
         load(path.clone());
         assert_eq!(apply(0), 0);
@@ -1693,7 +1703,7 @@ mod tests {
                 s.menu.page = UNTESTED_PAGE;
                 let rows = on_page(s, UNTESTED_PAGE);
                 let row = rows.iter()
-                    .position(|&i| s.opts[i].def.key == "reflection_quality")
+                    .position(|&i| s.opts[i].def.key == key)
                     .unwrap();
                 s.menu.cursor[UNTESTED_PAGE] = row;
                 act_on(s, CONFIRM);
@@ -1710,7 +1720,7 @@ mod tests {
             assert_eq!(apply(title), current);
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
-                format!("[untested]\nreflection_quality = {saved}\n")
+                format!("[untested]\n{key} = {saved}\n")
             );
             load(path.clone());
             assert_eq!(apply(1), next);

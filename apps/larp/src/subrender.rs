@@ -7565,3 +7565,160 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
+
+// Adapted from larp-ultimate v0.7 (GPL-3.0-or-later).
+const REFLECTION_BLOCK: usize = 0x2F;
+/// A context's shader resource view registers: their number, the array of
+/// the objects bound, the sizes of data not uploaded yet (16 bits each), the
+/// objects that go with them (`0x4430` sets one), and the context's flags,
+/// whose low four bits say the registers of a root table changed.
+const VIEW_REGISTERS: usize = 0x3980 / 8;
+const VIEW_OBJECTS: usize = 0x40;
+const VIEW_SIZES: usize = 0x6200;
+const VIEW_COMPANIONS: usize = 0xE800;
+const CONTEXT_CHANGED: usize = 0x20;
+const VIEWS_CHANGED: u64 = 0xF;
+
+type SetCompanion = extern "system" fn(usize, usize, u64, u32);
+
+/// The shader resource views a lighting part had bound ([`part_views`]).
+pub(crate) struct PartViews {
+    objects: Vec<u64>,
+    sizes: Vec<u16>,
+    companions: Vec<u64>,
+    set_companion: SetCompanion,
+}
+
+/// The views bound in `context`, for a lighting part about to bind global
+/// block `block` with its table not written this frame.
+///
+/// The first bind of a block in a frame runs the block's setter on the
+/// binding thread's context, and the one of the reflections' block binds the
+/// scene's depth and g-buffers there. The title records the lighting phase
+/// in order, where the first bind is Part A2's (`0x358f643`), long before
+/// the reflections of Part B. In the split the parts race: where Part B came
+/// first, the setter ran in the middle of its pass that lights the rays that
+/// missed, which then read the scene's depth for the rays' length. Reflected
+/// sky was three times too bright in those frames, and the glass of towers
+/// flickered at night.
+/// Ported from larp-ultimate 0.7 (GPL-3.0-or-later).
+pub(crate) fn part_views(context: usize, block: usize) -> Option<PartViews> {
+    let role = TLS_LIGHT_ROLE.with(Cell::get);
+    if block != REFLECTION_BLOCK || !matches!(role, 2 | 3) || context == 0 {
+        return None;
+    }
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: the title's own setter of a register's companion, and the
+    // recording thread's context, which only this thread changes.
+    unsafe { Some(PartViews::of(context, std::mem::transmute::<usize, SetCompanion>(base + 0x4430))) }
+}
+
+impl PartViews {
+    /// # Safety
+    /// `context` is a context of the title's (or memory laid out like one)
+    /// that no other thread writes now.
+    unsafe fn of(context: usize, set_companion: SetCompanion) -> Self {
+        unsafe {
+            Self {
+                objects: std::slice::from_raw_parts((context + VIEW_OBJECTS) as *const u64, VIEW_REGISTERS).to_vec(),
+                sizes: std::slice::from_raw_parts((context + VIEW_SIZES) as *const u16, VIEW_REGISTERS).to_vec(),
+                companions: std::slice::from_raw_parts((context + VIEW_COMPANIONS) as *const u64, VIEW_REGISTERS).to_vec(),
+                set_companion,
+            }
+        }
+    }
+
+    /// Binds again every view that is not the one kept, as the title's own
+    /// code binds one.
+    ///
+    /// # Safety
+    /// As [`PartViews::of`], the same context.
+    pub(crate) unsafe fn put_back(&self, context: usize) {
+        for register in 0..VIEW_REGISTERS {
+            // SAFETY: the caller's.
+            unsafe {
+                let object = (context + VIEW_OBJECTS + register * 8) as *mut u64;
+                let size = (context + VIEW_SIZES + register * 2) as *mut u16;
+                let companion = (context + VIEW_COMPANIONS + register * 8) as *const u64;
+                let (was, was_size, with) = (self.objects[register], self.sizes[register], self.companions[register]);
+                if object.read() == was && size.read() == was_size && companion.read() == with {
+                    continue;
+                }
+                object.write(was);
+                let changed = (context + CONTEXT_CHANGED) as *mut u64;
+                changed.write(changed.read() | VIEWS_CHANGED);
+                if companion.read() != with {
+                    (self.set_companion)(context, register, with, 1);
+                }
+                size.write(was_size);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod part_views_tests {
+    use super::*;
+
+    extern "system" fn set_companion(context: usize, register: usize, with: u64, _: u32) {
+        // SAFETY: the test's own memory.
+        unsafe { ((context + VIEW_COMPANIONS + register * 8) as *mut u64).write(with) };
+    }
+
+    /// What the setter of the reflections' block binds in the middle of a
+    /// lighting part goes, and the part's own views are bound as before it.
+    #[test]
+    fn a_part_keeps_its_views_over_the_setter_of_the_reflections() {
+        let mut memory = vec![0u64; (VIEW_COMPANIONS + VIEW_REGISTERS * 8) / 8];
+        let context = memory.as_mut_ptr() as usize;
+        // SAFETY: registers of `memory`.
+        let bind = |register: usize, object: u64, size: u16, with: u64| unsafe {
+            ((context + VIEW_OBJECTS + register * 8) as *mut u64).write(object);
+            ((context + VIEW_SIZES + register * 2) as *mut u16).write(size);
+            ((context + VIEW_COMPANIONS + register * 8) as *mut u64).write(with);
+        };
+        // SAFETY: as above.
+        let bound = |register: usize| unsafe {
+            (
+                ((context + VIEW_OBJECTS + register * 8) as *const u64).read(),
+                ((context + VIEW_SIZES + register * 2) as *const u16).read(),
+                ((context + VIEW_COMPANIONS + register * 8) as *const u64).read(),
+            )
+        };
+        let changed = (context + CONTEXT_CHANGED) as *mut u64;
+        bind(3, 0x1000, 0, 0x2000);
+        bind(VIEW_REGISTERS - 1, 0x3000, 7, 0);
+        // SAFETY: as above.
+        unsafe {
+            changed.write(0x50);
+            let kept = PartViews::of(context, set_companion);
+            // Nothing bound over them: nothing to bind again.
+            kept.put_back(context);
+            assert_eq!(changed.read(), 0x50);
+
+            bind(3, 0xDEAD, 9, 0);
+            bind(4, 0xBEEF, 0, 0x4000);
+            kept.put_back(context);
+            assert_eq!(changed.read(), 0x50 | VIEWS_CHANGED);
+        }
+        assert_eq!(bound(3), (0x1000, 0, 0x2000));
+        assert_eq!(bound(4), (0, 0, 0));
+        assert_eq!(bound(VIEW_REGISTERS - 1), (0x3000, 7, 0));
+    }
+
+    #[test]
+    fn only_the_later_lighting_parts_keep_views_and_only_for_the_reflections() {
+        // No context of the title's: nothing is read, whatever the part.
+        for role in 0..=4 {
+            TLS_LIGHT_ROLE.set(role);
+            assert!(part_views(0, REFLECTION_BLOCK).is_none());
+            assert!(part_views(0x1000, REFLECTION_BLOCK + 1).is_none());
+        }
+        // Part A, A2 and an unsplit phase are where the title binds it.
+        for role in [0, 1, 4] {
+            TLS_LIGHT_ROLE.set(role);
+            assert!(part_views(0x1000, REFLECTION_BLOCK).is_none());
+        }
+        TLS_LIGHT_ROLE.set(0);
+    }
+}

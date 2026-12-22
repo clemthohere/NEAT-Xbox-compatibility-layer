@@ -1665,21 +1665,32 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    GLOBAL_TABLE_GATE.bind(
+    let written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
+            // SAFETY: this build's byte per block, protected against
+            // both bind functions by the stripe or the writer lock.
+            // The title clears the byte between frames, so read it anew on each check.
+            && unsafe {
+                let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
+                (address as *const u8).read_volatile()
+            } & 1 != 0
+    };
+    // A lighting part whose bind runs the block's setter keeps its own views
+    // (ported from larp-ultimate 0.7).
+    let kept = (N == 0 && !written())
+        .then(|| crate::subrender::part_views(context as usize, index))
+        .flatten();
+    let result = GLOBAL_TABLE_GATE.bind(
         index,
-        || {
-            index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
-                // SAFETY: this build's byte per block, protected against
-                // both bind functions by the stripe or the writer lock.
-                // The title clears the byte between frames, so read it anew on each check.
-                && unsafe {
-                    let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
-                    (address as *const u8).read_volatile()
-                } & 1 != 0
-        },
+        written,
         larp_hle::thin_drain,
         || original(context, block),
-    )
+    );
+    if let Some(kept) = kept {
+        // SAFETY: the context of this thread, as above.
+        unsafe { kept.put_back(context as usize) };
+    }
+    result
 }
 
 #[cfg(test)]

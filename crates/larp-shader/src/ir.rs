@@ -223,10 +223,17 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             blocks[b].exit = match flow {
                 Flow::Next => Exit::Jump(fallthrough()?),
                 Flow::Jump(t) => Exit::Jump(block_at(t)?),
-                Flow::Branch(t) => Exit::Branch {
-                    taken: block_at(t)?,
-                    not_taken: fallthrough()?,
-                },
+                Flow::Branch(t) => {
+                    let (taken, not_taken) = (block_at(t)?, fallthrough()?);
+                    // A branch to the next instruction goes there either way. As a branch,
+                    // its two edges into one block would give that block's phis two
+                    // different values for one predecessor, which is invalid DXIL.
+                    if taken == not_taken {
+                        Exit::Jump(taken)
+                    } else {
+                        Exit::Branch { taken, not_taken }
+                    }
+                }
                 Flow::Stop if name == "s_setpc_b64" => Exit::Indirect,
                 Flow::Stop => Exit::End,
             };

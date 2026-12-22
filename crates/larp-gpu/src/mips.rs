@@ -2100,12 +2100,19 @@ impl<T> WorkQueue<T> {
     // Producers may hold the handle lock. Never wait for capacity: return
     // the job so mandatory work can run inline after that lock is released.
     fn try_push(&self, job: T) -> Result<(), (Given, T)> {
+        self.try_push_reclaiming(job, |_| false)
+    }
+
+    fn try_push_reclaiming(&self, job: T, stale: impl Fn(&T) -> bool) -> Result<(), (Given, T)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err((Given::Stopped, job));
         }
         if state.jobs.len() >= self.capacity {
-            return Err((Given::Full, job));
+            state.jobs.retain(|(queued, _)| !stale(queued));
+            if state.jobs.len() >= self.capacity {
+                return Err((Given::Full, job));
+            }
         }
         state.jobs.push_back((job, crate::list::DetileQueued::new()));
         drop(state);
@@ -3794,6 +3801,7 @@ struct Landing {
     done: Mutex<bool>,
     woke: Condvar,
     needed: AtomicBool,
+    claimed: AtomicBool,
     #[cfg(test)]
     waited: AtomicBool,
 }
@@ -4049,7 +4057,11 @@ impl LoadedJob {
     }
 
     fn claim(&self) -> Option<LoadedDetile> {
-        self.cell.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let detile = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        // The cell decides ownership. The queue only needs to know
+        // that it can never hand this snapshot to another worker.
+        self.landing.claimed.store(true, Relaxed);
+        Some(detile)
     }
 
     fn run(&self) {
@@ -4110,6 +4122,14 @@ pub(crate) fn land_needed() {
     }
 }
 
+impl WorkQueue<Arc<LoadedJob>> {
+    fn try_push_loaded(&self, job: Arc<LoadedJob>) -> Result<(), (Given, Arc<LoadedJob>)> {
+        // The drain or handle release can take a detile before its
+        // queue entry reaches a worker. Only sweep a full queue.
+        self.try_push_reclaiming(job, |queued| queued.landing.claimed.load(Relaxed))
+    }
+}
+
 fn send_loaded_detile(job: Arc<LoadedJob>) -> Result<(), Arc<LoadedJob>> {
     // Bound small jobs as well as snapshot bytes (STAGED). A full queue
     // returns the original snapshot and Landing for immediate inline work.
@@ -4118,7 +4138,7 @@ fn send_loaded_detile(job: Arc<LoadedJob>) -> Result<(), Arc<LoadedJob>> {
         Workers::start("larp-detile", EARLY_MOST as usize, |job: Arc<LoadedJob>| job.run())
     });
     match workers {
-        Some(workers) => workers.queue.try_push(job).map_err(|(_, job)| job),
+        Some(workers) => workers.queue.try_push_loaded(job).map_err(|(_, job)| job),
         None => Err(job),
     }
 }
@@ -5402,6 +5422,9 @@ mod read_tests;
 mod volume_tests;
 
 #[cfg(test)]
+pub(crate) use loaded_tests::buffer as test_buffer;
+
+#[cfg(test)]
 mod loaded_tests {
     use super::*;
 
@@ -5411,7 +5434,7 @@ mod loaded_tests {
 
     // An inert, immortal COM buffer. Only AddRef and Release are used: no
     // device, driver, allocator or GPU is involved in testing Op::Upload.
-    fn buffer() -> ID3D12Resource {
+    pub(crate) fn buffer() -> ID3D12Resource {
         use std::ffi::c_void;
         use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, PCWSTR};
         type Ptr = *mut c_void;
@@ -5650,6 +5673,43 @@ mod loaded_tests {
         assert!(job.landing.wait_timeout(std::time::Duration::ZERO));
         assert_uploaded(job.handle, &hosted);
         job.run();
+        assert!(take().is_empty());
+    }
+
+    #[test]
+    fn full_detile_queue_reclaims_claimed_jobs_in_place() {
+        let _guard = SERIAL.lock().unwrap();
+        let q = WorkQueue::new(4);
+        let (a, ha) = pending(upload);
+        let (b, hb) = pending(upload);
+        let (c, hc) = pending(upload);
+        let (d, hd) = pending(upload);
+        let (released, hr) = pending(upload);
+        for job in [&a, &b, &released, &c] {
+            assert!(q.try_push_loaded(job.clone()).is_ok());
+        }
+        let (why, returned) = q.try_push_loaded(d.clone()).unwrap_err();
+        assert_eq!(why, Given::Full);
+        assert!(Arc::ptr_eq(&returned, &d));
+
+        // The drain has claimed b but has not published it. Releasing
+        // another handle also takes its snapshot out of the queue.
+        let detile = b.claim().unwrap();
+        field_names(released.handle, false);
+        assert_removed(&hr);
+        assert!(q.try_push_loaded(returned).is_ok());
+        assert!(hb.unlanded() && take().is_empty());
+        run_loaded_detile(b.handle, detile);
+        assert_uploaded(b.handle, &hb);
+        q.close();
+        for (expected, texture) in [(a, ha), (c, hc), (d, hd)] {
+            let job = q.pop().unwrap();
+            assert!(Arc::ptr_eq(&job, &expected));
+            job.run();
+            assert_uploaded(job.handle, &texture);
+        }
+        assert!(q.pop().is_none());
+        b.run();
         assert!(take().is_empty());
     }
 

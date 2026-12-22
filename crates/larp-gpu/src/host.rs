@@ -5701,9 +5701,16 @@ mod closing {
         }
 
         fn enqueue(&self, list: &T) -> Option<Arc<Ticket<T>>> where T: Clone {
+            let mut retired = None;
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.alive.load(Ordering::Acquire) || queue.len() >= CAP {
+            if !self.alive.load(Ordering::Acquire) {
                 return None;
+            }
+            // A join can steal a close without popping its ticket. Once
+            // claimed it never returns to QUEUED. Keep live work in FIFO order.
+            if queue.len() >= CAP {
+                let taken = queue.iter().position(|t| t.state.load(Ordering::Acquire) != QUEUED)?;
+                retired = queue.remove(taken);
             }
             let ticket = Arc::new(Ticket {
                 state: AtomicU8::new(QUEUED),
@@ -5713,6 +5720,7 @@ mod closing {
             queue.push_back(ticket.clone());
             drop(queue);
             self.work.notify_one();
+            drop(retired); // The last list reference can call into the driver.
             Some(ticket)
         }
 
@@ -5996,6 +6004,52 @@ mod closing {
         #[should_panic]
         fn recording_after_enqueue_asserts() {
             State::Closing(Closer::new().enqueue(&()).unwrap()).assert_recording();
+        }
+
+        #[test]
+        fn stolen_closes_do_not_block_the_next_batch() {
+            let c = Closer::new();
+            // Delay the worker across submissions. Each join retires a parked
+            // list, but its ticket stays in the queue until the worker runs.
+            for first in (0..CAP).step_by(MOST_PENDING_CLOSES) {
+                let batch: Vec<_> = (first..(first + MOST_PENDING_CLOSES).min(CAP))
+                    .map(|i| c.enqueue(&i).unwrap()).collect();
+                for t in batch.iter().rev() {
+                    assert_eq!(c.join(t, |_| 0), (Joined::Stolen, 0));
+                }
+            }
+            let next = c.enqueue(&CAP).expect("stolen tickets still occupy the queue");
+            shutdown(&c);
+            let closed = std::cell::RefCell::new(Vec::new());
+            c.worker(|&i| {
+                closed.borrow_mut().push(i);
+                -42
+            });
+            assert_eq!(*closed.borrow(), [CAP]);
+            assert_eq!(c.join(&next, |_| unreachable!()), (Joined::Ready, -42));
+        }
+
+        #[test]
+        fn reclaiming_a_running_close_preserves_live_queue_order() {
+            let c = Closer::new();
+            let jobs: Vec<_> = (0..CAP).map(|i| c.enqueue(&i).unwrap()).collect();
+            let middle = CAP / 2;
+            let mut next = None;
+            let result = c.join(&jobs[middle], |_| {
+                next = c.enqueue(&CAP);
+                -42
+            });
+            assert_eq!(result, (Joined::Stolen, -42));
+            let next = next.expect("the running ticket already has an owner");
+            assert!(c.enqueue(&(CAP + 1)).is_none());
+            shutdown(&c);
+            let order = std::cell::RefCell::new(Vec::new());
+            c.worker(|&i| {
+                order.borrow_mut().push(i);
+                0
+            });
+            assert_eq!(*order.borrow(), (0..=CAP).filter(|&i| i != middle).collect::<Vec<_>>());
+            assert_eq!(c.join(&next, |_| unreachable!()), (Joined::Ready, 0));
         }
 
         #[test]
@@ -17614,6 +17668,7 @@ impl Host {
         if crate::poolheap::reset_due() {
             // Later submissions do not name superseded slots. Only drain
             // if the original boundary still hasn't landed after eight frames.
+            // No pool, view or slot lock is held while waiting for the relay.
             let keys = crate::poolheap::reset_views().or_else(|| {
                 if !crate::poolheap::reset_overdue() {
                     return None;
@@ -17623,7 +17678,9 @@ impl Host {
             });
             if let Some(keys) = keys {
                 let slots = crate::descriptor::unmake_reset_views(&keys);
-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+                if slots > 0 {
+                    tracing::info!(slots, "view slots: cleared of the targets the title let go");
+                }
             }
         }
         let behind = late && flying();
@@ -21628,10 +21685,21 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     });
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
+    if ranges_overlap(src as usize, dst as usize, len) {
+        if title_dst && (std::ptr::eq(src, dst) || !crate::texture::committed(dst, len)) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+            return;
+        }
+        copy_overlapping(src, dst, len, !title_dst, true);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+        return;
+    }
     // Into title memory: through the kernel (its protection is the
     // title's, or ours just given back; `crate::safecopy` reads in place
     // only into memory of ours).
-    let whole = read_to(src, dst, len, !title_dst);
+    let whole = read_to_disjoint(src, dst, len, !title_dst);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
@@ -21926,11 +21994,127 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     read_to(src, dst, len, true)
 }
 
+#[inline]
+fn ranges_overlap(src: usize, dst: usize, len: usize) -> bool {
+    len != 0 && src.abs_diff(dst) < len
+}
+
+fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0;
+    // SAFETY: the destination is mapped writable memory of `len` bytes; the
+    // kernel checks the source.
+    // (timed with `crate::vmcalls` in diagnostics builds)
+    crate::vmcalls::timed(
+        || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
+        |_| crate::vmcalls::Vm::Read,
+    ) != 0
+}
+
+/// Copies overlapping `[src, src + len)` into `[dst, dst + len)` in a single
+/// directional pass through a disjoint stack buffer so neither forward-only
+/// SIMD copies (`crate::safecopy`) nor `ReadProcessMemory` overwrite unread
+/// source bytes.
+///
+/// When `zero_unmapped` is true (called from [`copy_mapped`] after verifying
+/// that any title destination is committed), an unreadable source chunk falls
+/// back to [`read_pieces`] into the scratch buffer so unmapped source pages
+/// zero only those bytes without re-reading already-shifted overlap bytes.
+/// When `zero_unmapped` is false (called from [`read_to`]), a mid-copy fault
+/// returns `false` after any earlier completed chunks (matching `ReadProcessMemory`
+/// and `safecopy`).
+#[cold]
+#[inline(never)]
+fn copy_overlapping(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    in_place: bool,
+    zero_unmapped: bool,
+) -> bool {
+    const CHUNK: usize = 16 << 10;
+    if len == 0 {
+        return true;
+    }
+    let backward = (dst as usize) > (src as usize);
+    let use_heaps = !in_place
+        && crate::regions::in_committed_heap(src as usize, len)
+        && crate::regions::in_committed_heap(dst as usize, len);
+    if !in_place {
+        if use_heaps {
+            crate::safecopy::step_read(crate::safecopy::how::HEAPS);
+        } else {
+            crate::safecopy::not_in_place(0, len);
+            crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let mut fell_back = false;
+    let mut scratch = [0u8; CHUNK];
+    let mut remaining = len;
+    let mut offset = if backward { len } else { 0 };
+    while remaining > 0 {
+        let n = remaining.min(CHUNK);
+        let at = if backward { offset - n } else { offset };
+        let src_chunk = src.wrapping_add(at);
+        let dst_chunk = dst.wrapping_add(at);
+        // `scratch` is local stack memory, guaranteed disjoint from `src_chunk`
+        // and `dst_chunk`.
+        let read_ok = if in_place {
+            read_to_disjoint(src_chunk, scratch.as_mut_ptr(), n, true)
+        } else if use_heaps {
+            crate::safecopy::copy_known(src_chunk, scratch.as_mut_ptr(), n)
+                || read_kernel(src_chunk, scratch.as_mut_ptr(), n)
+        } else {
+            read_kernel(src_chunk, scratch.as_mut_ptr(), n)
+        };
+        if !read_ok {
+            if !zero_unmapped {
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            let sparse = {
+                if !fell_back {
+                    fell_back = true;
+                    crate::copystat::add(crate::copystat::C::Fallbacks, 1);
+                }
+                std::time::Instant::now()
+            };
+            read_pieces(src_chunk, scratch.as_mut_ptr(), n, true);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+        }
+        if in_place {
+            // SAFETY: caller's host destination is mapped writable for `len` bytes
+            // and disjoint from `scratch`.
+            unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), dst_chunk, n) };
+        } else if use_heaps {
+            if !crate::safecopy::copy_known(scratch.as_ptr(), dst_chunk, n)
+                && !read_kernel(scratch.as_ptr(), dst_chunk, n)
+            {
+                return false;
+            }
+        } else if !read_kernel(scratch.as_ptr(), dst_chunk, n) {
+            return false;
+        }
+        remaining -= n;
+        offset = if backward { at } else { at + n };
+    }
+    true
+}
+
 /// [`read`]; in place ([`crate::safecopy`]) only with `in_place` (the
 /// destination is memory of ours) and where the source is known readable.
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if ranges_overlap(src as usize, dst as usize, len) {
+        return copy_overlapping(src, dst, len, in_place, false);
+    }
+    read_to_disjoint(src, dst, len, in_place)
+}
+
+/// [`read_to`] for non-overlapping `[src, src + len)` and `[dst, dst + len)`.
+fn read_to_disjoint(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     // In place, with no call into the system (`crate::safecopy`), where
     // the source is known readable; else the kernel, as before.
     if in_place && crate::safecopy::read(src, dst, len) {
@@ -21949,14 +22133,179 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         crate::safecopy::not_in_place(0, len);
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }
-    let mut done = 0;
-    // SAFETY: the destination is mapped writable memory of `len` bytes; the
-    // kernel checks the source.
-    // (timed with `crate::vmcalls` in diagnostics builds)
-    crate::vmcalls::timed(
-        || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
-        |_| crate::vmcalls::Vm::Read,
-    ) != 0
+    read_kernel(src, dst, len)
+}
+
+#[cfg(test)]
+mod overlapping_copy_tests {
+    use super::*;
+
+    #[test]
+    fn ranges_overlap_boundaries() {
+        assert!(!ranges_overlap(100, 100, 0));
+        assert!(ranges_overlap(100, 100, 1));
+        assert!(ranges_overlap(100, 109, 10));
+        assert!(!ranges_overlap(100, 110, 10));
+        assert!(ranges_overlap(109, 100, 10));
+        assert!(!ranges_overlap(110, 100, 10));
+        assert!(ranges_overlap(usize::MAX - 5, usize::MAX - 2, 4));
+    }
+
+    #[test]
+    fn copy_mapped_and_read_to_preserve_overlapping_title_copies() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        const GPU_COHERENT: u32 = 0x2_0000;
+        const HEAP_LEN: usize = 256 << 10;
+
+        // Allocate a dedicated committed region registered as a title committed
+        // heap (kept alive for the process, matching `regions::COMMITTED`
+        // lifetime) so both `safecopy::copy_known` and `ReadProcessMemory`
+        // paths are tested end-to-end.
+        static COMMITTED_TEST_HEAP: OnceLock<Mutex<usize>> = OnceLock::new();
+        let heap_lock = COMMITTED_TEST_HEAP.get_or_init(|| {
+            // SAFETY: fresh private RW region, never freed while registered.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null(), HEAP_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(p, 0);
+            crate::regions::reserved(p, HEAP_LEN, MEM_COMMIT | MEM_RESERVE, 0, GPU_COHERENT | PAGE_READWRITE, true);
+            assert!(crate::regions::in_committed_heap(p, HEAP_LEN));
+            Mutex::new(p)
+        });
+        let heap_base = *heap_lock.lock().unwrap_or_else(|e| e.into_inner()) as *mut u8;
+
+        // Also allocate an unregistered RW region so the kernel fallback path
+        // (outside `in_committed_heap`) is exercised directly.
+        // SAFETY: private RW allocation released at end of test.
+        let plain_base = unsafe {
+            VirtualAlloc(std::ptr::null(), HEAP_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        assert!(!plain_base.is_null());
+        assert!(!crate::regions::in_committed_heap(plain_base as usize, HEAP_LEN));
+
+        // Cases cover SSE2 backward-tail (48, -8), SSE2 forward (128, +16),
+        // AVX2 backward-tail (65, -1), AVX2 forward (256, +32), ReadProcessMemory
+        // forward corruption sizes (4096, +16; 131072, +16), multi-chunk
+        // boundaries (40 KiB), self-copy (shift 0), and disjoint negative controls.
+        let cases: &[(usize, usize, usize)] = &[
+            // (src_off, dst_off, len)
+            (0, 16, 128),        // forward overlap (SSE2)
+            (0, 32, 256),        // forward overlap (AVX2)
+            (0, 16, PAGE),       // forward overlap (Windows ReadProcessMemory)
+            (0, 16, 131_072),    // forward overlap (> 64 KiB, multi-chunk)
+            (0, 4096, 40 << 10), // forward overlap (page-aligned multi-chunk)
+            (8, 0, 48),          // backward overlap (SSE2 head/tail)
+            (1, 0, 65),          // backward overlap (AVX2 64+1 tail)
+            (16, 0, 40 << 10),   // backward overlap (multi-chunk)
+            (32, 32, 8192),      // self-copy
+            (0, 4096, 4096),     // adjacent disjoint negative control
+            (4096, 0, 4096),     // adjacent disjoint negative control (reverse)
+        ];
+
+        let seed: Vec<u8> = (0..HEAP_LEN)
+            .map(|i| ((i.wrapping_mul(131)) ^ (i >> 7) ^ 0x5a) as u8)
+            .collect();
+
+        for (label, base) in [("committed_heap", heap_base), ("plain_memory", plain_base)] {
+            for &(src_off, dst_off, len) in cases {
+                let span = (src_off + len).max(dst_off + len) + 64;
+                let mut expected = seed[..span].to_vec();
+                expected.copy_within(src_off..src_off + len, dst_off);
+
+                // 1) Test `copy_mapped(..., title_dst = true)`
+                // SAFETY: `span <= HEAP_LEN` in committed RW memory.
+                unsafe { std::ptr::copy_nonoverlapping(seed.as_ptr(), base, span) };
+                copy_mapped(base.wrapping_add(dst_off), base.wrapping_add(src_off), len, true);
+                let got = unsafe { std::slice::from_raw_parts(base, span) };
+                assert_eq!(got, &expected[..], "copy_mapped {label} src={src_off} dst={dst_off} len={len}");
+
+                // 2) Test `read_to(..., in_place = false)` directly
+                // SAFETY: `span <= HEAP_LEN` in committed RW memory.
+                unsafe { std::ptr::copy_nonoverlapping(seed.as_ptr(), base, span) };
+                assert!(
+                    read_to(base.wrapping_add(src_off), base.wrapping_add(dst_off), len, false),
+                    "read_to failed for {label} src={src_off} dst={dst_off} len={len}"
+                );
+                let got = unsafe { std::slice::from_raw_parts(base, span) };
+                assert_eq!(got, &expected[..], "read_to {label} src={src_off} dst={dst_off} len={len}");
+            }
+        }
+
+        // SAFETY: `plain_base` is not registered in `regions::COMMITTED`.
+        assert_ne!(unsafe { VirtualFree(plain_base.cast(), 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn copy_mapped_overlapping_handles_unmapped_source_and_unmapped_dest() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        const PAGES: usize = 10;
+
+        // Reserve 10 pages; commit pages 1..9 (leaving page 0 and page 9 reserved/unmapped).
+        // SAFETY: private reservation released at end of test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        assert!(!base.is_null());
+        // SAFETY: commit interior pages 1..9 inside our reservation.
+        let committed = unsafe {
+            VirtualAlloc(base.add(PAGE).cast(), (PAGES - 2) * PAGE, MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!committed.is_null());
+
+        let fill_pages = |base: *mut u8| {
+            for p in 1..PAGES - 1 {
+                // SAFETY: page `p` is committed RW.
+                let slice = unsafe { std::slice::from_raw_parts_mut(base.add(p * PAGE), PAGE) };
+                slice.fill((0x10 + p) as u8);
+            }
+        };
+
+        // 1) Forward overlap across multiple 16 KiB chunks where page 0 of `src` is unmapped
+        //    and all 8 pages of `dst` (pages 1..9) are committed: must shift pages 1..8 to
+        //    pages 2..9 and zero page 1 with no double-shift corruption.
+        fill_pages(base);
+        copy_mapped(base.wrapping_add(PAGE), base, 8 * PAGE, true);
+        for p in 1..PAGES - 1 {
+            // SAFETY: page `p` is committed.
+            let slice = unsafe { std::slice::from_raw_parts(base.add(p * PAGE), PAGE) };
+            let want = if p == 1 { 0u8 } else { (0x10 + p - 1) as u8 };
+            assert!(slice.iter().all(|&b| b == want), "forward sparse page {p}: got {:#x}, want {want:#x}", slice[0]);
+        }
+
+        // 2) Backward overlap across multiple 16 KiB chunks where the final page of `src`
+        //    (page 9) is unmapped and all 8 pages of `dst` (pages 1..9) are committed:
+        //    must shift pages 2..9 down to pages 1..8 and zero page 8.
+        fill_pages(base);
+        copy_mapped(base.wrapping_add(PAGE), base.wrapping_add(2 * PAGE), 8 * PAGE, true);
+        for p in 1..PAGES - 1 {
+            // SAFETY: page `p` is committed.
+            let slice = unsafe { std::slice::from_raw_parts(base.add(p * PAGE), PAGE) };
+            let want = if p == 8 { 0u8 } else { (0x10 + p + 1) as u8 };
+            assert!(slice.iter().all(|&b| b == want), "backward sparse page {p}: got {:#x}, want {want:#x}", slice[0]);
+        }
+
+        // 3) Unmapped destination page (page 9): `copy_mapped` must leave the committed
+        //    portion of `dst` completely untouched.
+        fill_pages(base);
+        copy_mapped(base.wrapping_add(2 * PAGE), base.wrapping_add(PAGE), 8 * PAGE, true);
+        for p in 1..PAGES - 1 {
+            // SAFETY: page `p` is committed.
+            let slice = unsafe { std::slice::from_raw_parts(base.add(p * PAGE), PAGE) };
+            let want = (0x10 + p) as u8;
+            assert!(slice.iter().all(|&b| b == want), "unmapped dst modified page {p}");
+        }
+
+        // SAFETY: release entire 10-page reservation once.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
+    }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -23717,6 +24066,16 @@ impl Host {
                 Ordering::Release,
             );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // Ask for the foreground once per process, ahead of the startup
+            // display mode, so the fit below already sees an active window.
+            if !FOREGROUND_ASKED.swap(true, Ordering::AcqRel) {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    WPARAM(TAKE_FOREGROUND),
+                    LPARAM(0),
+                );
+            }
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
@@ -25400,6 +25759,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             refit_borderless(HWND(hwnd));
             return true;
         }
+        if wparam == TAKE_FOREGROUND {
+            take_foreground(HWND(hwnd));
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -25573,6 +25936,30 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
+
+/// `WM_APP_BORDERLESS` parameter: activate the window the title is first
+/// shown in ([`take_foreground`]).
+const TAKE_FOREGROUND: usize = 4;
+
+/// Set once [`TAKE_FOREGROUND`] has been posted, so a later swap chain
+/// never pulls the game in front of a program the user switched to.
+static FOREGROUND_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Brings the game window to the foreground at startup. Windows only allows
+/// it while the launcher's grant (`AllowSetForegroundWindow`) still holds,
+/// i.e. the user has not given input to another program since clicking
+/// Play; otherwise the request is refused and the taskbar button flashes.
+/// On the window's thread.
+fn take_foreground(hwnd: HWND) {
+    // SAFETY: plain calls on our caller's window, on its thread.
+    unsafe {
+        if GetForegroundWindow() == hwnd || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let taken = SetForegroundWindow(hwnd).as_bool();
+        tracing::info!(taken, "window: asked for the foreground at startup");
+    }
+}
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
@@ -28287,7 +28674,9 @@ mod removal_report_tests {
         list.bump_indirect_epoch();
         let epoch = list.indirect_epoch();
         list.compute_run.store(3, Ordering::Relaxed);
-        list.deferred().budget_zeroed = true;
+        // The recording charges the card's budget, as its first clamp does.
+        // (Zeroed with no copy on the card, nothing could follow it.)
+        assert!(list.budget_with_notes(false).is_some() && list.deferred().budget_zeroed);
         // Not left open by a title close: nothing to take.
         assert!(!list.tail_open() && !list.claim_tail());
         // The recording ends and another follows: still open.
