@@ -113,10 +113,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the title's cache write-back loop runs after its range is
     // heard (`apps/larp` `heap_events`): no byte of any buffer follows.
     "LARP_SKIP_TITLE_CLWB",
-    // Which thread holds which lock while a close's bytes are copied, and
-    // whether a close with the bytes its copy holds goes up again
+    // Which thread copies a close's bytes and which lock is held meanwhile,
+    // and whether a close with the bytes its copy holds goes up again
     // (`crate::shadow`): the same bytes on the card either way.
     "LARP_UNLOCK_COPY_OFFLOCK",
+    "LARP_UNLOCK_COPY_BEHIND",
     "LARP_UNLOCK_SKIP_UNCHANGED",
     // How a piece's system copy is read on its way up (`crate::pieces`).
     "LARP_PIECES_READ_IN_PLACE",
@@ -1761,7 +1762,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in
-            ["LARP_SKIP_TITLE_CLWB", "LARP_UNLOCK_COPY_OFFLOCK", "LARP_UNLOCK_SKIP_UNCHANGED", "LARP_PIECES_READ_IN_PLACE"]
+            ["LARP_SKIP_TITLE_CLWB", "LARP_UNLOCK_COPY_OFFLOCK", "LARP_UNLOCK_COPY_BEHIND", "LARP_UNLOCK_SKIP_UNCHANGED", "LARP_PIECES_READ_IN_PLACE"]
         {
             assert!(RUNTIME_ONLY.contains(&key), "{key}");
             // (Only the names listed: another that begins the same is not excused.)

@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
@@ -61,6 +61,7 @@ pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
     unchanged::line(frames);
     OWNED_WRITERS.line(frames);
+    behind::line(frames);
 }
 
 /// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
@@ -187,6 +188,9 @@ pub(crate) struct Shadow {
     /// its piece: closes of one copy cut and read one after the other.
     /// Taken before `OWNED_SENDS`, never with it held.
     closing: Mutex<()>,
+    /// 1 while a thread of ours still has to copy the bytes of the copy's
+    /// newest close ([`behind`]). Set with `closing` held.
+    behind: AtomicU32,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -3024,6 +3028,7 @@ impl Shadow {
             object_direct: None,
             sent: unchanged::Sent::new(),
             closing: Mutex::new(()),
+            behind: AtomicU32::new(0),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -5284,6 +5289,211 @@ fn copy_off_lock() -> bool {
     })
 }
 
+/// `LARP_UNLOCK_COPY_BEHIND` (needs [`copy_off_lock`]; on unless `0` where
+/// the layer's threads have processors of their own, off elsewhere): a
+/// close of [`LEAST`](behind::LEAST) bytes or more queues its upload as
+/// before and leaves the read of its bytes to a thread of ours.
+///
+/// The unlock names no written range, so a close copies the whole buffer:
+/// about 50 MB a frame in the open world, 3 ms of the title's recording
+/// threads, 1.3 ms of them on the thread whose task ends the recording of a
+/// frame last (Ryzen 9 8940HX, scripted route, 2026-12-22).
+///
+/// **When the bytes are read.** From the cut until the take of the upload
+/// by the next submission, which waits for them ([`Writers`]). The title
+/// goes on meanwhile. On the console the card reads this memory itself, once
+/// the commands that use it run, after their submission: a title that wrote
+/// other bytes before then would change what the card reads there too, so
+/// it does not write them for the lists it submits next, nor give the memory
+/// back. A close of the same copy waits until the bytes of the one before
+/// are read ([`behind::settle`]), as it does with both on title threads.
+///
+/// **Who reads them.** The first of [`THREADS`](behind::THREADS) kept
+/// threads to come, or the submitting thread itself, which takes what is
+/// still queued before it waits, so no upload waits for a thread that has
+/// not woken.
+mod behind {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    use super::{Shadow, Upload, Writing};
+
+    /// Bytes from which a close is left to our threads: under it the copy
+    /// (13 us at 19 GB/s) costs little more than the waking of a thread.
+    pub(super) const LEAST: u64 = 256 << 10;
+    /// Two closes at once are rare: the title's threads unlock big buffers in
+    /// one or two tasks of a frame.
+    pub(super) const THREADS: usize = 2;
+
+    pub(super) fn on() -> bool {
+        #[cfg(test)]
+        if tests::FORCED.with(|f| f.get()) {
+            return true;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::host::layer_cores_apart() && crate::draw::opt_flag("LARP_UNLOCK_COPY_BEHIND");
+            if on {
+                for i in 0..THREADS {
+                    let thread = std::thread::Builder::new().name(format!("larp-unlock-{i}"));
+                    if let Err(e) = thread.spawn(|| WAITING.serve()) {
+                        tracing::warn!(error = %e, "unlocked buffers: a thread less to copy them");
+                    }
+                }
+                tracing::info!(
+                    threads = THREADS,
+                    least_kb = LEAST >> 10,
+                    "buffer objects and taken buffers: threads of ours copy the bytes of a big close (LARP_UNLOCK_COPY_BEHIND=0: \
+                     the thread that unlocks does)"
+                );
+            }
+            on
+        })
+    }
+
+    /// The read of a close whose upload is queued.
+    pub(super) struct Copy {
+        shadow: Arc<Shadow>,
+        why: Upload,
+        into: *mut u8,
+        cut: u64,
+        hashed: bool,
+        /// Leaves last: the take that waits for it may end the upload's
+        /// memory and the copy.
+        _writing: Writing<'static>,
+    }
+
+    // SAFETY: `into` is the piece cut for this upload alone, written by
+    // whichever one thread runs this ([`Copy::run`]) and read by nobody until
+    // `_writing` has left.
+    unsafe impl Send for Copy {}
+
+    impl Copy {
+        fn run(self) {
+            // SAFETY: `shadow.len` bytes at least, mapped until the submission
+            // that takes the upload has finished; the take waits for
+            // `_writing` ([`super::close_off_lock`]).
+            let into = unsafe { std::slice::from_raw_parts_mut(self.into, self.shadow.len as usize) };
+            if let Some(hash) = super::fill(&self.shadow, self.why, into, self.hashed) {
+                self.shadow.sent.carried(self.cut, hash);
+            }
+        }
+    }
+
+    impl Drop for Copy {
+        fn drop(&mut self) {
+            self.shadow.behind.store(0, Ordering::SeqCst);
+            crate::fence::wake_address(self.shadow.behind.as_ptr().cast());
+        }
+    }
+
+    struct Waiting {
+        copies: Mutex<VecDeque<Copy>>,
+        more: Condvar,
+    }
+
+    static WAITING: Waiting = Waiting { copies: Mutex::new(VecDeque::new()), more: Condvar::new() };
+
+    impl Waiting {
+        fn next(&self) -> Option<Copy> {
+            self.copies.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+        }
+
+        fn serve(&self) {
+            loop {
+                let copy = {
+                    let copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                    self.more.wait_while(copies, |c| c.is_empty()).unwrap_or_else(|e| e.into_inner()).pop_front()
+                };
+                if let Some(copy) = copy {
+                    copy.run();
+                }
+            }
+        }
+    }
+
+    /// With the copy's own lock held (`Shadow::closing`) and its upload cut:
+    /// the read of its bytes into `into` is left to our threads.
+    pub(super) fn leave(shadow: &Arc<Shadow>, why: Upload, into: *mut u8, cut: u64, hashed: bool, writing: Writing<'static>) {
+        shadow.behind.store(1, Ordering::SeqCst);
+        count(LEFT, 1);
+        count(LEFT_BYTES, shadow.len);
+        let copy = Copy { shadow: shadow.clone(), why, into, cut, hashed, _writing: writing };
+        // What the title stored past the cache is in memory before another
+        // thread is told of it.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a fence, in every x86-64 processor.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        WAITING.copies.lock().unwrap_or_else(|e| e.into_inner()).push_back(copy);
+        WAITING.more.notify_one();
+    }
+
+    /// Runs what is still queued on this thread, with none of the uploads'
+    /// locks held: a submission about to wait for the bytes.
+    pub(super) fn help() {
+        while let Some(copy) = WAITING.next() {
+            count(HELPED, 1);
+            copy.run();
+        }
+    }
+
+    /// With the copy's own lock held: returns once the bytes of its last
+    /// close are read.
+    pub(super) fn settle(shadow: &Shadow) {
+        while shadow.behind.load(Ordering::SeqCst) != 0 {
+            if let Some(copy) = WAITING.next() {
+                copy.run();
+                continue;
+            }
+            let busy = 1u32;
+            // SAFETY: both values are live, aligned and of one width for the
+            // call.
+            unsafe {
+                crate::fence::wait_on_address(shadow.behind.as_ptr().cast(), std::ptr::from_ref(&busy).cast(), size_of::<u32>(), 1);
+            }
+        }
+    }
+
+    /// Since the last line: closes left to our threads, their bytes, and how
+    /// many of them a submission copied itself.
+    static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    const LEFT: usize = 0;
+    const LEFT_BYTES: usize = 1;
+    const HELPED: usize = 2;
+
+    fn count(at: usize, n: u64) {
+        COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// With the frame line, when in use.
+    pub(super) fn line(frames: f64) {
+        let [left, bytes, helped] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+        if left > 0 {
+            tracing::debug!(
+                "buffer objects and taken buffers: closes copied by threads of ours per frame: {:.1} ({:.3} MB), {:.2} of them by \
+                 the submission that took them",
+                left as f64 / frames,
+                bytes as f64 / 1e6 / frames,
+                helped as f64 / frames,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) mod tests {
+        thread_local! {
+            /// This thread's closes are left to other threads, and none of
+            /// ours is started: only a take ([`super::help`]) or a later
+            /// close copies them.
+            pub(in crate::shadow) static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+    }
+}
+
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     crate::directslab::reclaim();
     let released = match OWNED_SENDS.try_lock() {
@@ -5955,7 +6165,8 @@ fn first_sends(
 /// make them and whichever read ends first, and a take waits for the
 /// readers of what it took ([`Writers`]). Closes of one copy go one after
 /// the other (`Shadow::closing`): a later upload of a copy is cut after
-/// the one before it has read, and holds later bytes, as before. Closes
+/// the one before it has read, and holds later bytes, as before. The read of
+/// a big one is left to a thread of ours ([`behind`]). Closes
 /// of different copies read at once, and title threads and the submitting
 /// thread no longer wait for one another's copies behind the lock.
 ///
@@ -6024,6 +6235,7 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
 /// write sends all of it.)
 fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
     let _closing = shadow.closing.lock().unwrap_or_else(|e| e.into_inner());
+    behind::settle(shadow);
     #[cfg(test)]
     close_upload_tests::closing();
     // `LARP_UNLOCK_SKIP_UNCHANGED`: a buffer object whose bytes are those
@@ -6043,6 +6255,11 @@ fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
                 drop(sends);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
+                let hashed = matches!(look, unchanged::Look::Learn);
+                if shadow.len >= behind::LEAST && behind::on() {
+                    behind::leave(shadow, why, data, cut, hashed, writing);
+                    return;
+                }
                 // SAFETY: the piece cut for this upload alone, `shadow.len`
                 // bytes at least, in upload memory that stays mapped while
                 // the upload waits and until the submission that takes it
@@ -6052,7 +6269,6 @@ fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
                 let into = unsafe { std::slice::from_raw_parts_mut(data, shadow.len as usize) };
                 #[cfg(test)]
                 close_upload_tests::copying();
-                let hashed = matches!(look, unchanged::Look::Learn);
                 if let Some(hash) = fill(shadow, why, into, hashed) {
                     shadow.sent.carried(cut, hash);
                 }
@@ -6220,7 +6436,8 @@ pub(crate) fn owned_sends_waiting() -> bool {
 ///
 /// Returns once the bytes of every upload taken are in its piece: a close
 /// that queued one and is still copying, with the lock let go, is waited
-/// for here ([`Writers`]), with no lock held.
+/// for here ([`Writers`]), with no lock held; one left to our threads that
+/// none has begun is copied here ([`behind`]).
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let (sends, generation) = {
         let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -6234,6 +6451,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         s.generation = generation.wrapping_add(1);
         (sends, generation)
     };
+    behind::help();
     OWNED_WRITERS.wait(generation);
     sends
 }
@@ -8225,6 +8443,55 @@ mod close_upload_tests {
         assert!(!owned_sends_waiting());
         drop(copy);
         drop(bytes);
+    }
+
+    /// A big close left to other threads (`LARP_UNLOCK_COPY_BEHIND`), none
+    /// of which comes: the take that gets its upload copies the bytes, and
+    /// so does the next close of the same buffer before it cuts.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated process and a D3D12 device with enhanced barriers"]
+    fn a_close_left_to_other_threads_is_copied_by_its_take_or_by_the_next_close() {
+        struct Forced;
+        impl Drop for Forced {
+            fn drop(&mut self) {
+                behind::tests::FORCED.set(false);
+            }
+        }
+
+        device();
+        behind::tests::FORCED.set(true);
+        let _forced = Forced;
+        let mut number = 0;
+        let mut bytes = vec![0x11u8; behind::LEAST as usize + 3];
+        let at = bytes.as_ptr() as u64;
+        let (_taken, copy) = Taken::new(&bytes);
+        let left = || copy.behind.load(Ordering::SeqCst) != 0;
+
+        assert_eq!(taken_written(at), Some(true));
+        assert!(left() && owned_sends_waiting(), "queued, its bytes not read");
+        let sends = take(&mut number);
+        assert!(!left(), "the take returned before the bytes were read");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(uploaded(&sends[0]), bytes);
+
+        bytes.fill(0x22);
+        assert_eq!(taken_written(at), Some(true));
+        assert_eq!(copy.sent.cut(), 3, "one cut for each close before this one");
+        bytes.fill(0x33);
+        assert_eq!(taken_written(at), Some(true));
+        assert!(left(), "the second close is left too, the first one read");
+        let sends = take(&mut number);
+        assert!(!left() && !owned_sends_waiting());
+        assert_eq!(sends.len(), 2, "in the order they were cut");
+        assert_eq!(uploaded(&sends[1]), bytes, "the later close holds the later bytes");
+
+        // A small one is copied before the unlock returns.
+        let small = vec![0x44u8; behind::LEAST as usize - 1];
+        let (_small, copy) = Taken::new(&small);
+        assert_eq!(taken_written(small.as_ptr() as u64), Some(true));
+        assert_eq!(copy.behind.load(Ordering::SeqCst), 0);
+        assert_eq!(uploaded(&take(&mut number)[0]), small);
     }
 
     /// Closes of several buffers on several threads while another thread
