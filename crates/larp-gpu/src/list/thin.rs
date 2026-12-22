@@ -580,6 +580,12 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if matches!(command[0], plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64)
+            && !self.has_work
+            && let Some(recording) = &self.recording
+        {
+            recording.waits_first.store(true, Relaxed);
+        }
         self.has_work |= !is_pure_state_op(command[0]);
         if carrier_breaker(command[0], &command[1..], write_waited)
             && let Some(recording) = &self.recording
@@ -2416,6 +2422,8 @@ pub(crate) struct Recording {
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
+    /// The card's first work in it is a wait for a memory value.
+    waits_first: AtomicBool,
     /// It holds a call that keeps it out of a carrier ([`carrier_breaker`]),
     /// or a call made outside the stream.
     solo: AtomicBool,
@@ -2557,6 +2565,7 @@ impl Recording {
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
+            waits_first: AtomicBool::new(false),
             solo: AtomicBool::new(false),
             planned: AtomicBool::new(false),
             continues: AtomicBool::new(false),
@@ -2887,6 +2896,7 @@ impl Recording {
                         }
                         self.done.store(true, Release);
                         drop(inner);
+                        crate::submitahead::translated();
                         // Completion has already been published. A sleeping
                         // submitter need not wait for recycling or COM cleanup.
                         if wake {
@@ -3664,6 +3674,21 @@ fn deferrable(lists: &[This]) -> bool {
 impl crate::queue::Translation for Batch {
     fn finish(&mut self, send: Option<&mut dyn FnMut(&[This])>) -> Vec<This> {
         Batch::finish(self, send, false)
+    }
+
+    fn state(&self) -> crate::queue::Translated {
+        use crate::queue::Translated;
+        // (Not settled here: what is waited for may be let go of by the very
+        // thread that asks, and only once this has had its turn.)
+        if !self.placed.waits.is_empty() {
+            return Translated::Bound;
+        }
+        if self.pending.iter().all(|rec| rec.done()) {
+            return Translated::Done;
+        }
+        // (A list with nothing in it has no recording's work before the wait.)
+        let first = self.slots.iter().flatten().find(|rec| !(rec.done() && rec.back().is_null()));
+        Translated::Under { waits_first: first.is_some_and(|rec| rec.waits_first.load(Relaxed)) }
     }
 }
 
@@ -5804,6 +5829,48 @@ mod scheduler_tests {
         assert_eq!(Translation::finish(&mut a, None), [back]);
         drop(a);
         assert_eq!(Translation::finish(&mut b, None), [back]);
+    }
+
+    /// What lets other queues' submissions go first (`crate::submitahead`).
+    #[test]
+    fn deferred_batch_says_whether_the_card_could_begin_it() {
+        use crate::queue::{Translated, Translation};
+        let recorded = |waits: bool, work: bool| {
+            let mut front = Front::default();
+            front.begin(0, std::ptr::null());
+            // (Taken: the hand-over queues nothing.)
+            let rec = front.recording.clone().unwrap();
+            held(&rec.inner).scheduled = true;
+            front.put([plain_op::STENCIL_REF, 1]);
+            if work {
+                front.put([plain_op::DRAW, 3, 1, 0, 0]);
+            }
+            if waits {
+                front.put([plain_op::WAIT_VALUE, 0x1000, 3, 1, 0, 0]);
+            }
+            front.put([plain_op::DRAW, 3, 1, 0, 0]);
+            front.close();
+            let list = front_of(rec.clone());
+            (front, rec, list)
+        };
+        let state = |of: &[&(Front, Arc<Recording>, Box<List>)]| {
+            let lists: Vec<This> = of.iter().map(|(_, _, list)| (&raw const **list).cast()).collect();
+            Batch::close(&lists, false, &order()).state()
+        };
+        let (waits, draws, late) = (recorded(true, false), recorded(false, false), recorded(true, true));
+        assert_eq!(state(&[&waits]), Translated::Under { waits_first: true });
+        assert_eq!(state(&[&waits, &draws]), Translated::Under { waits_first: true });
+        assert_eq!(state(&[&draws]), Translated::Under { waits_first: false });
+        assert_eq!(state(&[&draws, &waits]), Translated::Under { waits_first: false });
+        assert_eq!(state(&[&late]), Translated::Under { waits_first: false }, "it draws before it waits");
+        // A list with nothing in it is no work before the wait.
+        let empty = job(false);
+        empty.mark_empty_done();
+        let empty = (Front::default(), empty.clone(), front_of(empty));
+        assert_eq!(state(&[&empty, &waits]), Translated::Under { waits_first: true });
+        assert_eq!(state(&[&empty]), Translated::Done);
+        assert!(waits.1.run(false).is_none() && waits.1.done());
+        assert_eq!(state(&[&waits]), Translated::Done);
     }
 
     #[test]

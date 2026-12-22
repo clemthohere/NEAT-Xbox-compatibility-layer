@@ -132,6 +132,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_BOOST_CAP_STREAMING",
     "LARP_THIN_STEAL_SMALLEST",
     "LARP_THIN_PREFIX_FLUSH",
+    // Which queue's submission is sent first (`crate::submitahead`).
+    "LARP_SUBMIT_AHEAD_PASS",
     // Who translates lists when, never what is translated.
     "LARP_THIN_PRIORITY_HOLD",
     "LARP_THIN_TAIL_BOOST",

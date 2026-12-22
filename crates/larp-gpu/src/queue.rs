@@ -310,6 +310,23 @@ pub(crate) trait Translation: Send {
     /// which live as long as `self`. `send` is given the part before the first
     /// memory wait once that part is done, at most once.
     fn finish(&mut self, send: Option<&mut dyn FnMut(&[This])>) -> Vec<This>;
+
+    /// How far it is ([`Translated`]). No wait.
+    fn state(&self) -> Translated {
+        Translated::Bound
+    }
+}
+
+/// How far a [`Translation`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Translated {
+    /// All of it: [`Translation::finish`] does not wait.
+    Done,
+    /// It waits for another submission too, which may be one before it.
+    Bound,
+    /// Not all of it. `waits_first`: what the card would run first is a wait
+    /// for a memory value.
+    Under { waits_first: bool },
 }
 
 /// A submission to a queue whose lists are cut at their waits.
@@ -447,27 +464,30 @@ enum AheadWork {
     Translating(Box<dyn Translation>, Untaken),
 }
 
-/// Submissions given to the layer thread before their host lists were taken,
-/// and how many of them have them by now.
+/// Submissions given to the layer thread before their host lists were taken:
+/// how many there were, and the numbers of those that do not have them yet.
 struct Line {
     given: u64,
-    taken: u64,
+    untaken: Vec<u64>,
 }
 
 static LINE: (std::sync::Mutex<Line>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Line { given: 0, taken: 0 }), std::sync::Condvar::new());
+    (std::sync::Mutex::new(Line { given: 0, untaken: Vec::new() }), std::sync::Condvar::new());
 
-/// One of them, until its host lists are taken (or it is let go of).
-struct Untaken(());
+/// One of them, by its number, until its host lists are taken (or it is let
+/// go of).
+struct Untaken(u64);
 
 impl Untaken {
     fn new() -> Self {
-        lock(&LINE.0).given += 1;
-        Untaken(())
+        let mut line = lock(&LINE.0);
+        line.given += 1;
+        let number = line.given;
+        line.untaken.push(number);
+        Untaken(number)
     }
 
-    /// Waits until every submission given so far has its host lists. The layer
-    /// thread goes through them in order, so a count says which.
+    /// Waits until every submission given so far has its host lists.
     ///
     /// A list submitted twice runs with the first submission, and nothing is
     /// left of it for the second. So a submission whose lists are taken on the
@@ -479,7 +499,7 @@ impl Untaken {
         }
         let mut line = lock(&LINE.0);
         let given = line.given;
-        while line.taken < given {
+        while line.untaken.iter().any(|&number| number <= given) {
             line = LINE.1.wait(line).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -487,7 +507,7 @@ impl Untaken {
 
 impl Drop for Untaken {
     fn drop(&mut self) {
-        lock(&LINE.0).taken += 1;
+        lock(&LINE.0).untaken.retain(|&number| number != self.0);
         LINE.1.notify_all();
     }
 }
@@ -543,6 +563,33 @@ impl Ahead {
 
     pub(crate) fn lists(&self) -> usize {
         self.lists
+    }
+
+    pub(crate) fn queue(&self) -> usize {
+        self.queue
+    }
+
+    /// Whether the submissions and calls on other queues go first
+    /// (`crate::submitahead`): while its lists are translated, if the card
+    /// could not begin them yet.
+    pub(crate) fn turn(&self) -> crate::submitahead::Turn {
+        use crate::submitahead::Turn;
+        let AheadWork::Translating(translation, _) = &self.work else { return Turn::Any };
+        match translation.state() {
+            Translated::Done => Turn::Any,
+            Translated::Bound => Turn::Own,
+            Translated::Under { waits_first: true } => Turn::Later,
+            Translated::Under { waits_first: false } => {
+                // (Locked: a pass is at what it holds. The line's lock is
+                // held here, so this must not wait.)
+                let held = match queue(self.queue as This).held.try_lock() {
+                    Ok(held) => !held.is_empty(),
+                    Err(std::sync::TryLockError::Poisoned(e)) => !e.into_inner().is_empty(),
+                    Err(std::sync::TryLockError::WouldBlock) => true,
+                };
+                if held { Turn::Later } else { Turn::Own }
+            }
+        }
     }
 
     pub(crate) fn run(self) {
@@ -1206,7 +1253,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     crate::framewaits::signalled(fence as usize, value);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
-        crate::submitahead::push_call(move || {
+        crate::submitahead::push_call(queue, move || {
             let _ = signal_now(queue as This, fence.as_this(), value);
         });
         return S_OK;
@@ -1243,7 +1290,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _order = guest_order(this);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
-        crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
+        crate::submitahead::push_call(queue, move || wait_now(queue as This, fence.as_this(), value));
         return S_OK;
     }
     wait_now(this, fence, value);
@@ -1850,11 +1897,11 @@ mod tests {
         let (go, goes) = std::sync::mpsc::channel();
         let (done, ran) = std::sync::mpsc::channel();
         let mut work: Box<dyn Translation> = Box::new(Slow { begun, go: goes, fence: fence as usize });
-        crate::submitahead::push_call(move || {
+        crate::submitahead::push_call(0, move || {
             assert!(work.finish(None).is_empty());
         });
         let held = crate::fence::FenceRef::retain(fence);
-        crate::submitahead::push_call(move || {
+        crate::submitahead::push_call(0, move || {
             assert_eq!(signal_now(std::ptr::null(), held.as_this(), 5), S_OK);
             done.send(()).unwrap();
         });
@@ -1882,7 +1929,7 @@ mod tests {
         let (go, goes) = mpsc::channel::<()>();
         let (first, untaken) = (host_list.clone(), Untaken::new());
         let (gave, given) = mpsc::channel();
-        crate::submitahead::push_call(move || {
+        crate::submitahead::push_call(0, move || {
             let _untaken = untaken;
             begun.send(()).unwrap();
             let _ = goes.recv_timeout(BOUND);
@@ -1902,6 +1949,55 @@ mod tests {
         assert_eq!(told.recv_timeout(BOUND), Ok((false, None)));
         // With nothing left in the line it does not wait.
         assert!(!deferred(std::ptr::null(), &[]));
+    }
+
+    /// A submission still being translated whose first list begins with a wait
+    /// lets another queue's go first, and keeps its own queue's calls behind
+    /// it. A drain waits for it all the same.
+    #[test]
+    fn ahead_submission_that_would_wait_is_passed_by_other_queues() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc};
+        struct Slow(Arc<AtomicBool>, mpsc::Sender<&'static str>);
+        impl Translation for Slow {
+            fn finish(&mut self, _: Option<&mut dyn FnMut(&[This])>) -> Vec<This> {
+                Vec::new()
+            }
+            fn state(&self) -> Translated {
+                if self.0.load(Ordering::SeqCst) { Translated::Done } else { Translated::Under { waits_first: true } }
+            }
+        }
+        // (Let go of when it was run, with a host or without.)
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.1.send("slow");
+            }
+        }
+        let _test = lock(&QUEUE_TEST);
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let make = || {
+            let mut q = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let (first, second) = (make(), make());
+        let (ready, (tell, told)) = (Arc::new(AtomicBool::new(false)), mpsc::channel());
+        let slow = Ahead::translating(first, 1, Box::new(Slow(ready.clone(), tell.clone())));
+        crate::submitahead::push_lists(slow, std::time::Instant::now());
+        for (queue, name) in [(first, "first's"), (second, "second's")] {
+            let tell = tell.clone();
+            crate::submitahead::push_call(queue as usize, move || tell.send(name).unwrap());
+        }
+        assert_eq!(told.recv_timeout(BOUND), Ok("second's"));
+        assert!(told.recv_timeout(std::time::Duration::from_millis(30)).is_err(), "its own queue's call passed it");
+        assert!(crate::submitahead::busy());
+        ready.store(true, Ordering::SeqCst);
+        crate::submitahead::translated();
+        assert_eq!(told.recv_timeout(BOUND), Ok("slow"));
+        assert_eq!(told.recv_timeout(BOUND), Ok("first's"));
+        crate::submitahead::drain(crate::submitahead::Drain::Other);
+        assert!(!crate::submitahead::busy());
+        assert_eq!((release(first), release(second)), (0, 0));
     }
 
     /// A held wait and a held signal keep a reference of their own to their

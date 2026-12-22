@@ -85,10 +85,10 @@ pub(crate) fn wait_frames() -> u64 {
     frames_for(swap_buffers())
 }
 
-/// The worker itself counts as busy until it returns. Its FIFO predecessors
-/// have already run, so it can stamp even when more work is queued.
+/// The worker itself counts as busy until it returns. Where every call before
+/// the one it runs has run, it can stamp even when more work is queued.
 pub(crate) fn may_stamp() -> bool {
-    stamp_allowed(crate::submitahead::busy(), crate::submitahead::on_worker)
+    stamp_allowed(crate::submitahead::busy(), crate::submitahead::in_turn)
 }
 
 fn stamp_allowed(busy: bool, on_worker: impl FnOnce() -> bool) -> bool {
@@ -471,7 +471,7 @@ mod tests {
         assert!(stamp_allowed(true, || true));
         assert!(!stamp_allowed(true, || false));
         let impostor = std::thread::Builder::new().name("larp-submit-ahead".into())
-            .spawn(|| stamp_allowed(true, crate::submitahead::on_worker)).unwrap();
+            .spawn(|| stamp_allowed(true, crate::submitahead::in_turn)).unwrap();
         assert!(!impostor.join().unwrap());
     }
 

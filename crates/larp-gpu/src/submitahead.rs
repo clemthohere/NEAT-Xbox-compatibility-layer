@@ -22,6 +22,14 @@
 //!   queues: submission preparation and host `ExecuteCommandLists`
 //!   (`crate::queue::Ahead::run`), plus any queue `Signal` or `Wait` made while
 //!   queued calls are still pending.
+//! - But for the submissions passed by (`LARP_SUBMIT_AHEAD_PASS`, on unless
+//!   `0`): one whose lists are still being translated and that could not go to
+//!   the card if they were done, because its queue stands at a wait or its
+//!   first list begins with one, lets the calls on other queues go first
+//!   ([`next`]). Each queue's own calls keep their order. The title said how
+//!   its queues' work is ordered with those waits, and the card gets such a
+//!   submission behind the others either way. Before, the main submission of
+//!   most frames stood 1 to 2 ms behind such a list of the compute queue's.
 //!
 //! Drain points ([`drain`]) where the title thread waits until every call
 //! queued so far has executed: `PresentX`, final queue `Release`, blocking
@@ -43,9 +51,9 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst, fence};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
@@ -108,20 +116,76 @@ pub(crate) fn send_as_prepared() -> bool {
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
-    /// A queue `Signal` or `Wait`.
-    Call(Box<dyn FnOnce() + Send>),
+    /// A `Signal` or `Wait` of the queue at this address.
+    Call(usize, Box<dyn FnOnce() + Send>),
 }
 
-/// Pending calls in FIFO order, plus monotonic pushed/done counters.
+impl Work {
+    fn queue(&self) -> usize {
+        match self {
+            Work::Lists(ahead) => ahead.queue(),
+            Work::Call(queue, _) => *queue,
+        }
+    }
+
+    fn turn(&self) -> Turn {
+        match self {
+            Work::Lists(ahead) => ahead.turn(),
+            Work::Call(..) => Turn::Any,
+        }
+    }
+}
+
+/// Where a call may run against those of other queues ([`next`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// Now, and ahead of an earlier one that is passed by.
+    Any,
+    /// Now, but behind every earlier one: it may wait for what one of them
+    /// has taken.
+    Own,
+    /// It would only wait for its translation: others go first.
+    Later,
+}
+
+/// The place in the line of the call to run next: the first one that need not
+/// wait, no call of its queue being before it. None if all there are wait.
+fn next(calls: impl Iterator<Item = (usize, Turn)>) -> Option<usize> {
+    let mut passed = smallvec::SmallVec::<[usize; 4]>::new();
+    for (at, (queue, turn)) in calls.enumerate() {
+        if passed.contains(&queue) {
+            continue;
+        }
+        if turn == Turn::Any || turn == Turn::Own && passed.is_empty() {
+            return Some(at);
+        }
+        passed.push(queue);
+    }
+    None
+}
+
+/// A call in the line: when it came, and its number.
+struct Call {
+    work: Work,
+    at: Instant,
+    number: u64,
+}
+
+/// Pending calls in the order they came.
 struct Line {
-    queue: VecDeque<(Work, Instant)>,
+    queue: VecDeque<Call>,
+    /// The number of the last one that came.
     pushed: u64,
+    /// Every call up to this number has run.
     done: u64,
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
-/// Signalled when work is pushed to [`LINE`].
+/// Signalled when work is pushed to [`LINE`], and when a list is translated
+/// while all there is waits for that ([`translated`]).
 static GIVEN: Condvar = Condvar::new();
+/// The worker waits for a translation.
+static STANDS: AtomicBool = AtomicBool::new(false);
 /// Signalled when the worker completes work (wakes drains and full-queue waiters).
 static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
@@ -131,11 +195,36 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
+    /// On it: the call it runs passed an earlier one by.
+    static PASSING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the caller is running on the `larp-submit-ahead` worker thread.
 pub(crate) fn on_worker() -> bool {
     WORKER.get()
+}
+
+/// Whether the caller is that thread, with every call made before the one it
+/// runs behind it.
+pub(crate) fn in_turn() -> bool {
+    WORKER.get() && !PASSING.get()
+}
+
+fn passes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled("LARP_SUBMIT_AHEAD_PASS"))
+}
+
+/// A list the title recorded is translated to its end: a submission that was
+/// passed by may be ready.
+pub(crate) fn translated() {
+    // With the one in [`worker`]: either it sees that the list is done, or
+    // this sees that it waits.
+    fence(SeqCst);
+    if STANDS.load(SeqCst) {
+        drop(lock());
+        GIVEN.notify_one();
+    }
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Line> {
@@ -172,7 +261,9 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// Calls run ahead of an earlier one ([`next`]).
+const PASSED: usize = LATE + 1;
+const N: usize = PASSED + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -210,8 +301,9 @@ fn push(work: Work) {
         add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
-    line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
+    let number = line.pushed;
+    line.queue.push_back(Call { work, at: Instant::now(), number });
     PUSHED.store(line.pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
@@ -227,9 +319,10 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
 }
 
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
-pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
+/// `queue`: the address of the queue it is a call of.
+pub(crate) fn push_call(queue: usize, call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
-    push(Work::Call(Box::new(call)));
+    push(Work::Call(queue, Box::new(call)));
 }
 
 /// Waits until every call enqueued before this point has run.
@@ -259,11 +352,38 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
-        Work::Call(call) => call(),
+        Work::Call(_, call) => call(),
     }
 }
 
-/// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
+/// The next call to run ([`next`]), and whether it passes an earlier one by.
+fn take() -> (Call, bool) {
+    let mut line = lock();
+    loop {
+        let at = if passes() {
+            next(line.queue.iter().map(|call| (call.work.queue(), call.work.turn())))
+        } else {
+            (!line.queue.is_empty()).then_some(0)
+        };
+        if let Some(at) = at {
+            return (line.queue.remove(at).expect("a place in the line"), at != 0);
+        }
+        if line.queue.is_empty() {
+            line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        // Each of them waits for its translation, or for what its queue
+        // stands at to be over, which nobody tells here: looked at again.
+        STANDS.store(true, SeqCst);
+        fence(SeqCst);
+        if next(line.queue.iter().map(|call| (call.work.queue(), call.work.turn()))).is_none() {
+            line = GIVEN.wait_timeout(line, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        STANDS.store(false, SeqCst);
+    }
+}
+
+/// Worker loop for `larp-submit-ahead`: runs the queued calls.
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
@@ -279,14 +399,9 @@ fn worker() {
         }
     }
     loop {
-        let (work, at) = {
-            let mut line = lock();
-            while line.queue.is_empty() {
-                line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
-            }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
-        };
+        let (Call { work, at, .. }, passing) = take();
+        PASSING.set(passing);
+        add(PASSED, u64::from(passing));
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
@@ -308,7 +423,7 @@ fn worker() {
         }
         {
             let mut line = lock();
-            line.done += 1;
+            line.done = line.queue.iter().map(|call| call.number - 1).min().unwrap_or(line.pushed);
             DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();
@@ -332,7 +447,8 @@ pub(crate) fn line(frames: f64) {
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; {:.2} went \
+         ahead of an earlier one that would wait",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -352,12 +468,13 @@ pub(crate) fn line(frames: f64) {
         s[DELAY_MOST_US] as f64 / 1e3,
         s[LATE],
         s[QUEUED_MOST],
+        per(s[PASSED]),
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, default_on, opted_out, push, wait_all};
+    use super::{Drain, Turn, Work, default_on, next, opted_out, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -391,13 +508,33 @@ mod tests {
         assert_eq!(super::send_as_prepared(), default_on(asked.as_deref()));
     }
 
-    /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
+    /// A queue's own calls keep their order, whatever others pass by.
+    #[test]
+    fn a_call_passes_only_those_of_other_queues_that_would_wait() {
+        use Turn::{Any, Later, Own};
+        let next = |calls: &[(usize, Turn)]| next(calls.iter().copied());
+        assert_eq!(next(&[]), None);
+        assert_eq!(next(&[(1, Any), (2, Any)]), Some(0));
+        assert_eq!(next(&[(1, Own), (2, Any)]), Some(0), "nothing is before it");
+        assert_eq!(next(&[(1, Later)]), None);
+        assert_eq!(next(&[(1, Later), (2, Any)]), Some(1));
+        // A signal behind the submission of its queue stays behind it.
+        assert_eq!(next(&[(1, Later), (1, Any)]), None);
+        assert_eq!(next(&[(1, Later), (1, Any), (2, Any)]), Some(2));
+        // One that may wait for what the first has taken does not pass it,
+        // and nothing of its queue does.
+        assert_eq!(next(&[(1, Later), (2, Own), (2, Any)]), None);
+        assert_eq!(next(&[(1, Later), (2, Own), (2, Any), (3, Any)]), Some(3));
+        assert_eq!(next(&[(1, Later), (2, Later), (3, Any)]), Some(2));
+    }
+
+    /// Calls run in the order they came even past a full line, and `wait_all` waits for completion.
     #[test]
     fn calls_run_in_order_and_a_drain_waits_for_them() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         for i in 0..200u32 {
             let seen = Arc::clone(&seen);
-            push(Work::Call(Box::new(move || {
+            push(Work::Call(0, Box::new(move || {
                 if i % 50 == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
