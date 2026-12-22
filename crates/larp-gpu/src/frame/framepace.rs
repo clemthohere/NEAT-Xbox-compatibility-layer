@@ -1,5 +1,6 @@
 //! Adaptive blocking-flip controller adapted from @MiB119's VODKA PR #2566
-//! (a310a04f, GPL-3.0-or-later). Enabled unless `LARP_FRAME_PACING` opts out.
+//! (a310a04f, GPL-3.0-or-later). Enabled unless `LARP_FRAME_PACING` opts out,
+//! and while the wait before a tick is not timed by `crate::tickpace`.
 //!
 //! Until the median gap between releases outgrows the title's interval, leave
 //! the clock alone. Then start at the observed mean plus 3% and estimate spare

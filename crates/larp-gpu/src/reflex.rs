@@ -1146,7 +1146,7 @@ pub(crate) fn wanted() -> bool {
 /// driver's sleep, or a sleep of the driver's was asked for by name. XeSS
 /// frame generation pauses the driver's mode ([`effective`]); this wait
 /// only reads the input later and stays.
-fn title_paces() -> bool {
+pub(crate) fn title_paces() -> bool {
     wanted()
         && crate::tickpace::by_title()
         && crate::dlssfg::running().is_none()

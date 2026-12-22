@@ -642,7 +642,11 @@ pub(crate) extern "system" fn wait(
         replay,
         rebase: flip_rebase(),
         catch_up: catch_up(),
-        adaptive: kind == FLIP && !replay && framepace::enabled(),
+        // The wait before a tick already spaces the frames, by when the card
+        // is ready for them. A flip held on top of it shows a finished picture
+        // later, and once its interval outgrows the frames', the hold grows
+        // from frame to frame until the title stands behind it.
+        adaptive: kind == FLIP && !replay && framepace::enabled() && !crate::reflex::title_paces(),
     };
     let index = (kind as usize).min(EVENT_KINDS - 1);
     let (start, interval, generation, mut plan, now, pacer) = {
