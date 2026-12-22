@@ -1481,6 +1481,9 @@ trait WideTask: Send + Sync {
     fn run(&self, stop_when: Option<&AtomicUsize>) -> usize;
     /// True once all items have been claimed, even if some are still running.
     fn exhausted(&self) -> bool;
+    /// Only its own caller and the kept threads may run its items
+    /// ([`wide_map_apart`]).
+    fn apart(&self) -> bool;
 }
 
 type JobPanic = Box<dyn std::any::Any + Send>;
@@ -1489,6 +1492,7 @@ type JobPanic = Box<dyn std::any::Any + Send>;
 struct WideBatch<T, F> {
     items: Box<[std::cell::UnsafeCell<Option<T>>]>,
     work: F,
+    apart: bool,
     next: AtomicUsize,
     remaining: AtomicUsize,
     done: (Mutex<bool>, std::sync::Condvar),
@@ -1500,11 +1504,12 @@ struct WideBatch<T, F> {
 unsafe impl<T: Send, F: Sync> Sync for WideBatch<T, F> {}
 
 impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
-    fn new(items: Vec<T>, work: F) -> Self {
+    fn new(items: Vec<T>, work: F, apart: bool) -> Self {
         let len = items.len();
         Self {
             items: items.into_iter().map(|item| std::cell::UnsafeCell::new(Some(item))).collect(),
             work,
+            apart,
             next: AtomicUsize::new(0),
             remaining: AtomicUsize::new(len),
             done: (Mutex::new(false), std::sync::Condvar::new()),
@@ -1568,6 +1573,10 @@ impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch
     fn exhausted(&self) -> bool {
         self.next.load(Ordering::Relaxed) >= self.items.len()
     }
+
+    fn apart(&self) -> bool {
+        self.apart
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1597,15 +1606,16 @@ pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
 }
 
-/// Peeks the first non-exhausted batch in `batches`, popping any exhausted head
-/// batches in O(1) amortized time.
+/// Peeks the first non-exhausted batch in `batches` that `may` lets this
+/// thread run, popping any exhausted head batches in O(1) amortized time.
 fn peek_batch(
     batches: &mut std::collections::VecDeque<Arc<dyn WideTask>>,
+    may: impl Fn(&Arc<dyn WideTask>) -> bool,
 ) -> Option<Arc<dyn WideTask>> {
     while batches.front().is_some_and(|b| b.exhausted()) {
         batches.pop_front();
     }
-    batches.front().cloned()
+    batches.iter().find(|b| !b.exhausted() && may(b)).cloned()
 }
 
 fn wide_worker_count() -> usize {
@@ -1663,7 +1673,7 @@ fn workers() -> &'static Workers {
                         let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(batch) = peek_batch(&mut batches) {
+                            if let Some(batch) = peek_batch(&mut batches, |_| true) {
                                 break batch;
                             }
                             batches = workers.more.wait(batches).unwrap_or_else(|e| e.into_inner());
@@ -1684,6 +1694,11 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     items: Vec<T>,
     work: F,
 ) {
+    run_wide(items, work, false);
+}
+
+/// [`wide_for_each`]; `apart`: as [`wide_map_apart`] has it.
+fn run_wide<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(items: Vec<T>, work: F, apart: bool) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
     if items.len() < 2 {
         for item in items {
@@ -1697,13 +1712,14 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     let started = std::time::Instant::now();
 
     let workers = workers();
-    let batch = Arc::new(WideBatch::new(items, work));
+    let batch = Arc::new(WideBatch::new(items, work, apart));
     let task: Arc<dyn WideTask> = batch.clone();
+    let mine = |b: &Arc<dyn WideTask>| Arc::ptr_eq(b, &task) || !(apart || b.apart());
     workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
     workers.more.notify_all();
 
     while batch.remaining.load(Ordering::Acquire) > 0 {
-        let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
+        let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()), mine);
         let Some(head) = next else {
             break;
         };
@@ -1738,14 +1754,35 @@ where
     R: Send + Sync + 'static,
     F: Fn(T) -> R + Send + Sync + 'static,
 {
+    map_wide(items, work, false)
+}
+
+/// [`wide_map`] for work that takes locks: no other caller of the pool runs
+/// an item of it while it waits for its own batch, since that caller may hold
+/// a lock the item wants, and this caller runs no item but its own.
+pub(crate) fn wide_map_apart<T, R, F>(items: Vec<T>, work: F) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
+    map_wide(items, work, true)
+}
+
+fn map_wide<T, R, F>(items: Vec<T>, work: F, apart: bool) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
     if items.len() < 2 {
         return items.into_iter().map(work).collect();
     }
     let slots = Arc::new(Vec::from_iter((0..items.len()).map(|_| std::sync::OnceLock::new())));
     let jobs = items.into_iter().enumerate().map(|(i, item)| (i, item, slots.clone())).collect();
-    wide_for_each(jobs, move |(i, item, slots)| {
+    run_wide(jobs, move |(i, item, slots)| {
         assert!(slots[i].set(work(item)).is_ok());
-    });
+    }, apart);
     Arc::into_inner(slots).expect("all items finished").into_iter()
         .map(|slot| slot.into_inner().expect("job completed"))
         .collect()
@@ -9391,6 +9428,46 @@ mod wide_pool_tests {
         for h in handles {
             h.join().expect("caller thread panicked");
         }
+    }
+
+    #[test]
+    fn apart_items_run_only_on_their_caller_or_a_kept_thread() {
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        // Callers of shared batches wait beside them.
+                        if t % 2 == 0 {
+                            wide_for_each((0..32u64).collect(), |v| assert!(std::hint::black_box(v) < 32));
+                            continue;
+                        }
+                        let me = std::thread::current().id();
+                        let got = super::wide_map_apart((0..64u64).collect(), move |v| {
+                            let on = std::thread::current();
+                            assert!(on.id() == me || on.name().is_some_and(|n| n.starts_with("larp-wide-")));
+                            // A nested call must not come back to this batch.
+                            super::wide_map((0..4u64).collect(), move |k| v * 4 + k).into_iter().sum::<u64>()
+                        });
+                        assert!(got.into_iter().eq((0..64u64).map(|v| v * 16 + 6)));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_waiting_caller_skips_apart_batches_that_kept_threads_take_in_order() {
+        use super::{WideBatch, WideTask, peek_batch};
+        let batch = |apart| -> Arc<dyn WideTask> { Arc::new(WideBatch::new(vec![(); 2], |()| {}, apart)) };
+        let (apart, shared) = (batch(true), batch(false));
+        let mut queue = std::collections::VecDeque::from([apart.clone(), shared.clone()]);
+        assert!(Arc::ptr_eq(&peek_batch(&mut queue, |b| !b.apart()).unwrap(), &shared));
+        assert!(Arc::ptr_eq(&peek_batch(&mut queue, |_| true).unwrap(), &apart));
+        shared.run(None);
+        assert!(peek_batch(&mut queue, |b| !b.apart()).is_none());
+        apart.run(None);
+        assert!(peek_batch(&mut queue, |_| true).is_none());
+        assert!(queue.is_empty());
     }
 
     #[test]
