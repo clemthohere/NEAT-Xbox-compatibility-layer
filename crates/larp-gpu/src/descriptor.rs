@@ -215,9 +215,15 @@ const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
+    test_view_heap_at(0, 32)
+}
+
+/// [`test_view_heap`] of `count` slots whose records are at `start`.
+#[cfg(test)]
+pub(crate) fn test_view_heap_at(start: u64, count: u32) -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
-        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        desc: HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 },
+        start, memory: None, host: Default::default(), pending: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -1805,7 +1811,7 @@ fn record(handle: u64, view: View) {
 
 /// Writes `view`'s record at `handle` without making the host slot. False
 /// for no slot.
-fn write_record(handle: u64, view: View) -> bool {
+pub(crate) fn write_record(handle: u64, view: View) -> bool {
     if handle == 0 {
         return false;
     }

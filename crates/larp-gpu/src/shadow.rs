@@ -2711,7 +2711,7 @@ unsafe impl Sync for Shadow {}
 #[cfg(test)]
 #[test]
 #[ignore = "requires D3D12 host lists and buffers"]
-fn hold_plain_then_note_equals_owned_use() {
+fn a_heap_pass_holds_and_notes_as_owned_use_does() {
     use crate::askwhy::{Ask, Who};
     let object = crate::bufobj::Object::new(0x10000, 65536, 0, 0, crate::bufobj::Heap::Coherent, false, false);
     crate::bufobj::lock_opened(&object);
@@ -2722,26 +2722,22 @@ fn hold_plain_then_note_equals_owned_use() {
     ];
     for shadow in copies.map(Arc::new) {
         let old = host().unwrap().new_list().unwrap();
-        let batch = host().unwrap().new_list().unwrap();
+        let pass = host().unwrap().new_list().unwrap();
         let address = shadow.start + 16;
-        for first in [true, false] {
-            let ask = Ask::sized(Who::HeapViews, 64);
-            assert_eq!(shadow.owned_use(&old, address, 64, ask), first);
-            let before = Arc::strong_count(&shadow);
-            batch.defer_refresh_batch(|holds| holds.hold_plain(&shadow));
-            shadow.note_owned_use(&batch, address, 64, ask);
-            assert_eq!(Arc::strong_count(&shadow), before + usize::from(first));
-            assert!(!batch.hold_copy(&shadow));
-            assert!(!old.hold_copy(&shadow));
-            #[cfg(feature = "diagnostics")]
-            {
-                assert!(old.holds_copy(&shadow) && batch.holds_copy(&shadow));
-                assert_eq!(old.noted_open_use(&object), batch.noted_open_use(&object));
-            }
+        assert!(shadow.owned_use(&old, address, 64, Ask::sized(Who::HeapViews, 64)));
+        let spans: Arc<[_]> = Arc::new([(shadow.clone(), address, address + 64)]);
+        let copies = Arc::new(crate::host::HeapCopies::new(spans));
+        let before = Arc::strong_count(&shadow);
+        pass.hold_heap(&copies);
+        assert_eq!((Arc::strong_count(&shadow), Arc::strong_count(&copies)), (before, 2));
+        #[cfg(feature = "diagnostics")]
+        {
+            assert!(old.holds_copy(&shadow) && pass.holds_copy(&shadow));
+            assert_eq!(old.noted_open_use(&object), pass.noted_open_use(&object));
         }
         assert_eq!(old.note_open_use(&object), !shadow.has_uploaded());
-        assert_eq!(batch.note_open_use(&object), !shadow.has_uploaded());
-        for list in [&old, &batch] {
+        assert_eq!(pass.note_open_use(&object), !shadow.has_uploaded());
+        for list in [&old, &pass] {
             list.close();
             list.release();
         }
@@ -2925,6 +2921,11 @@ impl Shadow {
 
     pub(crate) fn has_uploaded(&self) -> bool {
         self.uploaded.is_some()
+    }
+
+    /// Whether [`Shadow::note_owned_use`] may have something to note.
+    pub(crate) fn notes_uses(&self) -> bool {
+        cfg!(feature = "diagnostics") || self.fed || self.has_uploaded()
     }
 
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy

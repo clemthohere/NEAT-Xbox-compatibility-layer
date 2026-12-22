@@ -3617,7 +3617,9 @@ pub(crate) const HITCH_PSO_WAIT: usize = 9;
 /// Aggregate CPU residency fence waits, charged to the frame where each completes.
 pub(crate) const HITCH_RESIDENCY: usize = 10;
 pub(crate) const HITCH_ADAPTIVE_WAIT: usize = 11;
-static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// Passes over the view heap's buffer views (`crate::draw`, `run_heap_pass`).
+pub(crate) const HITCH_HEAP_PASS: usize = 12;
+static HITCH_US: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HITCH_CARD_COPIES_PREV: AtomicU64 = AtomicU64::new(0);
 static HITCH_CARD_BARRIERS_PREV: AtomicU64 = AtomicU64::new(0);
@@ -9870,6 +9872,8 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Those a heap's pass holds for the list ([`HostList::hold_heap`]).
+    heap_copies: Vec<std::sync::Arc<HeapCopies>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -9925,47 +9929,48 @@ struct Deferred {
     ends_at_write: bool,
 }
 
-/// Batched handle for deferring multiple buffer refreshes / owned holds under one
-/// [`HostList::deferred`] lock acquisition.
-pub(crate) struct DeferredRefreshBatch<'a> {
-    deferred: &'a mut Deferred,
-    held_lately: &'a HeldLately,
+/// The host copies a heap's views read ([`crate::draw`]'s pass over them),
+/// as the lists hold them: one set for every list, made anew only when a view
+/// of it changes. A list takes the set, not each of its thousands of copies,
+/// so a pass that finds nothing changed touches the memory of none of them.
+/// The idea is larp-more-better v0.8.1's (`LARP_HEAP_HELD_SNAP`,
+/// GPL-3.0-or-later), the code is not.
+#[derive(Default)]
+pub(crate) struct HeapCopies {
+    /// Each copy, with the span of title memory the views cover.
+    spans: std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
+    /// Places in `spans` of the copies to bring up to date.
+    stale: Vec<u32>,
+    /// Of the copies only held, those whose every use is looked at
+    /// ([`crate::shadow::Shadow::notes_uses`]).
+    noted: Vec<u32>,
+    /// The copies only held, by pointer.
+    held: FastSet<usize>,
 }
 
-impl DeferredRefreshBatch<'_> {
-    #[inline]
-    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
-        let len = len.min(shadow.left(address)) as usize;
-        let address = address as usize;
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if self.deferred.refreshed.insert(key) {
-            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+impl HeapCopies {
+    pub(crate) fn new(spans: std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>) -> Self {
+        let mut copies = Self { spans, ..Self::default() };
+        for (i, (shadow, ..)) in copies.spans.iter().enumerate() {
+            if !shadow.only_held() {
+                copies.stale.push(i as u32);
+                continue;
+            }
+            copies.held.insert(std::sync::Arc::as_ptr(shadow) as usize);
+            if shadow.notes_uses() {
+                copies.noted.push(i as u32);
+            }
         }
+        copies
     }
 
-    #[inline]
-    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[held_lately_set(copy)];
-        if lately.contains(copy) {
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
-            return;
-        }
-        let first = match self.deferred.copies_held.entry(copy) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(shadow.clone());
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        lately.remember(copy);
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::descriptor::host::drawstat;
-            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
-        }
-        let _ = first;
+    pub(crate) fn spans(&self) -> &std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]> {
+        &self.spans
+    }
+
+    /// The places `at` of `spans`.
+    fn at<'a>(&'a self, at: &'a [u32]) -> impl Iterator<Item = &'a (std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+        at.iter().map(|&i| &self.spans[i as usize])
     }
 }
 
@@ -10051,6 +10056,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            heap_copies,
             held,
             refreshed,
             textures,
@@ -10076,6 +10082,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        heap_copies.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -10772,7 +10779,7 @@ fn card_flights(flights: &[(u64, Option<&Touch>)], waited: u64) -> Option<(u64, 
     let mut named = FastSet::default();
     for (_, touch) in flights.iter().filter(|f| f.0 > waited) {
         let Some(t) = touch else { return Some((latest, None)) };
-        named.extend(t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied());
+        named.extend(t.all_held().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied());
     }
     Some((latest, Some(named)))
 }
@@ -10896,6 +10903,8 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// Those held for them by a heap's pass.
+    heap_held: Vec<std::sync::Arc<HeapCopies>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies read by [`fill_late`] in the preludes.
@@ -10951,11 +10960,18 @@ impl Touch {
                             _ => {}
                         }
                     }
-                    for (&key, shadow) in &deferred.copies_held {
-                        t.held.insert(key);
-                        // Fed producers have no Step::GpuWrite. Recover their
-                        // ranges from the recording's sorted write union.
-                        if !deferred.gpu_writes.is_empty() && shadow.fed() {
+                    t.held.extend(deferred.copies_held.keys());
+                    for copies in &deferred.heap_copies {
+                        if !t.heap_held.iter().any(|h| Arc::ptr_eq(h, copies)) {
+                            t.heap_held.push(copies.clone());
+                        }
+                    }
+                    // Fed producers have no Step::GpuWrite. Recover their
+                    // ranges from the recording's sorted write union.
+                    if !deferred.gpu_writes.is_empty() {
+                        let of_heaps = deferred.heap_copies.iter().flat_map(|h| h.at(&h.noted)).map(|(shadow, ..)| shadow);
+                        for shadow in deferred.copies_held.values().chain(of_heaps).filter(|s| s.fed()) {
+                            let key = Arc::as_ptr(shadow) as usize;
                             let (start, len) = shadow.span();
                             let (lo, hi) = (start as usize, start.saturating_add(len) as usize);
                             let first = deferred.gpu_writes.partition_point(|&(_, end)| end <= lo);
@@ -11007,9 +11023,15 @@ impl Touch {
         t
     }
 
+    /// The copies the lists hold; one can come more than once.
+    fn all_held(&self) -> impl Iterator<Item = &usize> {
+        self.held.iter().chain(self.heap_held.iter().flat_map(|h| &h.held))
+    }
+
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.heap_held.iter().any(|h| h.held.contains(&shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
@@ -11126,7 +11148,7 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = a.all_held().any(|k| b.names(*k)) || b.all_held().any(|k| a.names(*k));
     s
 }
 
@@ -20036,6 +20058,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.heap_copies.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -20375,11 +20398,29 @@ impl HostList {
         }
     }
 
-    /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
-    pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
+    /// Makes the copies a heap's views read ready for the list: brings up to
+    /// date those that need it when it is submitted, and holds them all
+    /// until it is reset ([`HeapCopies`]).
+    pub(crate) fn hold_heap(&self, copies: &std::sync::Arc<HeapCopies>) {
         let mut deferred = self.deferred();
-        let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
-        f(&mut batch);
+        for (shadow, from, to) in copies.at(&copies.stale) {
+            let (address, len) = (*from as usize, (to - from).min(shadow.left(*from)) as usize);
+            if deferred.refreshed.insert((std::sync::Arc::as_ptr(shadow) as usize, address, len)) {
+                let ask = Ask::sized(Who::HeapViews, to - from);
+                deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+            }
+        }
+        deferred.heap_copies.push(copies.clone());
+        drop(deferred);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            drawstat::add(drawstat::COPIES_HELD, copies.held.len() as u64);
+        }
+        // Outside the lock: a use under an open write lock takes it.
+        for (shadow, from, to) in copies.at(&copies.noted) {
+            shadow.note_owned_use(self, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -20910,8 +20951,8 @@ impl HostList {
     /// submission's plan counts it as read by the list. Whether this was
     /// the list's first hold of it. A copy asked again while it is at its
     /// place in `held_lately` takes no lock (a table's entries ask once per
-    /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
-    /// and the heap pass ask at their every use).
+    /// list and view, `crate::draw`'s `Seen`; root views and vertex buffers
+    /// ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let lately = &self.held_lately[held_lately_set(copy)];
@@ -20940,7 +20981,9 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&copy) || deferred.heap_copies.iter().any(|h| h.held.contains(&copy))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -23086,6 +23129,7 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     pace_wait_ms = (h_us[HITCH_ADAPTIVE_WAIT] != 0).then_some(h_us[HITCH_ADAPTIVE_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
+                    heap_pass_ms = format_args!("{:.1}", h_us[HITCH_HEAP_PASS] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
                     residency_ms = format_args!("{:.1}", h_us[HITCH_RESIDENCY] as f64 / 1e3),
                     copies_ms = format_args!("{:.1}", copies[0] as f64 / 1e3),
@@ -27282,13 +27326,17 @@ mod lazy_touch_and_submit_tests {
     fn card_flights_exclude_waited_work_and_preserve_unknown_dependencies() {
         let mut a = Touch::default();
         a.held.insert(10);
+        a.heap_held.push(std::sync::Arc::new(HeapCopies { held: [30].into_iter().collect(), ..Default::default() }));
         let mut b = Touch::default();
         b.card.insert(20);
         let flights = [(1, None), (2, Some(&a)), (4, Some(&b))];
         assert_eq!(card_flights(&[], 0), None);
         assert_eq!(card_flights(&flights, 4), None);
         assert_eq!(card_flights(&flights, 0), Some((4, None)));
-        assert_eq!(card_flights(&flights, 1), Some((4, Some([10, 20].into_iter().collect()))));
+        assert_eq!(card_flights(&flights, 1), Some((4, Some([10, 20, 30].into_iter().collect()))));
+        assert!(a.names(30) && !b.names(30) && !meet(&a, &b).held);
+        let c = Touch { fills: [30].into_iter().collect(), ..Touch::default() };
+        assert!(meet(&a, &c).held && meet(&c, &a).held);
         assert_eq!(card_flights(&flights, 2), Some((4, Some([20].into_iter().collect()))));
     }
 
