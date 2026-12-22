@@ -600,6 +600,13 @@ fn inc_promoted_srv(idx: usize) {
     }
 }
 
+/// What the slot of a promoted table view must show: the DXIL shape, of an
+/// unordered access view for a UAV.
+#[inline]
+fn promoted_shape(encoded_shape: u8, uav: bool) -> u8 {
+    if uav { (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE } else { encoded_shape & 0x7F }
+}
+
 #[inline]
 fn inc_promoted_table_srv(idx: usize) {
     if crate::cardzones::draws_by_pipeline() {
@@ -13327,6 +13334,10 @@ impl State {
     /// `(table_slot, entry, encoded_shape)`, an SRV (Tier-3) or a
     /// UAV (`kind`), to the shape-verified host slot that shows it and the
     /// byte bias of a raw buffer view: `(slot, bias)`.
+    ///
+    /// Most calls end here, with the slot the list showed for the record
+    /// before: entering and leaving [`Self::promoted_table_view`], whose
+    /// frame is large, took 3.7 ms of the translating threads' time a frame.
     #[allow(clippy::too_many_arguments)]
     fn promoted_table_view_slot(
         &mut self,
@@ -13345,18 +13356,77 @@ impl State {
         seen_synced: &mut bool,
         steady_out: &mut bool,
     ) -> Option<(u32, u32)> {
-        use crate::descriptor::{DecodedRecord, stage};
+        let uav = kind == ResourceType::Uav;
+        let is_raw_view = (encoded_shape & 0x3F) == 11;
+        let mut looked = false;
+        if let Some(region) = staged_here
+            && let Some(ResolvedInput { decoded: Some(DecodedRecord::Staged(r)), bytes }) = pre_read
+            // A raw view of the fed heap has a way of its own.
+            && !(is_raw_view && !uav && bytes.is_some())
+        {
+            looked = true;
+            if let Some(e) = self.promoted_repeat(list, &r, region, promoted_shape(encoded_shape, uav), kind, *seen_synced) {
+                if uav {
+                    *steady_out = false;
+                }
+                inc_promoted_table_srv(if is_raw_view && !uav { 2 } else { 4 });
+                return Some((e.slot, if is_raw_view { e.bias() } else { 0 }));
+            }
+        }
+        self.promoted_table_view(
+            list, host, heap, heap_key, staged_here, compute, table_slot, entry, encoded_shape, kind, in_bundle, pre_read,
+            looked, seen_synced, steady_out,
+        )
+    }
+
+    /// The slot the list showed for `r` before, if it still does and shows
+    /// `base_shape`.
+    #[inline(always)]
+    fn promoted_repeat(
+        &mut self,
+        list: &HostList,
+        r: &crate::descriptor::Record,
+        region: (u32, u32),
+        base_shape: u8,
+        kind: ResourceType,
+        synced: bool,
+    ) -> Option<StagedMemoEntry> {
+        let (e, _) = self.staged_memo.repeat(r, region, &mut self.seen, true, Some(base_shape), |seen, n, texture| {
+            if synced { seen.ready_synced(n, kind, texture) } else { seen.ready(list, n, kind, texture) }
+        })?;
+        #[cfg(feature = "diagnostics")]
+        self.repeat_checked(list, r, !e.texture());
+        Some(e)
+    }
+
+    /// [`Self::promoted_table_view_slot`] for all it does not answer.
+    /// `looked`: the list's last answer for the record was looked at.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn promoted_table_view(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        heap_key: usize,
+        staged_here: Option<(u32, u32)>,
+        compute: bool,
+        table_slot: u8,
+        entry: u32,
+        encoded_shape: u8,
+        kind: ResourceType,
+        in_bundle: bool,
+        pre_read: Option<ResolvedInput>,
+        looked: bool,
+        seen_synced: &mut bool,
+        steady_out: &mut bool,
+    ) -> Option<(u32, u32)> {
+        use crate::descriptor::stage;
         let uav = kind == ResourceType::Uav;
         let is_raw_view = (encoded_shape & 0x3F) == 11;
         let is_raw_srv = is_raw_view && !uav;
         let is_raw_uav = is_raw_view && uav;
-        // What the slot must show: the DXIL shape, of an unordered access
-        // view for a UAV.
-        let base_shape = if uav {
-            (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE
-        } else {
-            encoded_shape & 0x7F
-        };
+        let base_shape = promoted_shape(encoded_shape, uav);
         let input = if let Some(input) = pre_read {
             input
         } else {
@@ -13468,19 +13538,9 @@ impl State {
         let adapt = |actual| matches!((base_shape, actual), (7, 2) | (0x47, 0x42)) && array_views;
         let synced = *seen_synced;
         if let Some(region) = staged_here
-            && let Some((e, _)) = self.staged_memo.repeat(
-                &r, region, &mut self.seen, true, Some(base_shape),
-                |seen, n, texture| {
-                    if synced {
-                        seen.ready_synced(n, kind, texture)
-                    } else {
-                        seen.ready(list, n, kind, texture)
-                    }
-                },
-            )
+            && !looked
+            && let Some(e) = self.promoted_repeat(list, &r, region, base_shape, kind, synced)
         {
-            #[cfg(feature = "diagnostics")]
-            self.repeat_checked(list, &r, !e.texture());
             if uav {
                 *steady_out = false;
             }
