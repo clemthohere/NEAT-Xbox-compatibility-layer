@@ -554,12 +554,16 @@ impl Ahead {
             AheadWork::Detached { to, head, counts, tail } => (to, head, counts, tail),
             AheadWork::Translating(mut translation, _untaken) => {
                 // The path of a submission without the switch, on this thread.
+                let held = !lock(&queue(this).held).is_empty();
                 let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
                 let mut prefix = |ready: &[This]| call.send_prefix(ready);
                 let send: Option<&mut dyn FnMut(&[This])> =
                     if ThinBatch::prefix_enabled() { Some(&mut prefix) } else { None };
                 let lists = translation.finish(send);
-                crate::tickpace::trace_translated();
+                crate::tickpace::trace_translated(|| {
+                    let cut = lists.iter().position(|&l| crate::list::cut_list(l));
+                    [i64::from(queue(this).kind), i64::from(held), cut.map_or(-1, |at| at as i64)]
+                });
                 submit_now(this, host, &lists, call.sent);
                 // `translation` kept the lists of ours until they were taken,
                 // and their recordings its own: no other submission placed

@@ -248,8 +248,10 @@ struct Sums {
     sent: Vec<[i64; 3]>,
     /// Every submission of the title's that [`crate::submitahead`] ran: its
     /// lists, when it was given, when it was begun, when its lists were
-    /// translated (0: they were already) and when it was through.
-    batches: Vec<[i64; 5]>,
+    /// translated (0: they were already) and when it was through; then its
+    /// queue's kind, whether that held anything as it was begun, and the first
+    /// list cut at a memory wait.
+    batches: Vec<[i64; 8]>,
 }
 
 /// The hand-over under way.
@@ -310,8 +312,9 @@ struct State {
     /// Submissions the card has not run yet, for [`trace`]: the frame, and
     /// when it came.
     line: VecDeque<(u64, i64)>,
-    /// When the lists of the batch being submitted were translated.
-    translated: i64,
+    /// When the lists of the batch being submitted were translated, and the
+    /// last three of [`Sums::batches`].
+    translated: (i64, [i64; 3]),
     sums: Sums,
 }
 
@@ -337,7 +340,7 @@ impl State {
             blocked: 0,
             blocked_until: 0,
             line: VecDeque::new(),
-            translated: 0,
+            translated: (0, [-1; 3]),
             sums: Sums {
                 frames: 0,
                 waited: 0,
@@ -605,11 +608,12 @@ pub(crate) fn trace_ran() {
 }
 
 /// The lists of the submission being run on the submit thread are translated,
-/// for [`trace`].
-pub(crate) fn trace_translated() {
+/// for [`trace`]. `of`: the last three of [`Sums::batches`].
+pub(crate) fn trace_translated(of: impl FnOnce() -> [i64; 3]) {
     if trace() {
+        let of = of();
         let mut s = state();
-        s.translated = s.at(Instant::now());
+        s.translated = (s.at(Instant::now()), of);
     }
 }
 
@@ -618,7 +622,8 @@ pub(crate) fn trace_translated() {
 pub(crate) fn trace_batch(lists: usize, given: Instant, began: Instant) {
     if trace() {
         let mut s = state();
-        let batch = [lists as i64, s.at(given), s.at(began), std::mem::take(&mut s.translated), s.at(Instant::now())];
+        let (translated, [kind, held, cut]) = std::mem::replace(&mut s.translated, (0, [-1; 3]));
+        let batch = [lists as i64, s.at(given), s.at(began), translated, s.at(Instant::now()), kind, held, cut];
         if s.sums.batches.len() < 1_500 {
             s.sums.batches.push(batch);
         }
@@ -756,7 +761,7 @@ pub(crate) fn line() {
         tracing::info!("hand-overs, us waited, update stood, render stood: {each:?}");
         tracing::info!("frames, us: number, tick, update stood, left, room, card stood, forecast, render began: {:?}", sums.known);
         tracing::info!("submissions, us: frame, sent, run by the card: {:?}", sums.sent);
-        tracing::info!("batches, us: lists, given, begun, translated, through: {:?}", sums.batches);
+        tracing::info!("batches, us: lists, given, begun, translated, through, queue kind, held, cut: {:?}", sums.batches);
     }
 }
 
