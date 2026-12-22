@@ -246,6 +246,10 @@ struct Sums {
     each: Vec<HandOver>,
     known: Vec<[i64; 8]>,
     sent: Vec<[i64; 3]>,
+    /// Every submission of the title's that [`crate::submitahead`] ran: its
+    /// lists, when it was given, when it was begun, when its lists were
+    /// translated (0: they were already) and when it was through.
+    batches: Vec<[i64; 5]>,
 }
 
 /// The hand-over under way.
@@ -306,6 +310,8 @@ struct State {
     /// Submissions the card has not run yet, for [`trace`]: the frame, and
     /// when it came.
     line: VecDeque<(u64, i64)>,
+    /// When the lists of the batch being submitted were translated.
+    translated: i64,
     sums: Sums,
 }
 
@@ -331,6 +337,7 @@ impl State {
             blocked: 0,
             blocked_until: 0,
             line: VecDeque::new(),
+            translated: 0,
             sums: Sums {
                 frames: 0,
                 waited: 0,
@@ -344,6 +351,7 @@ impl State {
                 each: Vec::new(),
                 known: Vec::new(),
                 sent: Vec::new(),
+                batches: Vec::new(),
             },
         }
     }
@@ -596,6 +604,27 @@ pub(crate) fn trace_ran() {
     }
 }
 
+/// The lists of the submission being run on the submit thread are translated,
+/// for [`trace`].
+pub(crate) fn trace_translated() {
+    if trace() {
+        let mut s = state();
+        s.translated = s.at(Instant::now());
+    }
+}
+
+/// The submit thread is through with a submission of `lists` lists `given`
+/// to it then and begun at `began`, for [`trace`].
+pub(crate) fn trace_batch(lists: usize, given: Instant, began: Instant) {
+    if trace() {
+        let mut s = state();
+        let batch = [lists as i64, s.at(given), s.at(began), std::mem::take(&mut s.translated), s.at(Instant::now())];
+        if s.sums.batches.len() < 1_500 {
+            s.sums.batches.push(batch);
+        }
+    }
+}
+
 /// The calling thread has stood for the card since `from`, with a frame of
 /// the title's waiting behind it.
 pub(crate) fn card_waited(from: Instant) {
@@ -727,6 +756,7 @@ pub(crate) fn line() {
         tracing::info!("hand-overs, us waited, update stood, render stood: {each:?}");
         tracing::info!("frames, us: number, tick, update stood, left, room, card stood, forecast, render began: {:?}", sums.known);
         tracing::info!("submissions, us: frame, sent, run by the card: {:?}", sums.sent);
+        tracing::info!("batches, us: lists, given, begun, translated, through: {:?}", sums.batches);
     }
 }
 

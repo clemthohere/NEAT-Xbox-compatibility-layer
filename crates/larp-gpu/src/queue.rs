@@ -559,6 +559,7 @@ impl Ahead {
                 let send: Option<&mut dyn FnMut(&[This])> =
                     if ThinBatch::prefix_enabled() { Some(&mut prefix) } else { None };
                 let lists = translation.finish(send);
+                crate::tickpace::trace_translated();
                 submit_now(this, host, &lists, call.sent);
                 // `translation` kept the lists of ours until they were taken,
                 // and their recordings its own: no other submission placed

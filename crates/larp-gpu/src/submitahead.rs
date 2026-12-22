@@ -296,12 +296,16 @@ fn worker() {
         }
         let began = Instant::now();
         let _asked = crate::cardzones::Asked::at(at);
+        let lists = if let Work::Lists(ahead) = &work { ahead.lists() } else { 0 };
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
             std::process::abort();
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
+        if lists != 0 {
+            crate::tickpace::trace_batch(lists, at, began);
+        }
         {
             let mut line = lock();
             line.done += 1;
