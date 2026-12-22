@@ -3005,6 +3005,7 @@ impl ClockState {
                 None => crate::tickpace::card_queued(),
             };
             self.line.push_back((mark.clone(), std::time::Instant::now(), queued));
+            crate::tickpace::trace_sent();
         }
         self.sent[queue] = mark;
         if idle.is_some() {
@@ -3061,6 +3062,7 @@ impl ClockState {
     /// behind it begins.
     fn began(&mut self) {
         self.line.pop_front();
+        crate::tickpace::trace_ran();
         if let Some((_, sent, Some(queued))) = self.line.front() {
             crate::tickpace::card_had(*queued, sent.elapsed());
         }

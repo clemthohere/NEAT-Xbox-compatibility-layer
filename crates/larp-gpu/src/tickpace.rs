@@ -62,9 +62,11 @@ const MOST_US: i64 = 50_000;
 /// was never presented.
 const MOST_AHEAD: usize = 3;
 /// Frames the card's time for one is averaged over.
-const AVERAGED: usize = 8;
-/// Forecasts it goes by how far off they were.
-const FORECASTS: usize = 24;
+const AVERAGED: usize = 24;
+/// Forecasts it goes by how far off they were: at most, and before it goes
+/// by them.
+const FORECASTS: usize = 96;
+const FORECASTS_LEAST: usize = 24;
 /// How long the card may stand in a frame, on average, for the input to be
 /// younger: a little over one percent of a frame.
 const CARD_STANDS_US: i64 = 400;
@@ -170,20 +172,28 @@ impl Card {
         let stood: i64 = self.known.iter().skip(1).map(|k| k.stood).sum();
         let frames = last.number.checked_sub(first.number).filter(|&n| n != 0)?;
         let ahead = number.checked_sub(last.number)?;
-        Some(last.due + (last.due - first.due - stood) * ahead as i64 / frames as i64)
+        let each = (last.due - first.due - stood) / frames as i64;
+        // Half of what a frame was off its place is its threads' alone (a long
+        // tick) and gone with the next, half the card's and stays.
+        let mut before = first.number;
+        let place = self.known.iter().skip(1).fold(first.due, |place, k| {
+            let place = place + each * (k.number - std::mem::replace(&mut before, k.number)) as i64 + k.stood;
+            place + (k.due - place) / 2
+        });
+        Some(place + each * ahead as i64)
     }
 
     /// How long before their forecasts ticks are let go, once enough of them
     /// are known: the least with which the card would have stood no longer
     /// than [`CARD_STANDS_US`] a frame.
     fn sooner(&self) -> Option<i64> {
-        if self.off.len() < FORECASTS {
+        if self.off.len() < FORECASTS_LEAST {
             return None;
         }
         // By how much each was too late, the worst first.
         let mut late: Vec<_> = self.off.iter().map(|off| (-off).max(0)).collect();
         late.sort_unstable_by(|a, b| b.cmp(a));
-        let mut over = -CARD_STANDS_US * FORECASTS as i64;
+        let mut over = -card_stands() * late.len() as i64;
         for (n, &l) in (1..).zip(&late) {
             // With this one and those before it still too late.
             over += l;
@@ -194,6 +204,18 @@ impl Card {
         }
         Some(0)
     }
+}
+
+/// `LARP_REFLEX_STANDS_US`: [`CARD_STANDS_US`], to measure with.
+fn card_stands() -> i64 {
+    static US: OnceLock<i64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("LARP_REFLEX_STANDS_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|us| (0..=20_000).contains(us))
+            .unwrap_or(CARD_STANDS_US)
+    })
 }
 
 /// What the log's line sums, since the last one.
@@ -214,9 +236,12 @@ struct Sums {
     starved: u32,
     /// Every hand-over, and every frame the card was looked at for: its
     /// number, when its tick began, what the update thread stood, `left`,
-    /// `room`, what the card stood and the forecast. For [`trace`].
+    /// `room`, what the card stood, the forecast and when the render thread
+    /// began it. And every submission the card has run: its frame, when it
+    /// came and when the card had run it. For [`trace`].
     each: Vec<HandOver>,
-    known: Vec<[i64; 7]>,
+    known: Vec<[i64; 8]>,
+    sent: Vec<[i64; 3]>,
 }
 
 /// The hand-over under way.
@@ -241,6 +266,8 @@ struct Frame {
     forecast: Option<i64>,
     /// The update thread stood for the render thread at its hand-over.
     update_stood: i64,
+    /// When the render thread began it.
+    rendered: i64,
     /// [`State::blocked`] at the hand-over.
     blocked: i64,
     /// The least the card still had to run as one of its submissions came;
@@ -272,6 +299,9 @@ struct State {
     /// threads, and until when that is counted.
     blocked: i64,
     blocked_until: i64,
+    /// Submissions the card has not run yet, for [`trace`]: the frame, and
+    /// when it came.
+    line: VecDeque<(u64, i64)>,
     sums: Sums,
 }
 
@@ -296,6 +326,7 @@ impl State {
             number: 0,
             blocked: 0,
             blocked_until: 0,
+            line: VecDeque::new(),
             sums: Sums {
                 frames: 0,
                 waited: 0,
@@ -308,6 +339,7 @@ impl State {
                 starved: 0,
                 each: Vec::new(),
                 known: Vec::new(),
+                sent: Vec::new(),
             },
         }
     }
@@ -372,6 +404,7 @@ impl State {
             began: self.under.began,
             forecast: self.under.forecast,
             update_stood,
+            rendered: 0,
             blocked: self.blocked,
             left: None,
             room: MOST_US,
@@ -424,7 +457,7 @@ impl State {
                 self.sums.card_left += left;
                 if trace() {
                     let (number, forecast) = (f.number as i64, f.forecast.unwrap_or(0));
-                    self.sums.known.push([number, f.began, f.update_stood, left, f.room, f.stood, forecast]);
+                    self.sums.known.push([number, f.began, f.update_stood, left, f.room, f.stood, forecast, f.rendered]);
                 }
                 let due = f.began + f.update_stood + f.room;
                 self.card.know(Known { number: f.number, due, stood: f.stood }, f.forecast);
@@ -536,6 +569,29 @@ pub(crate) fn card_had(queued: Queued, left: Duration) {
     state().card_had(queued.frame, us(left), queued.blocked, 1);
 }
 
+/// The graphics queue got something to run, for [`trace`].
+pub(crate) fn trace_sent() {
+    if trace() {
+        let mut s = state();
+        let at = s.at(Instant::now());
+        let frame = s.submitted().map_or(0, |f| f.number);
+        s.line.push_back((frame, at));
+    }
+}
+
+/// The card has run the oldest of them, for [`trace`].
+pub(crate) fn trace_ran() {
+    if trace() {
+        let mut s = state();
+        let at = s.at(Instant::now());
+        if let Some((frame, sent)) = s.line.pop_front()
+            && s.sums.sent.len() < 1_500
+        {
+            s.sums.sent.push([frame as i64, sent, at]);
+        }
+    }
+}
+
 /// The calling thread has stood for the card since `from`, with a frame of
 /// the title's waiting behind it.
 pub(crate) fn card_waited(from: Instant) {
@@ -627,7 +683,15 @@ pub fn awaiting<R>(wait: impl FnOnce() -> R) -> R {
     let r = wait();
     let stood = us(before.elapsed());
     let card = follows_card();
-    state().render_begins(stood, card);
+    let mut s = state();
+    s.render_begins(stood, card);
+    if trace() {
+        let now = s.at(Instant::now());
+        if let Some(f) = s.frames.back_mut() {
+            f.rendered = now;
+        }
+    }
+    drop(s);
     r
 }
 
@@ -657,7 +721,8 @@ pub(crate) fn line() {
     if trace() {
         let each: Vec<_> = sums.each.iter().map(|h| [h.waited, h.update_stood, h.render_stood]).collect();
         tracing::info!("hand-overs, us waited, update stood, render stood: {each:?}");
-        tracing::info!("frames, us: number, tick, update stood, left, room, card stood, forecast: {:?}", sums.known);
+        tracing::info!("frames, us: number, tick, update stood, left, room, card stood, forecast, render began: {:?}", sums.known);
+        tracing::info!("submissions, us: frame, sent, run by the card: {:?}", sums.sent);
     }
 }
 
