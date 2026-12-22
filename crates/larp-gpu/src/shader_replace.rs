@@ -397,6 +397,27 @@ const LEGACY_TILE_DXIL: &[(usize, &str)] = &[
     (113_784, "c1c10edf3a19db0a4be9cf2f7dbe5873ebda73615196d6825b6da6119ecbef5d"), // nvidia-od/191ecaed66eea3b1
     (12_584, "3a6e1934f002089ab1c246c7460138757cd4c3989649a34a595bba84046d8eed"), // b8f3f7979d6bbc50 (larp-60fps)
     (12_540, "2327e32c3b4c18f732164daf305e0bdccce16985ef313505f31c81bcde8b61b5"), // heap-2097152/b8f3f7979d6bbc50 (LarpCity 1.3.1)
+    // NEAT's own pack from before the merge of rc.3: the same programs built here, and the raw sun traces.
+    (300_020, "06df7840cc16b8bd420f6ba20f9bdf6a059d7a8aa88f6b90ac96d5e583b1020f"), // 1250dc0656b3c091
+    (40_456, "e1724a8e302f6e1b3618b43a1de88edd12669b8d38fc834af857f4a3c806464a"), // 17829ac71aab4e8d
+    (40_636, "feee6119d6f2688e289b7fab8381c9a20771d7b8655d5d2f02fcb320d558def1"), // 191ecaed66eea3b1
+    (289_836, "b13d7719e76b06e41f751282e9760619dfb6d2f1d00dae6a2f65c86de36d310a"), // 221925bf9ed4e06e
+    (206_220, "19a903f0588d127ab71b1123d1b0317357bc3e9965fed2d49efa2ce299ec7537"), // 22f3f0f74693bff9
+    (200_448, "e41a565015c4572248780d6d8451a38ef036bfef5fbfc1635bbb396df0fa7ed9"), // 534b3645dd344ab2
+    (261_736, "ce2146daaf1ca624dd90bc2e3586feab67cd7b5a393291ec3cc221b836c4a69f"), // 693d1d787d4a22eb
+    (350_640, "eb9d35186201754a0065272a3dcaaf76e139f135621295573dd0d3ca43bdd1b0"), // 7ec122fc9eedf367
+    (219_156, "1dab01c7184bcf58f541fdc1e6b3d57a63632edef631a8970745b5f8532a4d57"), // 813783478ebb80e6
+    (30_472, "c0b8ef158ebc2c822e08d0148188bccb47d6a80a6f557e115048ffefced5cc29"), // a1b20bc47e3c9597
+    (243_596, "b1f7cbe9ab22c757eada7e74dea6c37f2b8a79972642f5e89acf76b2f5583918"), // a41f0b553a07e79d
+    (42_268, "5ce82066c5908aba7b6e53a6a975379917351e768bd90ec8ce43e396447d9963"), // afeea48bbb9913ad
+    (12_556, "0427e60951efe0e894b73951a73060ebc0a2eeaaf6a0b652aa2bfb2a2eadabce"), // b8f3f7979d6bbc50
+    (31_552, "22d898ad8372fbfe99a3bb65dc0ea65639cbb1f1da2741d3177c902beca68d2d"), // e8c962358d862e3f
+    (279_560, "285d9a2b3752533a50e25adf0f1fc1bd8dd751d2cc67b186464bea7b8f5ccda2"), // fb515ca95d694c18
+    (345_932, "a013e9aacaf2fefeefba5976ee210657cb049ab5feb4bfd9eeef175ed8cd75ce"), // ffd9788ba9fec033
+    (113_784, "97f95df74717c5bb029a958da4959f30828c2feb126e62bf0e4af5b85d6c1a5d"), // nvidia-od/191ecaed66eea3b1
+    (23_480, "b64cf3267655f49f8480536bfa721f57f9b6f99b982b2423cfbea7df9d0c8d08"), // raw/693d1d787d4a22eb
+    (23_824, "9500c0f1c41cdcc999be696a1563f6ee12d0641cd1293e7696110dbc268e8c0f"), // raw/7ec122fc9eedf367
+    (23_424, "5bdcfba4c4f8442d576eda84a5c065b43eaa4fcc5bbf1a31bfb022bd309c63dd"), // raw/ffd9788ba9fec033
 ];
 
 fn legacy_tile_dxil(bytes: &[u8]) -> bool {
@@ -705,9 +726,9 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     if !legacy.is_empty() {
         return Err(format!(
             "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. \
-             This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
-             shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together \
-             from the same complete VODKA release. Folder {}. Affected files: {}",
+             This neat.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
+             shadow striping and broken lighting. Restore neat.exe and shader-replace/ together \
+             from the same complete NEAT release. Folder {}. Affected files: {}",
             dir.display(), legacy.join(", ")
         ));
     }
@@ -923,6 +944,9 @@ fn raw_versions(
             .map(|hash| {
                 let path = folder.join(format!("{hash}.compute.dxil"));
                 let (key, file) = load_file(&path, bundled).map_err(|e| format!("{}: {e}", path.display()))?;
+                if legacy_tile_dxil(&file.bytes) {
+                    return Err(format!("{}: from before the 9-bit lighting tiles", path.display()));
+                }
                 if !files.contains_key(&key) {
                     return Err(format!(
                         "no usable {hash}.compute.dxil in {} for {} to take the place of",
@@ -1913,7 +1937,7 @@ mod tests {
         for bundled in [true, false] {
             let error = super::read(&dir, bundled).err().expect("legacy pack accepted");
             assert!(error.contains(&dir.display().to_string()));
-            assert!(error.contains("8-bit") && error.contains("9-bit") && error.contains("vodka.exe"));
+            assert!(error.contains("8-bit") && error.contains("9-bit") && error.contains("neat.exe"));
             assert!(error.contains("b8f3f7979d6bbc50.compute.dxil"));
             assert!(error.contains(super::SHADOW_OD_PATH));
             assert_eq!(error.matches(".compute.dxil").count(), 17, "{error}");
