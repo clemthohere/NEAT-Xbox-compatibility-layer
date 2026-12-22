@@ -21706,14 +21706,16 @@ mod picks_tests {
         }
         let slots: Vec<u32> = (0..SLOTS as u32).collect();
         let [one, several] = [(); 2].map(|()| crate::descriptor::test_view_heap_at(records.as_ptr() as u64, SLOTS as u32));
+        // The host heaps are made here, not in the first round's times.
+        let hosts = [&one, &several].map(|heap| heap.host().unwrap());
         let mut read = 0;
         // Made on the first round, found made on the second.
         for round in 0..2 {
             let started = std::time::Instant::now();
-            let want: Vec<_> = slots.chunks(LOOK_RUN).flat_map(|run| look_at(&one, one.host().unwrap(), run)).collect();
+            let want: Vec<_> = slots.chunks(LOOK_RUN).flat_map(|run| look_at(&one, hosts[0], run)).collect();
             let alone = started.elapsed();
             let started = std::time::Instant::now();
-            let found = look_wide(&several, several.host().unwrap(), &slots);
+            let found = look_wide(&several, hosts[1], &slots);
             println!("round {round}: {SLOTS} looks, one thread {alone:?}, several {:?}", started.elapsed());
             assert!(found.iter().zip(slots.chunks(LOOK_RUN)).all(|(looks, run)| looks.len() == run.len()));
             assert_eq!(found.iter().flatten().count(), SLOTS);
