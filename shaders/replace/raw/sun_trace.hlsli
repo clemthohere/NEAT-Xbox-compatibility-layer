@@ -106,8 +106,9 @@ void sun_block_of(SunView v, uint group, uint lane)
     // The tile, from the list the dispatch walks: its corner and its flags.
     RWBuffer<float4> list = ResourceDescriptorHeap[v.list_slot];
     uint entry = WaveReadLaneFirst(asuint(list[min(v.list_base + (group >> 2u), 134217727u)].x));
-    uint flags = (entry >> 16u) & 65535u;
-    uint2 block = (uint2(entry & 255u, (entry >> 8u) & 255u) << 4u) + (uint2(group << 3u, group << 2u) & 8u);
+    // Widened tile word (x on bits 0-8, y on 9-16, flags 1-15, bit 0 put back), as every program of the list has it.
+    uint flags = ((entry >> 16u) & 65535u) | 1u;
+    uint2 block = (uint2(entry & 511u, (entry >> 9u) & 255u) << 4u) + (uint2(group << 3u, group << 2u) & 8u);
 
     uint2 pair = block + uint2(lane & 7u, ((lane >> 3u) & 3u) << 1u);
     bool inside = (v.size.x > float(pair.x)) && (v.size.y > float(pair.y));
