@@ -574,7 +574,7 @@ mod tests {
     fn the_words_are_the_usual_ones() {
         let w = set(&PROFILES[1], ALL, PROBES | REFLECTIONS, true);
         assert_eq!((w[0], w[1], w[6], w[7]), (6, 1, 15 | 50 << 8 | 3 << 16 | 50 << 26, 1));
-        assert_eq!(w[14], 1 | 2 << 6 | 0x200 | 0x2000 | 0x4000 | 2 << 16 | 100 << 24);
+        assert_eq!(w[14], 1 | MISTY | 2 << 6 | 0x200 | 0x2000 | 0x4000 | 2 << 16 | 100 << 24);
         assert_eq!(w[15], 1 | 768 << 8 | 75 << 20);
         assert_eq!(set(&PROFILES[0], ALL, 0, false)[14] & HALF, HALF);
         assert_eq!(w[3] & 1023, 55);

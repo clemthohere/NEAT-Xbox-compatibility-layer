@@ -285,11 +285,10 @@ void starts(uint3 id : SV_DispatchThreadID)
     uint index = id.y * gFull.x + id.x, kept = world.Load(OFF_SUN + index * 4u);
     Outer o;
     if (unpackOuter(kept, o) && beamsAsked()) return;
-    uint2 g = world.Load2(OFF_FG + index * 16u);
-    float z = asfloat(g.x);
+    float z = asfloat(world.Load(OFF_FG + index * 16u));
     if (!(z > 0.0 && z < farFade)) return;
     float3 p = viewRay(id.xy) * z;
-    o = outside(p, plane(int2(id.xy), p, z, unpackNormal(g.y)), -normalize(p), z);
+    o = outside(p, -normalize(p), z);
     world.Store(OFF_SUN + index * 4u, (kept & 65535u) | packOuter(o));
 }
 groupshared uint gsWant, gsFrom, gsAsked;

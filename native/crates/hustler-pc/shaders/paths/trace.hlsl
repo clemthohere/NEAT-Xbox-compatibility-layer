@@ -1115,43 +1115,9 @@ float castBy()
 // be outside, whether it belongs to somebody, and whether the rays' scene has
 // this surface at all: they start right on it then, and what touches the
 // ground is dark where it does.
-struct Outer { float before; bool person, found, front; };
-#define OUTER_FAR 0.499 // what "packOuter" has room for
-// Between the eye and what the picture shows there is nothing. A sheet that the
-// rays' scene has there with its face to the surface, and as it lies, is not
-// real: the back of a simplified wall, that came to lie before the wall as it is
-// drawn. From behind it all would be black. The rays start before the sheet
-// then, straight out from the surface.
-#define PHANTOM 0.4
-void beforeAll(inout Outer o, float3 p, float3 n, float3 back, float z)
-{
-    if (o.person || z > 150.0) return;
-    float begin = o.before + 0.004 + 0.0004 * z;
-    float3 from = p + back * begin, t, k;
-    Hit h = intersect(from, back, 0.0, min(PHANTOM / max(dot(n, back), 0.02), 4.0));
-    if (!h.kind || !h.shaped || dot(n, h.normal) > -0.6) return;
-    uint4 head = recordWord4(h.record, 0);
-    uint family = head.x & 7u;
-    // People and leaves are never where they are drawn; those are no walls.
-    if (family == 1u || family == 3u || cutOut(head.x, h.record)) return;
-    float steep = -dot(back, h.normal), gap = (begin + h.t) * steep;
-    if (gap > PHANTOM || steep < 0.01) return;
-    // It is broad: right beside it goes on. The edge of a post that is a
-    // little thicker for the rays than drawn does not, and keeps its shade.
-    frame(back, t, k);
-    uint u = hash32(asuint(p.x) ^ hash32(asuint(p.y) ^ hash32(asuint(p.z) + gTick * 0x9e3779b9u)));
-    float a = 6.2831853 * float(u >> 8) / 16777216.0;
-    float3 aside = (t * cos(a) + k * sin(a)) * ((0.06 + 0.002 * z) * max(steep, 0.2));
-    float where = h.t - dot(aside, h.normal) / dot(back, h.normal);
-    if (where <= 0.0) aside = -aside, where = 2.0 * h.t - where;
-    Hit next = intersect(from + aside, back, 0.0, where + 0.1 / steep);
-    if (!next.kind || abs(next.t - where) * steep > 0.03) return;
-    o.before = min(gap, OUTER_FAR);
-    o.found = false;
-    o.front = true;
-}
+struct Outer { float before; bool person, found; };
 // "things": what counts.
-Outer outsideNear(float3 p, float3 back, float z, uint things = LIGHT_SEES)
+Outer outside(float3 p, float3 back, float z, uint things = LIGHT_SEES)
 {
     Outer o = (Outer)0;
     if (!second || z > 40.0) return o;
@@ -1161,12 +1127,6 @@ Outer outsideNear(float3 p, float3 back, float z, uint things = LIGHT_SEES)
     float before = r - t;
     o.found = o.person || abs(before) < 0.03 + 0.0015 * z;
     if (o.found) o.before = max(before, 0.0);
-    return o;
-}
-Outer outside(float3 p, float3 n, float3 back, float z)
-{
-    Outer o = outsideNear(p, back, z);
-    beforeAll(o, p, n, back, z);
     return o;
 }
 // Whether a way that starts right behind a surface lies inside of something
@@ -1201,7 +1161,6 @@ bool buried(float3 o, float3 d, float tmin, float tmax, bool met)
 float3 startOf(Outer o, float3 p, float3 n, float3 back, float z)
 {
     // (Normal maps lean: a little more than the way straight out.)
-    if (o.front) return p + n * (1.2 * o.before + 0.006 + 0.001 * z);
     return o.found && !o.person ? p + n * (0.003 + 0.0006 * z) + back * (o.before + 0.002 + 0.0004 * z)
                                 : p + n * (0.008 + 0.0014 * z) + back * (o.before + 0.006 + 0.0012 * z);
 }
@@ -1228,11 +1187,11 @@ float building(float3 o, float3 d, float tmin, float tmax)
 // What "outside" found is kept beside the sun, for the passes after it.
 uint packOuter(Outer o)
 {
-    return 0x80000000u | (o.person || o.front ? 0x40000000u : 0u) | (o.found ? 0x20000000u : 0u) | min(uint(o.before * 16384.0), 8191u) << 16;
+    return 0x80000000u | (o.person ? 0x40000000u : 0u) | (o.found ? 0x20000000u : 0u) | min(uint(o.before * 16384.0), 8191u) << 16;
 }
 bool unpackOuter(uint v, out Outer o)
 {
-    o.before = float((v >> 16) & 8191u) / 16384.0; o.found = (v & 0x20000000u) != 0u; o.person = (v & 0x40000000u) != 0u && o.found; o.front = (v & 0x40000000u) != 0u && !o.found;
+    o.before = float((v >> 16) & 8191u) / 16384.0; o.found = (v & 0x20000000u) != 0u; o.person = (v & 0x40000000u) != 0u;
     return (v & 0x80000000u) != 0u;
 }
 // Bit 0 the sun, 1 to 3 what is in its way ("castBy"), 8 to 15 the title's own
@@ -1264,7 +1223,7 @@ void sunStarts(uint3 id : SV_DispatchThreadID)
     if (!(z > 0.0) || z > sunReach) return;
     sunsRecords();
     float3 p = sunRay(id.xy) * z;
-    world.Store(OFF_SUN + (id.y * gSize.x + id.x) * 4u, packOuter(outside(p, sunNormal(id.xy), -normalize(p), z)));
+    world.Store(OFF_SUN + (id.y * gSize.x + id.x) * 4u, packOuter(outside(p, -normalize(p), z)));
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -1297,7 +1256,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
         // where things near are as finely made as they are drawn. (It holds none: the title's sun has
         // no rays, and what it drew instead says all of near things.)
         gSunRays = true;
-        if (second && !place.front) place = outsideNear(p, back, z, 0xE5u);
+        if (second) place = outside(p, back, z, 0xE5u);
         float3 o = startOf(place, p, n, back, z);
         float2 u = evenly(id.xy, gTick, uint2(0x9e3779b9u, 0x7f4a7c15u));
         float3 side = normalize(cross(abs(s.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), s)), up = cross(s, side);
@@ -1408,16 +1367,7 @@ void notes()
     dump.Store4(2176u, world.Load4(OFF_CACHE));
     // What the air takes on a level way over 128 m and 1024 m.
     dump.Store4(2192u, uint4(world.Load(OFF_AIR), world.Load2(airAt(1u, 8u)), 0u));
-    // And before how many of 1024 pixels a sheet lies that is not real ("beforeAll").
-    uint2 full = world.Load2(16);
-    uint sheets = 0u, all_ = min(full.x * full.y, PIXELS), seed = world.Load(0);
-    [loop] for (uint s = 0; s < 1024u && all_ != 0u; s++)
-    {
-        seed = hash32(seed + 0x9e3779b9u);
-        Outer o;
-        if (unpackOuter(world.Load(OFF_SUN + (seed % all_) * 4u), o) && o.front) sheets++;
-    }
-    dump.Store4(2208u, uint4(world.Load2(airAt(1u, 14u)), sheets, 0u));
+    dump.Store4(2208u, uint4(world.Load2(airAt(1u, 14u)), 0u, 0u));
     // Told once: the next ones may be of another place.
     [loop] for (uint k = 0; k < 217u; k++) dump.Store4(4096u + k * 16u, world.Load4(OFF_PANES + k * 16u));
     [loop] for (uint m = 0; m < 8u; m++) { world.Store(OFF_PANES + m * 256u, 0u); world.Store(OFF_STRANGE + m * 32u, 0u); }
