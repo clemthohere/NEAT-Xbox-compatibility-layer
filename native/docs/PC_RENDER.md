@@ -717,12 +717,14 @@ It needs the program's own Direct3D (`HUSTLER_D3D12`, [Checks](PC_SYSTEM.md#chec
 
 ### Leaves in mirrors
 
-The title saves twice where a ray of its reflections meets leaves. It counts the holes the ray goes through (none for some pixels, one for others, a few
+The title saves where a ray of its reflections meets leaves. It counts the holes the ray goes through (none for some pixels, one for others, a few
 for the best, by a word of the pass before and by its constants) and takes the next leaf whole. And it reads the leaves' pictures at a level that fits a
-ray as wide as one of its constants says, for every size of the screen. So trees in a window are ragged clumps, while solid things beside them have clean
-edges. Here the six programs that trace the reflections go through 24 holes, and while Ray Reconstruction makes the picture a ray is no wider at a leaf than
-a pixel of the finished picture (`shaders/replace/mirror_leaves.hlsli`). Two words of ours say so, in the place of two of the engine's that the programs do
-not read (`mirror_leaves.rs`). `LARP_MIRROR_LEAVES=0`: as the title has it.
+ray as wide as one of its constants says, for every size of the screen: trees in a mirror are ragged clumps, while solid things beside them have clean
+edges. In glass it saves more: one hole is all a ray gets, so what stands behind the first leaf is a whole card with straight edges, and each picture is read at
+its fourth level. Here the six programs that trace the reflections go through 24 holes, for solid things, water and glass alike, and take a leaf from its
+material's own least alpha on. While Ray Reconstruction makes the picture a ray is no wider at a leaf than a pixel of the finished picture
+(`shaders/replace/mirror_leaves.hlsli`). Two words of ours say so, in the place of two of the engine's that the programs do not read (`mirror_leaves.rs`).
+`LARP_MIRROR_LEAVES=0`: as the title has it.
 
 ### Shadows for Ray Reconstruction
 

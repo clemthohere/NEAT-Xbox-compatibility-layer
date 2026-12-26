@@ -501,7 +501,7 @@ void comp_main()
             float _1050 = _1047 * clamp(_1048, 0.0f, 1.0f);
             float _1051 = _1050 + _1045;
             // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
-            mirror_leaves_ray(_65_m0[0u].xy, _173, _832);
+            mirror_leaves_ray(_65_m0[0u].xy, _832);
             uint _1053 = mirror_leaves_holes(uint(ceil(_1051)));
             uint _1088;
             if (!mirror_leaves_on && ((1u == (1u & (_444 >> 27u))) ? (!(0u != _1053)) : true))
@@ -513,7 +513,7 @@ void comp_main()
                 uint _1062 = asuint(asfloat(table_lists.Load<uint>((_749 >> 2u) * 4 + 0)));
                 bool _1064 = (_1062 >> 31u) != 0u;
                 uint _1068 = min((_1064 ? 606783u : _1062), 999999u);
-                _1088 = ((((1u << ((_173 & 31u) & 31u)) & asuint(asfloat(uint3(_766, _766, heap_ByteAddressBuffer(_1068).Load<uint>(((min(((_1064 ? (_1062 << 4u) : 0u) + 608u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z)) & 2147483647u) != 0u) ? 4294967295u : 0u;
+                _1088 = (((mirror_leaves_kinds(1u << ((_173 & 31u) & 31u)) & asuint(asfloat(uint3(_766, _766, heap_ByteAddressBuffer(_1068).Load<uint>(((min(((_1064 ? (_1062 << 4u) : 0u) + 608u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z)) & 2147483647u) != 0u) ? 4294967295u : 0u;
             }
             uint _1154;
             if (_175)
@@ -1492,7 +1492,7 @@ void comp_main()
                                                         float _10779 = float(int((_10753 + 1u) >> _10774));
                                                         float _10781 = float(int((((_10708 << 16u) >> 16u) + 1u) >> _10774));
                                                         uint _10786 = asuint(_10781) | asuint(_10779);
-                                                        float _10792 = 7.0f + log2(_10777);
+                                                        float _10792 = 7.0f + log2(mirror_leaves_width(_9409, _10777));
                                                         float _10797 = ((asuint(_10792) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _10792);
                                                         uint _10798 = asuint(_10797);
                                                         float _10799 = (-1.0f) + log2(((_10786 & 2147483647u) == 0u) ? asfloat(_10786) : min(_10781, _10779));
@@ -1500,8 +1500,8 @@ void comp_main()
                                                         float _10805 = ((asuint(_10800) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _10800);
                                                         uint _10808 = _10798 | asuint(_10805);
                                                         bool _10818 = _9412 && (_9413 && (_9415 && (_9882 && (_9883 && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(_10049).Load<uint>((min(((_10046 < _10045) ? _10032 : _10046), 2147483584u) >> 2u) * 4 + 0)))))))));
-                                                        bool _10840 = _9412 && (_9413 && (_9415 && (_9882 && (_9883 && (0.100000001490116119384765625f <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10704 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_10697, _10699), asfloat(_10818 ? 1077936128u : asuint(((_10808 & 2147483647u) == 0u) ? asfloat(_10808) : min(_10797, _10805)))).w)))));
-                                                        _10843 = _10840 ? _8428 : ((_10818 ? _1053 : 1u) + _8428);
+                                                        bool _10840 = _9412 && (_9413 && (_9415 && (_9882 && (_9883 && (mirror_leaves_least(0.100000001490116119384765625f, asfloat(heap_ByteAddressBuffer(_10049).Load<uint>((min((((_10046 < _10045) ? _10032 : _10046) + 84u), 2147483584u) >> 2u) * 4 + 0))) <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10704 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_10697, _10699), asfloat((_10818 && !mirror_leaves_on) ? 1077936128u : asuint(((_10808 & 2147483647u) == 0u) ? asfloat(_10808) : min(_10797, _10805)))).w)))));
+                                                        _10843 = _10840 ? _8428 : (((_10818 && !mirror_leaves_on) ? _1053 : 1u) + _8428);
                                                         _10844 = uint(_10840);
                                                         _10845 = _10798;
                                                     }
