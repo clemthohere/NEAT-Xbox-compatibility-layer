@@ -112,6 +112,7 @@ mod tickpace;
 mod tokens;
 mod trial;
 mod turns;
+mod written;
 pub(crate) mod views;
 #[cfg(test)]
 pub(crate) mod testgpu;
@@ -119,6 +120,7 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 
 pub(crate) use files::Landing;
+pub(crate) use layouts::{wait, wait_by};
 pub use driver_profile::{Room, room_for};
 pub use prepare::{compile_everything, only_compiles};
 pub use start::{Places, install};

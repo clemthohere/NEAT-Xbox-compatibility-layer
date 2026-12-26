@@ -1,4 +1,4 @@
-//! Ways to spread the engine's threads over the processor, told apart in one run.
+//! Ways to spread the engine's threads over the processor, and the like, told apart in one run.
 //!
 //! `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>/...` lets the ways take turns of so many seconds (10), again and again, from so many seconds (0)
 //! after the world was first drawn. A way is `usual`, or some of these with commas between them:
@@ -7,6 +7,8 @@
 //! * `chips=one`: all of the game's threads on the first of the processor's chips. The cores of a chip share a cache; what lies in the other chip's
 //!   takes four times as long to come. `chips=two`: the update thread and the workers on the first, and all others (the ones that record, what gives
 //!   the lists to the card, the driver's) on the second. `chips=swapped`: the other way round. On a processor of one chip these are `usual`.
+//! * `barriers=draws`, `dispatches` or `every`: each of these waits on the card for everything before it, to see what waiting costs
+//!   ([`crate::render::wait_by`]).
 //!
 //! With one way there are no turns: the whole run is so. What the frames of each took is in the log; the first second of a turn doesn't count.
 //!
@@ -39,10 +41,12 @@ struct Way {
     name: String,
     workers: [u32; 2],
     chips: Chips,
+    /// Whether the card's draws, and its dispatches, wait for all before them.
+    waits: [bool; 2],
 }
 
 fn way(text: &str) -> Option<Way> {
-    let mut way = Way { name: text.trim().to_string(), workers: WORKERS_USUAL, chips: Chips::Any };
+    let mut way = Way { name: text.trim().to_string(), workers: WORKERS_USUAL, chips: Chips::Any, waits: [false; 2] };
     for part in text.split(',').map(str::trim) {
         match part.split_once('=') {
             None if part == "usual" => {}
@@ -50,6 +54,7 @@ fn way(text: &str) -> Option<Way> {
             Some(("chips", "one")) => way.chips = Chips::One,
             Some(("chips", "two")) => way.chips = Chips::Two,
             Some(("chips", "swapped")) => way.chips = Chips::Swapped,
+            Some(("barriers", what)) => way.waits = crate::render::wait_by(what)?,
             _ => return None,
         }
     }
@@ -79,6 +84,36 @@ struct State {
     /// Since when the one that is on is on; before the first, since when the world is drawn.
     since: Mutex<Option<Instant>>,
     frames: [Frames; MOST],
+    /// How busy the card was in each, asked once a second.
+    card: Mutex<Card>,
+}
+
+#[derive(Default)]
+struct Card {
+    asked: Option<Instant>,
+    /// Percents, added up, and how many.
+    busy: [(f64, u32); MOST],
+}
+
+impl Card {
+    /// (What the driver says is of the last second: it is asked when all of that was in this way.)
+    fn ask(&mut self, way: usize) {
+        if self.asked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.asked = Some(Instant::now());
+        if let Some(busy) = crate::render::card_busy() {
+            self.busy[way].0 += f64::from(busy);
+            self.busy[way].1 += 1;
+        }
+    }
+
+    fn line(&self, way: usize) -> String {
+        match self.busy[way] {
+            (_, 0) => String::new(),
+            (sum, asked) => format!("; the card busy for {:.1} % of the time", sum / f64::from(asked)),
+        }
+    }
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -131,6 +166,7 @@ impl State {
         // SAFETY: this process, and as many numbers as it says (none: anywhere again).
         unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), if count == 0 { std::ptr::null() } else { others.as_ptr() }, count) };
         super::jobs::have_workers(self.ways[way].workers);
+        crate::render::wait(self.ways[way].waits);
         let change = NOW.load(Relaxed) / MOST as u32 + 1;
         NOW.store(change * MOST as u32 + way as u32, Relaxed);
     }
@@ -164,6 +200,9 @@ pub(crate) fn frame(took: Duration) {
     let way = now as usize % MOST;
     if begun.elapsed() >= SETTLES {
         state.frames[way].one(took);
+        if begun.elapsed() >= 2 * SETTLES {
+            state.card.lock().unwrap_or_else(PoisonError::into_inner).ask(way);
+        }
     }
     if state.ways.len() > 1 && begun.elapsed() >= state.turn {
         state.begin((way + 1) % state.ways.len());
@@ -174,7 +213,9 @@ pub(crate) fn frame(took: Duration) {
 /// What the frames of each took, for the log.
 pub(crate) fn lines() -> Vec<String> {
     let Some(state) = STATE.get() else { return Vec::new() };
-    state.ways.iter().zip(&state.frames).filter(|(_, frames)| frames.count() > 0).map(|(way, frames)| format!("threads: {}: {}", way.name, frames.line())).collect()
+    let card = state.card.lock().unwrap_or_else(PoisonError::into_inner);
+    let ways = state.ways.iter().zip(&state.frames).enumerate().filter(|(_, (_, frames))| frames.count() > 0);
+    ways.map(|(n, (way, frames))| format!("threads: {}: {}{}", way.name, frames.line(), card.line(n))).collect()
 }
 
 /// The most workers any of the ways has (none: no way was asked for).
@@ -187,12 +228,12 @@ pub(super) fn most_workers() -> Option<[u32; 2]> {
 pub(super) fn install() {
     let Ok(text) = std::env::var("LARP_PC_TURNS") else { return };
     let Some(([turn, after], ways)) = asked(&text) else {
-        tracing::warn!("the engine: LARP_PC_TURNS={text} says nothing: [seconds[+after]:]way/way, up to {MOST}, each `usual` or of workers=AxB and chips=one|two|swapped");
+        tracing::warn!("the engine: LARP_PC_TURNS={text} says nothing: [seconds[+after]:]way/way, up to {MOST}, each `usual` or of workers=AxB, chips=one|two|swapped and barriers=draws|dispatches|every");
         return;
     };
     let chips = chips();
     tracing::info!("the engine: its threads go by {ways:?}, {} s each; the processor has {} chips of {:?} threads", turn.as_secs(), chips.len(), chips.iter().map(Vec::len).collect::<Vec<_>>());
-    let _ = STATE.set(State { turn, after, ways, chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] });
+    let _ = STATE.set(State { turn, after, ways, chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST], card: Mutex::default() });
 }
 
 #[cfg(test)]
@@ -201,18 +242,19 @@ mod tests {
 
     #[test]
     fn what_can_be_asked() {
-        let of = |name: &str, workers, chips| Way { name: name.into(), workers, chips };
+        let of = |name: &str, workers, chips| Way { name: name.into(), workers, chips, waits: [false; 2] };
         assert_eq!(asked("usual"), Some(([10, 0].map(Duration::from_secs), vec![of("usual", [8, 5], Chips::Any)])));
         let (times, ways) = asked("8+60:usual/workers=8x8/chips=two, workers=8x7").unwrap();
         assert_eq!((times.map(|t| t.as_secs()), ways), ([8, 60], vec![of("usual", [8, 5], Chips::Any), of("workers=8x8", [8, 8], Chips::Any), of("chips=two, workers=8x7", [8, 7], Chips::Two)]));
-        for not in ["", "chips=three", "workers=9x5", "0:usual", "x:usual", "8+:usual", "usual//usual", "usual/usual/usual/usual/usual/usual/usual/usual/usual"] {
+        assert_eq!(asked("barriers=dispatches/barriers=every").map(|(_, ways)| ways.iter().map(|w| w.waits).collect::<Vec<_>>()), Some(vec![[false, true], [true; 2]]));
+        for not in ["", "barriers=none", "chips=three", "workers=9x5", "0:usual", "x:usual", "8+:usual", "usual//usual", "usual/usual/usual/usual/usual/usual/usual/usual/usual"] {
             assert_eq!(asked(not), None, "{not}");
         }
     }
 
     #[test]
     fn each_goes_to_its_chip() {
-        let state = |chips| State { turn: TURN_ONE, after: TURN_ONE, ways: Vec::new(), chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] };
+        let state = |chips| State { turn: TURN_ONE, after: TURN_ONE, ways: Vec::new(), chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST], card: Mutex::default() };
         const TURN_ONE: Duration = Duration::from_secs(1);
         let two = state(vec![vec![1, 2], vec![3, 4]]);
         assert_eq!([Chips::Any, Chips::One, Chips::Two, Chips::Swapped].map(|c| two.places(c).map(<[u32]>::to_vec)),

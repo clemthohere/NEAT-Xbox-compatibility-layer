@@ -313,12 +313,21 @@ pub(crate) struct Tracker {
     pub(crate) told: String,
 }
 
-/// `LARP_PC_RENDER_BARRIERS=draws`, `dispatches` or `every`: each of these waits for everything before it. (To measure what a wait costs the card in
-/// a frame of the game: more of them than the engine asks for are never wrong, only slower.)
+/// Which of our calls wait for everything before them: draws, dispatches. (To measure what a wait costs the card in a frame of the game: more of them
+/// than the engine asks for are never wrong, only slower.)
+static WAITS: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
 fn waits(compute: bool) -> bool {
-    static WAITS: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
-    let of = |v: &str| [matches!(v, "every" | "draws"), matches!(v, "every" | "dispatches")];
-    WAITS.get_or_init(|| std::env::var("LARP_PC_RENDER_BARRIERS").map_or([false; 2], |v| of(v.trim())))[usize::from(compute)]
+    WAITS[usize::from(compute)].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What waits from now on: `usual`, `draws`, `dispatches` or `every`. `None`: it is none of these.
+pub(crate) fn wait_by(what: &str) -> Option<[bool; 2]> {
+    Some([matches!(what, "every" | "draws"), matches!(what, "every" | "dispatches")]).filter(|by| by.contains(&true) || what == "usual")
+}
+
+pub(crate) fn wait(by: [bool; 2]) {
+    WAITS.iter().zip(by).for_each(|(waits, by)| waits.store(by, std::sync::atomic::Ordering::Relaxed));
 }
 
 impl Tracker {

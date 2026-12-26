@@ -11,6 +11,7 @@ mod layouts;
 mod memory;
 mod movies;
 mod network;
+pub mod own_heap;
 pub(crate) mod pieces;
 pub mod program;
 mod reads;

@@ -184,7 +184,8 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
-        // (With `LARP_PC_RENDER_TAPE=2` every list of these tests goes over a tape. A test that began them for itself keeps what it asked for.)
+        // (With `LARP_PC_RENDER_TAPE=2` every list of these tests goes over a tape.)
+        // (A test may have begun them itself, for every list.)
         if !tape::on() {
             tape::start().expect("the players");
         }

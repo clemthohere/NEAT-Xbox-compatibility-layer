@@ -1,0 +1,19 @@
+# Path tracing, run 2, with LARP_PATH_SORT=0: the same street and minute as run 1, without the card's sorting of rays.
+# TO BE MEASURED: the 35 seconds before each shot.
+go street -652.87 -182.82 2.39 -
+clock 12:00
+weather sunny
+empty on
+player hide
+set path_tracing normal
+wait 60
+ready 60
+freeze on
+wait 12
+wait 35         # measured: normal
+shot day-normal-unsorted
+set path_tracing high
+wait 12
+wait 35         # measured: high
+shot day-high-unsorted
+wait 3

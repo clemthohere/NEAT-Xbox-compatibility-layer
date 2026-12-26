@@ -1311,7 +1311,7 @@ impl State {
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
         }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::ray_scene::line()].into_iter().flatten().chain(crate::engine::jobs::lines()).chain(crate::engine::turns::lines()) {
+        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::ray_scene::line()].into_iter().flatten().chain(crate::engine::jobs::lines()).chain(crate::engine::turns::lines()).chain(crate::system::own_heap::lines()) {
             tracing::info!("{line}");
         }
         if let Some(clock) = clock::running() {
@@ -1526,6 +1526,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         larp_loader::call_site(base + place::DESCRIBE_DRAW_CALLED, &place::DESCRIBE_DRAW_CALL, draw_described as *const () as usize)
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
+        super::written::install(base)?;
         on256::install(base)?;
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
