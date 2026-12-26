@@ -170,7 +170,7 @@ float3 watery(Pixel s, float3 light)
         if (lum(sun) > 0.02 * lum(light) && lum(sun) > 1e-4 * top)
         {
             gRays++;
-            if (clear(s.p + s.n * (0.01 + 0.001 * s.z), l, sunReach))
+            if (sunny(s.p + s.n * (0.01 + 0.001 * s.z), l))
                 light += bounded(sun * cloudAt(s.p + gCam.position - asfloat(world.Load3(80))), 4.0 * top);
         }
     }
@@ -252,7 +252,7 @@ float drowned(Pixel s, inout float open_)
     float r = 0.02 * sqrt(u.x), a = 2.0 * PI * u.y;
     float3 x = normalize(cross(l, abs(l.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0))), y = cross(l, x);
     gRays++;
-    if (!clear(s.p + float3(0.0, 0.0, 0.02 + 0.001 * s.z), normalize(l + (x * cos(a) + y * sin(a)) * r), sunReach)) { open_ = 0.0; return 1.0 - part; }
+    if (!sunny(s.p + float3(0.0, 0.0, 0.02 + 0.001 * s.z), normalize(l + (x * cos(a) + y * sin(a)) * r))) { open_ = 0.0; return 1.0 - part; }
     // The title lights the water as if it were level. A wave's side towards the sun
     // takes in more of its light than the one behind: that shows the ripples where
     // they mirror nothing but sky. (Not foam: it would look dirty.)

@@ -111,7 +111,7 @@ impl Kit {
         let none = Reads::default;
         match self {
             Kit::Records => Reads { words: vec![FIRST], count: 8, numbers: &[(0, 19)], lists: true, ..none() },
-            Kit::SunRecords => Reads { words: vec![FIRST], count: 8, numbers: &[(0, 8)], lists: true, ..none() },
+            Kit::SunRecords => Reads { words: vec![FIRST], count: 8, numbers: &[(0, 1), (0, 8), (0, 21)], lists: true, ..none() },
             Kit::SunInputs => Reads { words: vec![FIRST, SECOND], count: 8, numbers: &[(0, 42), (0, 52), (0, 62), (0, 63), (1, 0), (1, 4)], lists: true, ..none() },
             Kit::NightInputs => Reads { words: vec![FIRST, SECOND], count: 12, numbers: &[(0, 110), (0, 146), (1, 4)], lists: true, ..none() },
             Kit::Materials => Reads { words: vec![FIRST], count: 16, numbers: &[(0, 93)], lists: true, ..none() },

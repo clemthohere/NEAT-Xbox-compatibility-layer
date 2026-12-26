@@ -12,6 +12,8 @@ pub(super) struct Done {
     /// The lamps, the sun and the sky were taken over; the light of the frame was asked for.
     lit: bool,
     gathered: bool,
+    /// What the engine's own rays of the sun read of the materials was taken over.
+    noted: bool,
     /// What the engine's shadows of the sun, its glass and its water read was: ours is laid over theirs.
     sunlit: bool,
     glass: bool,
@@ -53,7 +55,12 @@ impl Recorder {
                 Role::Materials => _ = self.beside_theirs(list, pipe, &world, own, &[(Materials, ONCE)]),
                 Role::Series => _ = self.beside_theirs(list, pipe, &world, own, &[(Series, ONCE)]),
                 Role::SunRecords => _ = self.beside_theirs(list, pipe, &world, own, &[(SunRecords, ONCE)]),
-                Role::SunRays(entry) => self.note_sun_scene(pipe, entry),
+                Role::SunRays(entry) => {
+                    self.note_sun_scene(pipe, entry);
+                    if !std::mem::replace(&mut self.done.noted, true) {
+                        self.beside_theirs(list, pipe, &world, own, &[(SunRecords, ONCE)]);
+                    }
+                }
                 Role::LampShadows => _ = self.beside_theirs(list, pipe, &world, own, &[(NightInputs, ONCE)]),
                 Role::SunFirst if paths::running() => self.done.sunlit = self.beside_theirs(list, pipe, &world, own, &[(SunInputs, ONCE)]),
                 Role::GatherA | Role::GatherB if !std::mem::replace(&mut self.done.gathered, true) => {
