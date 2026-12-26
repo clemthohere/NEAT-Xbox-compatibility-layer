@@ -1183,6 +1183,25 @@ float3 onThisLamp(uint i, float3 p, float2 u)
     float r = min(max(f16tof32(g), LAMP_LEAST), 0.4 * d) * sqrt(type == 2u ? frac(u.x * 97.0) : u.x), phi = 6.28318530718 * u.y;
     return c + t * (r * cos(phi)) + k * (r * sin(phi));
 }
+// What stands between a lamp and what is seen through glass, from either side, for the log: a row for each
+// material ("told.rs", LARP_PATH_TELL). (Where the vehicles' notes lie, that only -DNOTES writes.)
+void betweenNote(float3 o, float3 d, float far, bool free)
+{
+#ifndef NOTES
+    RayDesc r = { o, min(gSkip, 0.5 * far), d, far };
+    QUERY(RAY_FLAG_NONE) q;
+    q.TraceRayInline(scene1, RAY_FLAG_NONE, LIGHT_SEES, r);
+    WALK(q, 48u)
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
+    uint record = ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u, row;
+    uint4 head = recordWord4(record, 0);
+    if (!newRow(OFF_CARS, 64u, 16u, (1u + (head.x >> 22)) | (q.CommittedTriangleFrontFace() ? 0x10000u : 0u) | (free ? 0x20000u : 0u), row)) return;
+    world.Store3(row + 4u, uint3(asuint(q.CommittedRayT()), asuint(far), q.CommittedInstanceID()));
+    world.Store4(row + 16u, head);
+    world.Store4(row + 32u, uint4(recordWord(record, 52), recordWord(record, 64), recordWord(record, 96), q.CommittedPrimitiveIndex()));
+    world.Store3(row + 48u, asuint(o + d * q.CommittedRayT() + gCam.position));
+#endif
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void look(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
@@ -1223,6 +1242,8 @@ void look(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group
     float green = person ? 0.0 : lerp(lerp(gsLeaf[4], gsLeaf[uint(4 + step_.x)], inTile.x),
         lerp(gsLeaf[uint(4 + 3 * step_.y)], gsLeaf[uint(4 + 3 * step_.y + step_.x)], inTile.x), inTile.y);
     float hedged = max(0.004, HEDGE * green);
+    bool tell = second && ((index ^ gTick) & 63u) == 0u && all(world.Load2(OFF_GLASS + 16u) == gFull)
+             && (world.Load(OFF_GLASS + 256u + PIXELS * 4u + index * 8u) & 0xffffffu) != 0u;
     uint open = 0u, rays = 0u;
     [loop] while (todo)
     {
@@ -1250,7 +1271,10 @@ void look(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group
             gSkip = hedged;
         }
         rays++;
-        if (dot(d, gn) > 0.0 && clear(o, d, far)) open |= 1u << k;
+        if (!(dot(d, gn) > 0.0)) continue;
+        bool free = clear(o, d, far);
+        if (free) open |= 1u << k;
+        if (tell && k != 0u) betweenNote(o, d, far, free);
     }
     world.Store(at + 12u, c.w | open << CHOICE_OPEN);
     uint sum = WaveActiveSum(rays), unused;

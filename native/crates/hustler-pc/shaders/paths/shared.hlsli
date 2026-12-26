@@ -251,7 +251,8 @@ float fogSlice(float z) { return float(FOG_Z) * log2(max(z, FOG_NEAR) / FOG_NEAR
 // For the log: 8 sorts of panes that rays went through (key, instance, 28 words
 // of the record, 32 of the constants, the mean of two pictures: 256 bytes each),
 // then 12 vehicles met, whatever their colour (96 bytes each), and 8 materials
-// no rule is known for (32 bytes each).
+// no rule is known for (32 bytes each). Without -DNOTES: what mirrors find on the
+// ground ("groundNote"), and what stands before the lamps ("betweenNote").
 #define OFF_PANES 10432u
 #define OFF_CARS 12480u
 #define OFF_STRANGE 13632u

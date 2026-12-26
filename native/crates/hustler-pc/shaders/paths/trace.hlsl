@@ -426,7 +426,8 @@ static float gSkip = 0.004;
 // for the rays, a little off it. From the trunk they all run into its inside: that
 // does not count. (Not of people, vehicles nor leaves.)
 #define SHELL 0.4
-bool inShell(bool front, float t, uint record) { return !front && t < SHELL && (recordWord(record, 0) & 7u) == 0u; }
+bool fromBehind(bool front, uint record) { return !front && (recordWord(record, 0) & 7u) == 0u; }
+bool inShell(bool front, float t, uint record) { return t < SHELL && fromBehind(front, record); }
 // A simplified tree is there twice: solid, for the light that bounces, and as a card with its picture
 // as the sun sees it, for the sun's rays alone.
 #define SUN_SEES 0xBAu
@@ -449,7 +450,10 @@ bool clear1(uint which, uint sees, float3 o, float3 d, float tmin, float tmax)
     else q.TraceRayInline(scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sees, w);
     WALK_CLEAR(q)
     if (q.CommittedStatus() == COMMITTED_NOTHING) return true;
-    if (!which || !inShell(q.CommittedTriangleFrontFace(), q.CommittedRayT(), ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u)) return false;
+    // Plain things do not count from behind, however far: a pane is one sheet that looks out, and rooms got
+    // none of the street lamps' light through their doors. (The title's own rays to the lamps, and ours for
+    // light that bounces, meet nothing from behind; what has two sides is marked so in the scene.)
+    if (!which || !fromBehind(q.CommittedTriangleFrontFace(), ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u)) return false;
     q.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sees, w);
     WALK_CLEAR(q)
     return q.CommittedStatus() == COMMITTED_NOTHING;
@@ -1384,5 +1388,9 @@ void notes()
     // Told once: the next ones may be of another place.
     [loop] for (uint k = 0; k < 217u; k++) dump.Store4(4096u + k * 16u, world.Load4(OFF_PANES + k * 16u));
     [loop] for (uint m = 0; m < 8u; m++) { world.Store(OFF_PANES + m * 256u, 0u); world.Store(OFF_STRANGE + m * 32u, 0u); }
+#ifdef NOTES
     [loop] for (uint c = 0; c < 12u; c++) world.Store(OFF_CARS + c * 96u, 0u);
+#else
+    [loop] for (uint c = 0; c < 16u; c++) world.Store(OFF_CARS + c * 64u, 0u);
+#endif
 }

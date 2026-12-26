@@ -772,6 +772,9 @@ came from, and a cache of light by place.
 - **The sun behind clouds**: the engine makes a wider disc of it the less of its light they let through, so that thin things cast no shadow any more. Ours takes
   the width from the constants of the engine's own rays (`sunRecords`, `sunDisc`; `sun_wide` in the log, clear and clouded, and `sun_through`). With both
   shades that soft, the engine's shadow counts for what it lets through less than ours does in the pixels around (`sunCompose`), or it would be there twice.
+- **Rooms behind glass**: panes are single sheets that look out, and as solid as walls for the rays. A ray from the room to a street lamp or the sun does not meet
+  them from behind (`fromBehind`), as the engine's own rays to its lamps do not. From outside they stay solid. With `LARP_PATH_TELL=1` the log has a line
+  "between a lamp and what is behind glass" for each material that stands there, whichever way it faces.
 - **What is left out**: the engine's probes, its reflections, its gather of the light and the filter behind it (`LARP_PATH_CUT` takes the sum of 1, 2, 16
   and 4 for these, to compare). The shadow maps stay: the haze reads them, and hair and folds are finer in them than in the structures. The sun's own
   traces run with the engine's filter instead of raw, as ours lays a ray of its own over them.

@@ -170,6 +170,25 @@ fn ground(words: &[u32]) {
             "path tracing: ground in a mirror"
         );
     }
+    // (`betweenNote` of `shaders/paths/stages.hlsl`, at OFF_CARS, 2048 bytes behind those.)
+    for row in words[1536..1536 + 16 * 16].chunks_exact(16).filter(|row| row[0] != 0) {
+        let real = |i: usize| f32::from_bits(row[i]);
+        tracing::info!(
+            material = (row[0] & 0xffff) - 1,
+            from_the_front = row[0] >> 16 & 1,
+            light_goes_through = row[0] >> 17 & 1,
+            after = real(1),
+            of = real(2),
+            instance = format_args!("{:#x}", row[3]),
+            record = format_args!("{:#x?}", [row[4], row[5], row[6], row[7]]),
+            texture = format_args!("{:#x}", row[8]),
+            list = format_args!("{:#x}", row[9]),
+            constants = format_args!("{:#x}", row[10]),
+            triangle = row[11],
+            at = ?[real(12), real(13), real(14)],
+            "path tracing: between a lamp and what is behind glass"
+        );
+    }
 }
 
 /// A number of 16 bits as the programs pack it, none below nothing.
