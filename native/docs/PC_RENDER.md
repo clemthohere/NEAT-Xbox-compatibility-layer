@@ -86,7 +86,9 @@ nothing by it. How long that is, the engine and the card say:
   thread's frame ends in `await_update`. The heaps turn as soon as the render thread has begun the frame before, so a tick can be over nearly a whole
   frame before the render thread takes it. By that time, less what the render thread stood for the tick, it could have begun later.
 * **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
-  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still.
+  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still. Lists on a
+  queue beside the graphics queue are followed too (`queued::sent_beside`): the frame is over with the last of them, and while the graphics queue waits
+  for one of those queues (`queued::waits_for`) the card counts as busy, not as standing for want of work.
 
 From that each frame's tick has a time of the day at which it was due for the render thread, and one for the card. The next tick's are forecast from
 the last twelve, a frame apart, and it is let go so much sooner than them that nobody stands for more than 0.4 ms a frame, going by how far off the
