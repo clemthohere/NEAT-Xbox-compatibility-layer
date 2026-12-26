@@ -5,6 +5,7 @@
 //! each, which came first here, is right too, but the card then stood still between many small dispatches that have nothing to do with each other.
 //! (From Tequila, github.com/recompdev/tequila 7d5d33a6 and its fixes, GPL-3.0; the rules are those of `larp-gpu`'s `barriers.rs`.)
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -164,7 +165,38 @@ impl Wait {
 /// Whether the engine's waits are given on as they are said (`LARP_PC_RENDER_EXACT_WAITS=0`: for each it is waited for everything).
 pub(crate) fn exact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_EXACT_WAITS").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_EXACT_WAITS").map_or(true, |v| v.trim() != "0")) && !is_old(Old::Waits)
+}
+
+/// What can go the old way for a while, to tell in one run what the new one saves (`old=` in `engine/turns.rs`): what `LARP_PC_RENDER_EXACT_WAITS=0`,
+/// `LARP_PC_RENDER_LEAN_LISTS=0` and `LARP_PC_RENDER_HAND_ALL=1` do for the whole run. (Each is asked for anew in front of every command or list, and
+/// either way is right behind the other.)
+#[derive(Clone, Copy)]
+pub(crate) enum Old {
+    Waits = 1,
+    Lists = 2,
+    Depth = 4,
+}
+
+static OLD: AtomicU8 = AtomicU8::new(0);
+
+/// The bits for `old=waits`, `lists`, `depth` or `all`.
+pub(crate) fn old_by(what: &str) -> Option<u8> {
+    Some(match what {
+        "waits" => Old::Waits as u8,
+        "lists" => Old::Lists as u8,
+        "depth" => Old::Depth as u8,
+        "all" => Old::Waits as u8 | Old::Lists as u8 | Old::Depth as u8,
+        _ => return None,
+    })
+}
+
+pub(crate) fn go_old(bits: u8) {
+    OLD.store(bits, Relaxed);
+}
+
+pub(super) fn is_old(what: Old) -> bool {
+    OLD.load(Relaxed) & what as u8 != 0
 }
 
 /// The waits in front of the next command.

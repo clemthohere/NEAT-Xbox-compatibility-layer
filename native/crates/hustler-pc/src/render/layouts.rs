@@ -199,7 +199,7 @@ pub(crate) enum Writes {
 /// `LARP_PC_RENDER_HAND_ALL=1`: every copy is made that the title's barriers alone would ask for.
 pub(crate) fn knows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_HAND_ALL").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_HAND_ALL").is_ok_and(|v| v.trim() == "1")) && !waits::is_old(waits::Old::Depth)
 }
 
 /// The title's programs that are known to do less to a depth texture than its barriers leave open: the entries of their table 1 that show one, and how

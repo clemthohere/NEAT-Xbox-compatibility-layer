@@ -110,7 +110,7 @@ pub(crate) struct Open {
 /// the engine's list. (`LARP_PC_RENDER_LEAN_LISTS=0`: neither.)
 fn lean() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_LEAN_LISTS").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_LEAN_LISTS").as_deref() != Ok("0")) && !waits::is_old(waits::Old::Lists)
 }
 
 /// What the engine says of textures' states and of memory.
