@@ -105,6 +105,13 @@ debug = "line-tables-only"
 # Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
 lto = "fat"
 
+# For tests and for versions whose pictures are looked at: release code without
+# the pass over the whole program, which takes minutes for one changed line.
+# Speeds are measured, and versions given to players built, with release.
+[profile.quick]
+inherits = "release"
+lto = false
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

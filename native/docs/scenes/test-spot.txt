@@ -10,7 +10,7 @@
 #   clock H:MM                  the world clock
 #   weather NAME                a weather by the title's name, like sunny (not am_sunny)
 #   wait SECONDS                nothing for that long
-#   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
+#   ready SECONDS               until the PC renderer has every pipeline it asked for, and path tracing its programs if it is on, at most that long
 #   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
 #   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run; it waits for a save
 #                               the title is writing
@@ -21,6 +21,7 @@
 #   set timecycle ADDRESS VALUE one of the engine's numbers for the light, the sky, the weather and its clouds, by its address in build 1.0.2.1, is
 #                               VALUE from now on, or with xVALUE so many times what the engine has (0xAB49F74 0, 0xAB49F74 x0.3);
 #                               `set timecycle off` ends all of them
+#   set wet 0..1                how wet the ground is and how full its puddles are, at once: rain takes minutes for it. It goes on from there
 #   empty [on|off]              no new pedestrians or traffic. Those who are there stay: put it in front of the first `go`, and the place it goes to
 #                               is empty
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to

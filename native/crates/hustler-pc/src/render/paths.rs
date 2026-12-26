@@ -252,6 +252,13 @@ pub(crate) fn ready() -> bool {
     on() && unready().is_none()
 }
 
+const BEING_MADE: &str = "getting ready, longer the first time";
+
+/// Ours is wanted, and only its programs are missing: that ends by itself.
+pub(crate) fn being_made() -> bool {
+    on() && unready() == Some(BEING_MADE)
+}
+
 /// What keeps ours away for longer than a few frames.
 fn unready() -> Option<&'static str> {
     if let Some(why) = REFUSED.get() {
@@ -263,7 +270,7 @@ fn unready() -> Option<&'static str> {
     } else if picture().is_some_and(|p| Size::for_picture(p).is_none()) {
         Some("the picture is too large: lower the upscaler mode")
     } else if !there().is_some_and(|(world, _)| super::rrdecode::paths_ready(world.size)) {
-        Some("getting ready, longer the first time")
+        Some(BEING_MADE)
     } else {
         None
     }

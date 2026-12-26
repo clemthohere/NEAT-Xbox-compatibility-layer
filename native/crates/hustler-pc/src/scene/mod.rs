@@ -81,6 +81,7 @@ enum Step {
 const MIRRORS: &str = "mirror_levels";
 const MIRROR_TREES: &str = "mirror_trees";
 const TIMECYCLE: &str = "timecycle";
+const WET: &str = "wet";
 
 /// The keys a scene can press, by name.
 const KEYS: [(&str, u8); 12] = [
@@ -313,7 +314,8 @@ enum Doing {
     Next,
     Go(Box<Go>),
     Wait { until_ms: u128 },
-    /// Until the PC renderer has every pipeline it asked for, for [`STILL_MS`] together (`since_ms`), or that long.
+    /// Until the PC renderer has every pipeline it asked for, and path tracing its programs if it is on, for [`STILL_MS`] together (`since_ms`),
+    /// or that long.
     Ready { until_ms: u128, since_ms: Option<u128> },
     Shot { name: String, path: PathBuf, since_ms: u128 },
     /// The picture is there, its contact sheet not yet.
@@ -452,6 +454,7 @@ impl Scene {
                                 MIRRORS => crate::render::mirror_leaves::try_out(&value),
                                 MIRROR_TREES => crate::engine::mirror_trees::try_out(&value),
                                 TIMECYCLE => crate::engine::timecycle::try_out(&value),
+                                WET => crate::engine::wet_ground::try_out(&value),
                                 _ => crate::settings::try_out(&key, &value),
                             };
                             if let Err(why) = tried {
@@ -525,7 +528,7 @@ impl Scene {
                     self.doing = Doing::Next;
                 }
                 Doing::Ready { until_ms, since_ms } => {
-                    let (now, waiting) = ((self.ms)(), crate::render::pipelines_waiting());
+                    let (now, waiting) = ((self.ms)(), crate::render::pipelines_waiting() + u64::from(crate::render::paths::being_made()));
                     let since = if waiting == 0 { *since_ms.get_or_insert(now) } else { now };
                     if waiting != 0 {
                         *since_ms = None;
@@ -1043,6 +1046,7 @@ mod tests {
                     Step::Set(key, value) if key == MIRROR_TREES && value == "default" => None,
                     Step::Set(key, value) if key == MIRROR_TREES => crate::engine::mirror_trees::times(value).err().map(|why| format!("{}: {why}", file.display())),
                     Step::Set(key, value) if key == TIMECYCLE => (!crate::engine::timecycle::can_be(value)).then(|| format!("{}: {value}", file.display())),
+                    Step::Set(key, value) if key == WET => crate::engine::wet_ground::wet(value).is_none().then(|| format!("{}: {value}", file.display())),
                     Step::Set(key, value) => Some(format!("{}: {}", file.display(), crate::settings::named(key, value).err()?)),
                     _ => None,
                 })),

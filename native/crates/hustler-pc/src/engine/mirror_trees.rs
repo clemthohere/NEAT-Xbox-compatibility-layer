@@ -38,8 +38,9 @@ const FAR: usize = 0x58;
 /// More are no such list.
 const MOST: u32 = 1 << 12;
 
-/// So many times as far as in the title.
-const TIMES: f32 = 2.0;
+/// So many times as far as in the title. (In a window of the motel twice left one flat piece of a stand-in; four times and eight had real trees only, and looked
+/// the same. No frame got slower: the card worked 32.0 ms as the title has it, then 30.2, 28.9 and 28.8.)
+const TIMES: f32 = 4.0;
 const FARTHEST: f32 = 16.0;
 
 /// The two numbers the engine's code reads: for a batch, for a tree. 0: they are not in place.
