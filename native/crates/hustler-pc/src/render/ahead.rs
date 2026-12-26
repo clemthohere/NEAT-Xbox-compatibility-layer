@@ -10,13 +10,13 @@ use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Sum;
-use super::pipelines::key;
+use super::pipelines::{Made, Pipelines, key};
 
 const FILE: &str = "drawn.bin";
 /// In front of the file. Behind it each pipeline: the length of the engine's description (u32), whether it was drawn with the quad mask
@@ -58,6 +58,32 @@ pub(super) fn often(names: &[u8], all: &[Pipeline], drawn: &[Wanted]) -> Vec<Wan
 
 /// A pipeline, and whether in the form that leaves out pixels of each four.
 pub(crate) type Wanted = (Pipeline, bool);
+
+/// So many that were wanted before one, and so many that were wanted after it, are made with it when a draw misses it ([`Beside`]).
+pub(crate) const BESIDE: usize = 64;
+
+/// What was drawn with in earlier runs, in the order of its list ([`Drawn::open`], [`often`]): there stands beside each other what came into the
+/// picture together. Not all of that is made ahead, and who then comes into a street, or to a crowd, misses fifty pipelines in one frame. A recorder comes to
+/// them one after the other, and each takes 3 to 4 ms from disk; asked for all at once, the threads that make them share that.
+pub(super) struct Beside {
+    all: Vec<Arc<Made>>,
+    place: HashMap<Name, usize>,
+}
+
+impl Beside {
+    /// (All but their states is made here, so that a recorder has nothing to do but to ask.)
+    pub(super) fn new<'a>(all: impl Iterator<Item = &'a Wanted>, pipelines: &Pipelines) -> Beside {
+        let all: Vec<_> = all.map(|(of, quad)| pipelines.known(of, *quad)).collect();
+        Beside { place: all.iter().enumerate().map(|(i, made)| (made.name(), i)).collect(), all }
+    }
+
+    /// Asks for what stood beside the one a draw misses and is not there. How many those were.
+    pub(super) fn ask(&self, missed: &Made, pipelines: &Pipelines) -> u64 {
+        let Some(&i) = self.place.get(&missed.name()) else { return 0 };
+        let around = &self.all[i.saturating_sub(BESIDE)..(i + BESIDE + 1).min(self.all.len())];
+        around.iter().filter(|made| pipelines.soon(made)).count() as u64
+    }
+}
 
 /// What a pipeline is called: by all its description says.
 pub(super) fn name_of(of: &Pipeline, quad: bool) -> Name {
@@ -234,7 +260,7 @@ pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wante
 mod tests {
     use super::*;
     use crate::render::compiled::tests::folder;
-    use crate::render::pipelines::{KEPT, Pipelines, STAYS};
+    use crate::render::pipelines::{KEPT, STAYS};
     use std::time::{Duration, Instant};
 
     /// A compute pipeline's description, as the engine's are written down; and one of a vertex and a pixel program.
