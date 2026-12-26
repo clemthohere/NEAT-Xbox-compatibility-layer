@@ -22222,7 +22222,8 @@ pub(super) mod int_image_load_tests {
                                 wine: join_edges,
                                 ..Default::default()
                             };
-                            let dxil = with_facts(facts, || emit(limit, true));
+                            #[cfg_attr(not(windows), allow(unused_mut))]
+                            let mut dxil = with_facts(facts, || emit(limit, true));
                             let d = decode(&dxil);
                             assert_eq!(d.returns, 1);
                             let (&guard, on_true, cond, compare) = d.branches.iter().rev().find_map(|(id, _)| {
