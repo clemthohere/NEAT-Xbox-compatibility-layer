@@ -7,11 +7,11 @@
 //! half as wet as it can be looks almost dry. So a quarter of that count is wet here: after 50 seconds, and the puddles after 100. When the rain is
 //! over, the ground stays wet for a while and then dries. Under a roof it is always dry: the programs take away what the rain does not reach.
 //!
-//! The map is one of the pictures that the engine makes anew when their size changes, or path tracing does. It begins dry then and takes 5 seconds
-//! of rain to fill, and nothing fills it after the rain. The leasts are plain numbers and stay, so from the first minute of rain on they hold the
-//! ground as it was.
+//! The map is one of the pictures that the engine makes anew when path tracing or the size of the picture changes. It began dry then: it takes 5
+//! seconds of rain to fill, nothing fills it after the rain or while the world stands still, and the street was dry in between. But the map has the
+//! same size whatever the settings are, so the one that is there stays ([`keeps`]).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::timecycle::TO_THE_COPY;
@@ -93,6 +93,51 @@ pub(super) unsafe fn tell(base: usize) {
     );
 }
 
+/// The engine's function that makes a texture, and its two calls for the map: this frame's and that of the frame before.
+const MAKES: usize = 0x0164_7940;
+const CALLS: [(usize, [u8; 5]); 2] = [(0x01EF_157D, [0xE8, 0xBE, 0x63, 0x75, 0xFF]), (0x01EF_178F, [0xE8, 0xAC, 0x61, 0x75, 0xFF])];
+/// In the engine's object of a texture: the console's texture, and in that: its width, height, depth, kind and format.
+const TEXTURE: usize = 0x08;
+const IS: usize = 0x38;
+
+type Makes = extern "system" fn(u32, usize, usize, *const u64, usize, u64, u64, u64) -> usize;
+static MAKER: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the engine's object at `old` already has a texture as it is wanted.
+///
+/// # Safety
+/// `old` is nothing or an object of a texture, and `wanted` says what one is to be.
+unsafe fn is_there(old: usize, wanted: *const u64) -> bool {
+    // SAFETY: by contract; both are looked at only where they are something.
+    unsafe {
+        let texture = if old == 0 { 0 } else { ((old + TEXTURE) as *const usize).read() };
+        texture != 0 && ((texture + IS) as *const u64).read_unaligned() == wanted.read_unaligned()
+    }
+}
+
+/// In place of the engine's function where it makes the map anew. That would empty the old one and return it, too.
+extern "system" fn keeps(name: u32, names: usize, old: usize, wanted: *const u64, clear: usize, a: u64, flags: u64, b: u64) -> usize {
+    // SAFETY: the engine's own arguments, and its function with them.
+    unsafe {
+        if is_there(old, wanted) {
+            tracing::info!("the engine: the map of what is wet stays, while its pictures are made anew");
+            return old;
+        }
+        std::mem::transmute::<usize, Makes>(MAKER.load(Relaxed))(name, names, old, wanted, clear, a, flags, b)
+    }
+}
+
+/// # Safety
+/// See [`super::install`].
+pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+    MAKER.store(base + MAKES, Relaxed);
+    for (at, is) in CALLS {
+        // SAFETY: by contract; the call is compared with what it should be, and `keeps` has its function's signature.
+        unsafe { larp_loader::call_site(base + at, &is, keeps as *const () as usize) }.map_err(|e| format!("the engine: the map of what is wet at +{at:#x}: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +179,33 @@ mod tests {
         unsafe { raise(base) };
         assert_eq!(LEAST.map(|rva| numbers[at(rva)]), [0.0, 0.25]);
         assert_eq!(SHARES.each_ref().map(|s| f32::from_bits(s.load(Relaxed))), [0.0, 0.5]);
+    }
+
+    #[test]
+    fn the_calls_make_a_texture() {
+        for (at, is) in CALLS {
+            assert!(larp_loader::callhook::is_call_to(&is, at, MAKES));
+        }
+    }
+
+    #[test]
+    fn the_map_stays_if_it_is_as_it_should_be() {
+        extern "system" fn makes(name: u32, names: usize, old: usize, _: *const u64, clear: usize, a: u64, flags: u64, b: u64) -> usize {
+            assert_eq!([u64::from(name), names as u64, clear as u64, a, flags, b], [0, 1, 2, 3, 0x88, 5]);
+            old + 1
+        }
+        MAKER.store(makes as *const () as usize, Relaxed);
+        let mut texture = [0u64; 9];
+        let mut object = [0usize; 4];
+        texture[IS / 8] = 0x0023_0001_0080_0080;
+        let at = &raw mut object as usize;
+        let make = |old: usize, wanted: u64| keeps(0, 1, old, &wanted, 2, 3, 0x88, 5);
+        // There is none, or its object is empty; it is there; it is to be another.
+        assert_eq!(make(0, texture[IS / 8]), 1);
+        assert_eq!(make(at, texture[IS / 8]), at + 1);
+        // SAFETY: the array above.
+        unsafe { ((at + TEXTURE) as *mut usize).write_volatile(texture.as_ptr() as usize) };
+        assert_eq!(make(at, texture[IS / 8]), at);
+        assert_eq!(make(at, 0x0023_0001_0100_0100), at + 1);
     }
 }

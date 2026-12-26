@@ -1211,6 +1211,10 @@ pub(super) fn install(base: usize, weather_hooked: bool) {
     if let Err(e) = unsafe { super::timecycle::install(base) } {
         tracing::warn!("{e}: the sky or the ground in the rain stays as the game has it");
     }
+    // SAFETY: as above.
+    if let Err(e) = unsafe { super::wet_ground::install(base) } {
+        tracing::warn!("{e}: the ground can turn dry where a setting changes");
+    }
     tracing::info!(enabled = asked().unwrap_or(default_on), "the engine: its rain is watched over");
 }
 
