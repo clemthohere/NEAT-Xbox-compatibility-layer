@@ -1571,10 +1571,13 @@ fn run() -> Result<(), String> {
     // The per-program failure lines name one program each; print them grouped by their reason.
     // These are real errors (a program a PC pipeline wants and cannot have): `refused`, as in
     // LarpSandwich_Native 7294279's tally, never the expected-skip wording above.
-    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-    for why in failures.keys() {
-        let reason = why.split_once(": ").map_or(why.as_str(), |(_, rest)| rest);
-        *reasons.entry(reason.to_owned()).or_default() += failures[why];
+    // With the reason, the programs: which they are says whether anybody misses them.
+    let mut reasons: BTreeMap<&str, (usize, Vec<&str>)> = BTreeMap::new();
+    for (why, n) in &failures {
+        let (program, reason) = why.split_once(": ").unwrap_or(("", why));
+        let of = reasons.entry(reason).or_default();
+        of.0 += n;
+        of.1.push(program);
     }
     for text in &infos {
         println!("{text}");
@@ -1587,8 +1590,9 @@ fn run() -> Result<(), String> {
     for note in done.iter().flat_map(|d| &d.notes) {
         println!("by hand      {note}");
     }
-    for (why, n) in reasons.iter().take(20) {
+    for (why, (n, programs)) in reasons.iter().take(20) {
         println!("refused      {n:>6}  {why}");
+        println!("             {}", programs.iter().take(40).copied().collect::<Vec<_>>().join(", "));
     }
     if reasons.len() > 20 {
         println!(

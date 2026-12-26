@@ -3,14 +3,16 @@
 //! The engine makes one window as it starts and asks Windows for its messages once a frame, on the same thread; its own procedure only hands them
 //! on to Windows. So the window is made here, in the way the player wants it, and what comes for it is looked at here first: a wish to close it
 //! ends the game, Alt+Enter changes its way, keys and the mouse are the input side's, and the rest is Windows'.
+//!
+//! On a screen of another shape than the pictures it is as large as their shape has room for, and a black window behind it covers the rest.
 use std::ffi::c_void;
-use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -31,6 +33,10 @@ static WHOLE: AtomicBool = AtomicBool::new(false);
 static SCREEN: Mutex<(isize, [i32; 4])> = Mutex::new((0, [0; 4]));
 /// The size of the pictures it shows: width, height.
 static PICTURE: AtomicU64 = AtomicU64::new(0);
+/// It covers its screen, and leaves room beside the pictures for black.
+static BARS: AtomicBool = AtomicBool::new(false);
+/// The black window behind it, once there is one.
+static BLACK: AtomicIsize = AtomicIsize::new(0);
 /// Where it was as an ordinary window.
 static BEFORE: Mutex<Option<RECT>> = Mutex::new(None);
 
@@ -81,6 +87,8 @@ pub(crate) fn covers(whole: bool) {
 
 /// A message of ours: it is to be as [`covers`] says.
 const COVERS: u32 = WM_APP + 0x850;
+/// A message of ours: its pictures have another shape.
+const FITS: u32 = WM_APP + 0x851;
 
 /// Presses a key and lets it go, the way Windows tells the window of it. (For scenes.)
 pub(crate) fn press(vk: u8) {
@@ -119,6 +127,22 @@ fn place(picture: [i32; 2], work: &RECT, frame: [i32; 2]) -> RECT {
     let inside = within(picture, [room[0] - frame[0], room[1] - frame[1]]);
     let [w, h] = [inside[0] + frame[0], inside[1] + frame[1]];
     let (left, top) = (work.left + (room[0] - w) / 2, work.top + (room[1] - h) / 2);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// Where a window stands on `on`, a screen it covers: as much of it as the pictures' shape has room for, in the middle. Bars of a hundredth of the
+/// screen or less are none: nobody sees pictures stretched by that, and only a window that covers its screen goes there without the desktop's help.
+fn fitted(picture: [i32; 2], on: &RECT) -> RECT {
+    let ([w, h], [across, down]) = (picture.map(i64::from), size(on).map(i64::from));
+    if [w, h, across, down].iter().any(|n| *n <= 0) {
+        return *on;
+    }
+    let made = if w * down > h * across { [across, (h * across + w / 2) / w] } else { [(w * down + h / 2) / h, down] };
+    if (across - made[0]) * 100 <= across && (down - made[1]) * 100 <= down {
+        return *on;
+    }
+    let [w, h] = made.map(|n| n as i32);
+    let (left, top) = (on.left + (across as i32 - w) / 2, on.top + (down as i32 - h) / 2);
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
@@ -164,7 +188,78 @@ fn cover(window: HWND, more: SET_WINDOW_POS_FLAGS) {
     // (Before it moves: that brings messages which ask for it.)
     *lock(&SCREEN) = on;
     let [left, top, right, bottom] = on.1;
-    move_to(window, &RECT { left, top, right, bottom }, more);
+    let all = RECT { left, top, right, bottom };
+    let at = fitted(picture(), &all);
+    BARS.store(size(&at) != size(&all), Release);
+    move_to(window, &at, more);
+    // SAFETY: a plain question.
+    order(window, unsafe { GetForegroundWindow() } == window);
+}
+
+/// Without a move, and without waking anybody.
+const ORDER: SET_WINDOW_POS_FLAGS = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+
+/// Puts the black behind it where it has bars, and takes it away where it has none. Windows keeps the taskbar behind a window only that covers the
+/// whole screen; so as long as somebody plays (`front`), the two lie over everything. On the window's thread.
+fn order(window: HWND, front: bool) {
+    let known = BLACK.load(Acquire) as HWND;
+    let bars = WHOLE.load(Acquire) && BARS.load(Acquire) && !is_small(window);
+    if !bars {
+        if !known.is_null() {
+            // SAFETY: two windows of this thread's.
+            unsafe {
+                ShowWindow(known, SW_HIDE);
+                SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, ORDER);
+            }
+        }
+        return;
+    }
+    let black = if known.is_null() { make_black() } else { known };
+    let [left, top, right, bottom] = lock(&SCREEN).1;
+    // SAFETY: as above. The black first: the later one lies over it.
+    unsafe {
+        let height = if front { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        SetWindowPos(black, height, left, top, right - left, bottom - top, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        SetWindowPos(window, height, 0, 0, 0, 0, ORDER);
+        // (Whoever is in front now stays there.)
+        let other = GetForegroundWindow();
+        if !front && !other.is_null() && other != window && other != black && GetWindowLongPtrA(other, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+            SetWindowPos(window, other, 0, 0, 0, 0, ORDER);
+            SetWindowPos(black, window, 0, 0, 0, 0, ORDER);
+        }
+    }
+}
+
+/// A black window nobody can wake: a click on it goes to the game's. None, if Windows does not make it: the desktop is seen beside the pictures then.
+fn make_black() -> HWND {
+    const CLASS: *const u8 = c"hustler-black".as_ptr().cast();
+    // SAFETY: a class of ours with a procedure of ours, and a window of it on this thread.
+    let black = unsafe {
+        let none = std::ptr::null_mut();
+        let class = WNDCLASSA {
+            lpfnWndProc: Some(black_procedure),
+            hbrBackground: GetStockObject(BLACK_BRUSH),
+            hCursor: LoadCursorW(none, IDC_ARROW),
+            lpszClassName: CLASS,
+            ..std::mem::zeroed()
+        };
+        RegisterClassA(&class);
+        CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLASS, c"".as_ptr().cast(), WS_POPUP, 0, 0, 0, 0, none, none, none, std::ptr::null())
+    };
+    BLACK.store(black as isize, Release);
+    black
+}
+
+unsafe extern "system" fn black_procedure(black: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_MOUSEACTIVATE {
+        if let Some(window) = ours() {
+            // SAFETY: the game's window.
+            unsafe { SetForegroundWindow(window) };
+        }
+        return MA_NOACTIVATE as LRESULT;
+    }
+    // SAFETY: as Windows gave them.
+    unsafe { DefWindowProcA(black, message, wparam, lparam) }
 }
 
 /// (Nothing can be done about where it stands then: Windows brings it back as it was.)
@@ -197,6 +292,7 @@ fn change(window: HWND, whole: bool) {
         // (The screen it was on may have gone since.)
         let before = lock(&BEFORE).take().filter(on_a_screen);
         style(ORDINARY);
+        order(window, true);
         move_to(window, &before.unwrap_or_else(|| ordinary_place(window)), SWP_FRAMECHANGED);
     }
     tracing::info!("window: {}", if whole { "it covers its screen" } else { "an ordinary one" });
@@ -221,7 +317,14 @@ extern "system" fn create(
 ) -> HWND {
     PICTURE.store(u64::from(width as u32) << 32 | u64::from(height as u32), Release);
     let whole = BEGINS_WHOLE.load(Acquire);
-    let at = if whole { screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1 } else { ordinary_place(std::ptr::null_mut()) };
+    let at = if whole {
+        let all = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1;
+        let at = fitted([width, height], &all);
+        BARS.store(size(&at) != size(&all), Release);
+        at
+    } else {
+        ordinary_place(std::ptr::null_mut())
+    };
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
@@ -314,6 +417,12 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         }
         return Some(0);
     }
+    if message == FITS {
+        if WHOLE.load(Acquire) && !is_small(window) {
+            cover(window, SWP_NOACTIVATE);
+        }
+        return Some(0);
+    }
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
     }
@@ -325,6 +434,10 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     }
     let whole = WHOLE.load(Acquire);
     match message {
+        // Somebody turns to it, or to something else; and when it goes to the taskbar or comes back, that is said before it has.
+        WM_ACTIVATE if whole => order(window, wparam & 0xFFFF != WA_INACTIVE as usize),
+        // SAFETY: a plain question.
+        WM_SIZE if whole => order(window, unsafe { GetForegroundWindow() } == window),
         // (All of it is painted anew with every frame.)
         WM_ERASEBKGND => return Some(1),
         WM_DISPLAYCHANGE | WM_DPICHANGED if whole && !is_small(window) => cover(window, SWP_NOACTIVATE),
@@ -365,7 +478,12 @@ pub(crate) fn lives(window: usize) -> bool {
 
 /// It shows pictures of this size from here on.
 pub(crate) fn shows([width, height]: [u32; 2]) {
-    PICTURE.store(u64::from(width) << 32 | u64::from(height), Release);
+    let now = u64::from(width) << 32 | u64::from(height);
+    if PICTURE.swap(now, AcqRel) != now && let Some(window) = ours() {
+        // (Its own thread moves it.)
+        // SAFETY: as in [`covers`].
+        unsafe { PostMessageA(window, FITS, 0, 0) };
+    }
 }
 
 /// Whether pictures of this size are larger than its screen. (Windows then has to make them smaller itself.)
@@ -394,6 +512,23 @@ mod tests {
         assert_eq!(at(place([1280, 720], &rect(0, 0, 2560, 1400), [16, 40])), [632, 320, 1928, 1080]);
         // As large as the screen: smaller, with its shape kept.
         assert_eq!(at(place([2560, 1440], &rect(100, 0, 2660, 1400), [16, 40])), [163, 0, 2596, 1400]);
+    }
+
+    #[test]
+    fn a_window_over_its_screen_keeps_the_shape_of_the_pictures() {
+        let at = |picture, on: RECT| {
+            let r = fitted(picture, &on);
+            [r.left, r.top, r.right, r.bottom]
+        };
+        let wide = [3840, 2160];
+        // Smaller or larger than the screen is all the same.
+        assert_eq!(at(wide, rect(0, 0, 2560, 1600)), [0, 80, 2560, 1520]);
+        assert_eq!(at([1280, 720], rect(-2560, 100, 0, 1700)), [-2560, 180, 0, 1620]);
+        assert_eq!(at(wide, rect(0, 0, 3440, 1440)), [440, 0, 3000, 1440]);
+        assert_eq!(at(wide, rect(0, 0, 2560, 1440)), [0, 0, 2560, 1440]);
+        // Three rows of black are none.
+        assert_eq!(at(wide, rect(0, 0, 1360, 768)), [0, 0, 1360, 768]);
+        assert_eq!(at([0, 0], rect(0, 0, 1360, 768)), [0, 0, 1360, 768]);
     }
 
     #[test]
