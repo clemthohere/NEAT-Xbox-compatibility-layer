@@ -1113,7 +1113,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, false);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1214,7 +1214,7 @@ impl Recorder {
             {
                 super::rrhit::noted(hash, &mut Look { recorder: self, roots }, super::frames::now());
             }
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, true);
             // (The window culling's ordering barriers, #437: behind the
             // barriers above, in front of its dispatch, and behind it below.)
             let window_cull = hash == WINDOW_CULL;
@@ -1325,6 +1325,7 @@ impl Recorder {
             let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
             what.push_str(&format!(" TO [{}]", to.join(" ")));
         }
+        what.push_str(&std::mem::take(&mut self.tracker.told));
         // SAFETY: the caller's.
         unsafe {
             if let (Some((made, quad)), Some(roots)) = (made, pipe.roots(self.ctx)) {
@@ -1417,8 +1418,9 @@ impl Recorder {
     fn note(&mut self, what: impl FnOnce() -> String) {
         if listing::on() {
             let list = self.list();
+            let told = std::mem::take(&mut self.tracker.told);
             // SAFETY: the list that is open.
-            unsafe { listing::say(self.number, self.calls, format!("- {:x} {}", self.ctx, what()), &list, None, None) };
+            unsafe { listing::say(self.number, self.calls, format!("- {:x} {}{told}", self.ctx, what()), &list, None, None) };
             self.calls += 1;
         }
     }
