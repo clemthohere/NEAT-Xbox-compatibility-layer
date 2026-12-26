@@ -225,6 +225,25 @@ pub(crate) fn hindered() -> Option<&'static str> {
     if !on() {
         return None;
     }
+    unready().or_else(|| {
+        if crate::engine::reflections::full() {
+            // (Asked for as soon as the rest is there: [`ready`].)
+            Some("waiting for the engine's reflections to rest")
+        } else if !super::rrhit::taken() {
+            Some("waiting for Ray Reconstruction")
+        } else {
+            None
+        }
+    })
+}
+
+/// Ours is wanted, and nothing that lasts is in its way: the engine's own reflections need not be fine any more. Until then the player has them.
+pub(crate) fn ready() -> bool {
+    on() && unready().is_none()
+}
+
+/// What keeps ours away for longer than a few frames.
+fn unready() -> Option<&'static str> {
     if let Some(why) = REFUSED.get() {
         Some(why)
     } else if !super::dlss::active() {
@@ -235,8 +254,6 @@ pub(crate) fn hindered() -> Option<&'static str> {
         Some("the picture is too large: lower the upscaler mode")
     } else if !there().is_some_and(|(world, _)| super::rrdecode::paths_ready(world.size)) {
         Some("getting ready, longer the first time")
-    } else if !super::rrhit::taken() {
-        Some("waiting for Ray Reconstruction")
     } else {
         None
     }
