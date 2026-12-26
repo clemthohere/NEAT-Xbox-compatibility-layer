@@ -76,6 +76,12 @@ pub fn present(root: &Path) -> bool {
     [TOOL, LIBRARY, PACKER].iter().all(|name| dir.join(name).is_file())
 }
 
+/// What asks NVIDIA's driver to keep enough room for the title's shaders, if the release in `root` has the native program: the tool and what it is told.
+pub fn driver_room(root: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let dir = root.join(FOLDER);
+    present(root).then(|| (dir.join(TOOL), vec!["driver-room".into(), dir.join(PROGRAM).to_string_lossy().into_owned()]))
+}
+
 /// A file of the game as it is now, for a stamp. (Its length and time: reading gigabytes each time would take longer than the start.)
 fn fact(text: &mut String, path: &Path) {
     let is = fs::metadata(path).ok();
@@ -275,9 +281,11 @@ mod tests {
     #[test]
     fn it_is_there_only_with_all_its_tools() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(!present(temp.path()));
+        assert!(!present(temp.path()) && driver_room(temp.path()).is_none());
         installed(temp.path());
         assert!(present(temp.path()));
+        let (tool, args) = driver_room(temp.path()).unwrap();
+        assert!(tool.ends_with("native/hustler.exe") && args[0] == "driver-room" && args[1].ends_with(PROGRAM), "the driver is asked about the program that plays");
         fs::remove_file(temp.path().join(FOLDER).join(LIBRARY)).unwrap();
         assert!(!present(temp.path()));
     }

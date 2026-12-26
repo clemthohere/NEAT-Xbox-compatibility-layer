@@ -84,13 +84,50 @@ fn ps_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// What has NVIDIA's driver keep enough room for the game's shaders: exits with 0 if that is so, 2 if only an administrator may say it, 3 where there is
+/// nothing to say. (The driver knows programs by their files, so it is asked about the one that plays.)
+pub(crate) struct Profile {
+    exe: PathBuf,
+    args: Vec<String>,
+}
+
+impl Profile {
+    pub(crate) fn new(exe: &Path, root: &Path) -> Profile {
+        match native::driver_room(root) {
+            Some((tool, args)) => Profile { exe: tool, args },
+            None => Profile { exe: exe.to_owned(), args: vec!["nvprofile".into()] },
+        }
+    }
+
+    pub(crate) fn command(&self, root: &Path) -> Command {
+        let mut child = command(&self.exe);
+        child.current_dir(root).args(&self.args);
+        child
+    }
+
+    /// To be read along by the launcher.
+    fn shown(&self, root: &Path) -> Command {
+        let mut child = self.command(root);
+        child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        child
+    }
+
+    /// For `Start-Process`, which puts the arguments together as they are.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn script(&self, root: &Path) -> String {
+        let args: Vec<_> = self.args.iter().map(|arg| ps_single_quote(&if arg.contains(' ') { format!("\"{arg}\"") } else { arg.clone() })).collect();
+        format!(
+            "$p = Start-Process -FilePath {} -ArgumentList {} -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            ps_single_quote(&self.exe.to_string_lossy()),
+            args.join(","),
+            ps_single_quote(&root.to_string_lossy()),
+        )
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        ps_single_quote(&exe.to_string_lossy()),
-        ps_single_quote(&root.to_string_lossy()),
-    );
+    let script = Profile::new(exe, root).script(root);
     command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
@@ -125,7 +162,7 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `whiskey.exe` before launching Play; prompts UAC once only when exit code 2
+/// the game's program before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let is_nvidia = crate::hardware::detect()
@@ -134,7 +171,7 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     if !is_nvidia || !exe.is_file() {
         return;
     }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
+    let Ok(status) = Profile::new(exe, root).command(root).status() else {
         return;
     };
     if status.code() == Some(2) {
@@ -918,6 +955,9 @@ impl Runner {
         if kind != Kind::Profile
             && let Some(native) = Native::find(config, root)
         {
+            if kind == Kind::Play {
+                ensure_nvprofile(&config.paths.larp_exe, root, output);
+            }
             return self.run_native(&native, &first, config, output);
         }
         match kind {
@@ -949,7 +989,7 @@ impl Runner {
                     .arg(&config.paths.game_dir);
             }
             Kind::Profile => {
-                first.arg("nvprofile");
+                first = Profile::new(&config.paths.larp_exe, root).shown(root);
             }
         };
         let report = self.execute(first, output)?;
@@ -959,9 +999,7 @@ impl Runner {
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let mut recheck = prepare_command(config, root, kind)?;
-                recheck.arg("nvprofile");
-                return self.execute(recheck, output).map(RunOutcome::Finished);
+                return self.execute(Profile::new(&config.paths.larp_exe, root).shown(root), output).map(RunOutcome::Finished);
             }
         }
         if kind == Kind::Shaders
@@ -1403,6 +1441,15 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_administrator_is_asked_about_the_program_that_plays() {
+        let root = Path::new(r"C:\Games\NEAT O'Neil");
+        let old = Profile { exe: root.join("neat.exe"), args: vec!["nvprofile".into()] };
+        assert!(old.script(root).contains("-ArgumentList 'nvprofile' -WorkingDirectory 'C:\\Games\\NEAT O''Neil'"), "{}", old.script(root));
+        let native = Profile { exe: "hustler.exe".into(), args: vec!["driver-room".into(), r"C:\NEAT O'Neil\larp.exe".into()] };
+        assert!(native.script(root).contains("-ArgumentList 'driver-room','\"C:\\NEAT O''Neil\\larp.exe\"'"), "{}", native.script(root));
+    }
 
     #[test]
     fn removal_reasons_survive_wrapper_exits_and_stale_crash_text() {

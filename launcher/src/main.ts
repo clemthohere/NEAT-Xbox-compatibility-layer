@@ -2664,7 +2664,7 @@ function drawSettingsTabContent(): void {
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
               </div>
-              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>neat nvprofile</code> (may ask for admin rights).</p>
+              <p class="setting-desc">Has the NVIDIA driver keep enough room for the game's shaders. Play checks it too (may ask for admin rights).</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
