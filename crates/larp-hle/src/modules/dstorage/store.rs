@@ -1,5 +1,10 @@
-//! The decoded-result store keeps file-backed BCPack and large plain zlib
-//! results across runs. Set `LARP_DSTORAGE_STORE_ZLIB=0` for BCPack only.
+//! The decoded-result store keeps file-backed BCPack results across runs,
+//! and large plain zlib results too with `LARP_DSTORAGE_STORE_ZLIB=1`. Zlib
+//! is off by default, as in VODKA 0.9.0: its 4 GiB fill within minutes of
+//! driving, then every new read rewrites them. That wore the disk (80 GB in
+//! five days on one PC) and froze the picture for seconds on some, to save
+//! an inflate that costs less than the read of its result. With it off, the
+//! pairs an earlier version left are deleted at startup.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -282,8 +287,26 @@ fn current_store() -> Option<&'static Store> {
 }
 
 fn store_zlib_enabled() -> bool {
+    #[cfg(test)]
+    if tests::STORE_ZLIB.get() {
+        return true;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| store_zlib_asked(std::env::var("LARP_DSTORAGE_STORE_ZLIB").ok().as_deref()))
+}
+
+fn store_zlib_asked(value: Option<&str>) -> bool {
+    super::storage_opt_in(value)
+}
+
+/// The plain zlib budget in bytes, and whether free space may move it. No
+/// budget at all when it is not stored: the loader then deletes old pairs.
+fn zlib_budget(stored: bool, raw: Option<&str>) -> (u64, bool) {
+    if !stored {
+        return (0, false);
+    }
+    let asked = parse_zlib_cap_bytes(raw);
+    (asked.unwrap_or(DEFAULT_ZLIB_CAP_MB << 20), asked.is_none())
 }
 
 fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
@@ -332,9 +355,7 @@ pub(crate) fn open(dir: PathBuf) {
     let mut store = Store::new(&dir, cap.unwrap_or(DEFAULT_CAP_GB << 30));
     store.auto_bcpack_cap = cap.is_none();
     let raw = std::env::var("LARP_DSTORAGE_ZLIB_CAP_MB").ok();
-    let zlib_cap = parse_zlib_cap_bytes(raw.as_deref());
-    store.auto_zlib_cap = zlib_cap.is_none();
-    store.zlib_cap = zlib_cap.unwrap_or(DEFAULT_ZLIB_CAP_MB << 20);
+    (store.zlib_cap, store.auto_zlib_cap) = zlib_budget(store_zlib_enabled(), raw.as_deref());
     // Producers can queue during loading. The writer rechecks the final cap.
     store.effective_zlib_cap.store(store.zlib_cap, Relaxed);
     store.free_floor = retention_floor(std::env::var("LARP_KEEP_MIN_FREE_MB").ok().as_deref(), volume_size(&dir));
@@ -1803,6 +1824,7 @@ mod tests {
 
     thread_local! {
         pub(super) static LOCAL_STORE: std::cell::Cell<Option<&'static Store>> = const { std::cell::Cell::new(None) };
+        pub(super) static STORE_ZLIB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     struct TempDir(PathBuf);
@@ -1958,11 +1980,9 @@ mod tests {
         assert!(wanted(&Request { options: ZLIB | MEMORY_SOURCE, ..req }, file).is_none());
         assert!(wanted(&req, None).is_none());
         assert!(wanted(&Request { options: 2, ..req }, file).is_some());
-        if std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() == Ok("0") {
-            assert!(wanted(&req, file).is_none());
-            LOCAL_STORE.set(None);
-            return;
-        }
+        // Off unless asked for, while BCPack above is always wanted.
+        assert_eq!(wanted(&req, file).is_some(), store_zlib_enabled());
+        STORE_ZLIB.set(true);
         let key = wanted(&req, file).unwrap().key;
         let run = |mut req: Request| {
             let mut out = vec![0xa5; req.destination_size as usize];
@@ -2029,6 +2049,49 @@ mod tests {
         assert!(execute(&req, Some(&Destination::Title), None).is_err());
         assert!(store.queue.lock().unwrap().is_empty());
         LOCAL_STORE.set(None);
+        STORE_ZLIB.set(false);
+    }
+
+    #[test]
+    fn plain_zlib_is_stored_only_when_asked_for() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("bad")] {
+            assert!(!store_zlib_asked(off), "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert!(store_zlib_asked(Some(on)), "{on}");
+        }
+        assert_eq!(zlib_budget(false, None), (0, false));
+        assert_eq!(zlib_budget(false, Some("4096")), (0, false));
+        assert_eq!(zlib_budget(true, None), (DEFAULT_ZLIB_CAP_MB << 20, true));
+        assert_eq!(zlib_budget(true, Some("64")), (64 << 20, false));
+    }
+
+    #[test]
+    fn a_start_without_zlib_deletes_its_old_pairs_and_keeps_bcpack() {
+        let dir = TempDir::new("zlib-off");
+        let file = fake_file("assets.rpf");
+        let payload = vec![7; ZLIB_STORE_MIN_BYTES as usize];
+        let store = Store::new(&dir.0, 16 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        let batch = [zlib_entry(&file, 1, &payload), make_entry(&file, 2, &payload)];
+        append_batch(&store, &mut files, &batch, &mut Vec::new(), &mut Vec::new()).unwrap();
+        // The index holds readers of the pairs too.
+        drop((files, store));
+        let pairs = || {
+            std::fs::read_dir(&dir.0).unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("zlib-"))
+                .count()
+        };
+        assert_eq!(pairs(), 2);
+
+        let (zlib_cap, auto_zlib_cap) = zlib_budget(false, None);
+        let store = Store { zlib_cap, auto_zlib_cap, ..Store::new(&dir.0, 16 << 20) };
+        let files = load(&store, &dir.0).unwrap();
+        assert!(files.segments.is_empty() && files.retries.is_empty());
+        assert_eq!(pairs(), 0);
+        assert!(store.lookup(&batch[0].key).is_none());
+        let kept = Wanted { key: batch[1].key, file: &file };
+        assert_eq!(kept.get_from(&store).unwrap().bytes(), payload);
     }
 
     fn make_entry(file: &FileId, offset: u64, payload: &[u8]) -> Entry {
