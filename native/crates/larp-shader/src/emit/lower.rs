@@ -576,11 +576,15 @@ fn root_overshoot(stage: HwStage, l: &Lowered) -> Option<u32> {
         return None;
     }
     let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    // (Half of a pair whose values go through memory is bound as the usual form is but for that buffer: with
+    // the buffer counted, a program that fills its share would give up bindings the usual form has. The host
+    // finds the room for it.)
+    let titles = |views: &[u8]| -> Vec<u8> { views.iter().copied().filter(|&slot| slot != SLOT_RING).collect() };
     let dwords = super::root_dwords_of(
         user,
         &l.root_cbvs,
-        &l.root_srvs,
-        &l.root_uavs,
+        &titles(&l.root_srvs),
+        &titles(&l.root_uavs),
         super::promoted_tables_of(
             l.promoted_table_srvs.len(),
             l.promoted_bundle,

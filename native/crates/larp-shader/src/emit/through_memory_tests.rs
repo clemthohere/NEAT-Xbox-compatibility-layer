@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{lower, translate, translate_quad_masked, translate_quad_masked_through_memory, translate_through_memory, translated_program, validator, values_handed_on};
+use super::{HostShader, SLOT_RING, lower, translate, translate_quad_masked, translate_quad_masked_through_memory, translate_through_memory, translated_program, validator, values_handed_on};
 use crate::dxbc::{Container, FourCC};
 use crate::native::HwStage;
 
@@ -28,8 +28,23 @@ pub(super) fn containers(data: &[u8]) -> Vec<&[u8]> {
     found
 }
 
+/// What is bound for the half of a pair `half` otherwise than for its program's usual form, but for the memory of the values.
+fn bound_otherwise(usual: &HostShader, half: &HostShader) -> Option<String> {
+    let told = |host: &HostShader| {
+        let mut host = host.clone();
+        host.dxil = Vec::new();
+        host.root_srvs.retain(|&slot| slot != SLOT_RING);
+        host.root_uavs.retain(|&slot| slot != SLOT_RING);
+        format!("{host:#?}")
+    };
+    let (usual, half) = (told(usual), told(half));
+    let line = usual.lines().zip(half.lines()).find(|(a, b)| a != b);
+    line.map(|(a, b)| format!("{} in place of {}", b.trim(), a.trim())).or_else(|| (usual != half).then(|| "longer or shorter".into()))
+}
+
 /// Every mesh and pixel program that translates also does as half of a pair, or says why not; what
-/// comes out passes Microsoft's validator, a pixel program's masked form too, and hands on one value in place of those in memory.
+/// comes out passes Microsoft's validator, a pixel program's masked form too, hands on one value in place of those in memory, and is
+/// bound as the program is without this but for that memory: what draws with the one can draw with the other.
 #[test]
 #[ignore = "needs LARP_TEST_CONTAINERS"]
 fn the_titles_programs_hand_their_values_on_through_memory() {
@@ -57,10 +72,10 @@ fn the_titles_programs_hand_their_values_on_through_memory() {
                     let stage = format!("{:?}", native.stage);
                     let hash = blake3::hash(bytes).to_hex()[..16].to_owned();
                     let count = |what: String| *counts.lock().unwrap().entry((stage.clone(), what)).or_insert(0) += 1;
-                    if translate(bytes).is_err() {
+                    let Ok(usual) = translate(bytes) else {
                         count("does not translate as it is".into());
                         continue;
-                    }
+                    };
                     let shader = match translate_through_memory(bytes) {
                         Ok(shader) => shader,
                         Err(e) => {
@@ -69,6 +84,11 @@ fn the_titles_programs_hand_their_values_on_through_memory() {
                             continue;
                         }
                     };
+                    if let Some(other) = bound_otherwise(&usual, &shader) {
+                        let same: String = other.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+                        count(format!("BOUND OTHERWISE: {same}"));
+                        bad.lock().unwrap().push(format!("{stage} {hash}: bound otherwise: {other}"));
+                    }
                     // (`LARP_TEST_WRITE=<folder>` with `LARP_TEST_HASHES=<hash>,..`: those, for a look)
                     if let (Some(dir), Ok(hashes)) = (std::env::var_os("LARP_TEST_WRITE"), std::env::var("LARP_TEST_HASHES"))
                         && hashes.split(',').any(|h| h == hash)
