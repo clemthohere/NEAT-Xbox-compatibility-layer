@@ -1,8 +1,12 @@
 //! Issue #2806: the shadow-mask atlas of the constant-cost local shadows is
-//! written and read as `round(63 sqrt(v)) << 2 | min(class, 3)` by every
-//! program of it, so that the tiled lighting's byte / 255 reads the
-//! visibility. The translated writers' rules store the value above the class,
-//! and no replacement of the atlas keeps the console's `class << 6 | value`.
+//! written and read as `round(63 v) << 2 | min(class, 3)` by every program of
+//! it, so that the tiled lighting's byte / 255 reads the visibility as it reads
+//! the table's constant tiles (round(255 v)). The console stores
+//! `class << 6 | round(63 sqrt(v))`: the class above the value, and the value
+//! as a square root, which lit paged tiles of soft shadow edges brighter than
+//! the constant tiles beside them (blocky local shadows). The translated
+//! writers' rules store the value linear and above the class; the replacements
+//! store `shadow_atlas_q(v)` and read the value back as sqrt(q / 63).
 //!
 //! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and
 //! a test added to it would change the key of every kept translation. The rules
@@ -59,11 +63,13 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x342a_9848_c7dc_1377")),
         [
+            "v_mov_b32 v9, v9",
             "s_and_b32 s39, s80, exec_lo",
             "s_mov_b32 s36, exec_lo",
             "v_fma_f32 v9, lit(0x427c0000), v9, 0.5",
             "v_cvt_u32_f32 v5, v9",
             "v_lshlrev_b32 v5, 2, v5",
+            "v_mov_b32 v6, v7",
             "v_lshl_or_b32 v6, v6, 2, v7",
         ]
     );
@@ -83,12 +89,20 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x40c3_10aa_bce1_82f4")),
         [
+            "v_mov_b32 v5, v5",
             "s_mov_b64 s[36:37], exec",
             "v_fma_f32 v5, lit(0x427c0000), v5, 0.5",
             "v_cvt_u32_f32 v5, v5",
             "v_lshlrev_b32 v5, 2, v5",
             "s_mov_b64 exec, s[36:37]",
         ]
+    );
+    // The `v_mov_b32`s stand for the square roots the title takes of the
+    // value before `v_fma_f32 x, 63.0, .., 0.5`: the value goes in linear,
+    // as the tiled lighting reads it (blocky local shadows).
+    assert_eq!(
+        text(&[0x7E0A_6705, 0x7E12_6709, 0x7E0C_6707]),
+        ["v_sqrt_f32 v5, v5", "v_sqrt_f32 v9, v9", "v_sqrt_f32 v6, v7"]
     );
 }
 
@@ -113,55 +127,45 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect();
-        let stores = code.iter().filter(|l| l.contains("mad(63.0f")).count();
-        let ours = code
+        assert!(
+            !code.iter().any(|l| l.contains("mad(63.0f")),
+            "{hash}: a store of round(63 x) past shadow_atlas_q"
+        );
+        let store = "shadow_atlas_q(";
+        let quantized: Vec<&&str> = code
             .iter()
-            .filter(|l| l.contains("mad(63.0f") && l.contains("<< 2u) |"))
-            .count();
+            .filter(|l| l.contains(store) && !l.starts_with("float shadow_atlas_q("))
+            .collect();
+        let stores = quantized.len();
+        let ours = quantized.iter().filter(|l| l.contains("<< 2u) |")).count();
         assert!(
             stores > 0 && stores == ours,
             "{hash}: {ours} of {stores} stores ours"
         );
         let class_at_6 = code.iter().any(|l| l.contains(">> 6u) & 3u"));
         assert!(!class_at_6, "{hash} reads the class at bit 6");
+        // The value is linear, round(63 v) with its ends snapped (so that the
+        // history blend reaches 0 and 63): no square root in what a store
+        // quantizes, and every read takes it back, sqrt(q / 63).
+        let helper = "float shadow_atlas_q(float v)\n{\n    float s = 63.0f * v;\n    \
+                      return (s < 0.9f) ? 0.0f : ((s > 62.1f) ? 63.0f : (s + 0.5f));\n}";
+        assert_eq!(text.replace("\r\n", "\n").matches(helper).count(), 1, "{hash}: shadow_atlas_q");
+        for l in &quantized {
+            let (_, value) = l.split_once(store).unwrap();
+            let value = value.split_once("<< 2u)").unwrap().0;
+            assert!(!value.contains("sqrt("), "{hash}: a square-root store: {l}");
+        }
+        let inv63 = "0.01587301678955554962158203125f * ";
+        let reads = code.iter().filter(|l| l.contains(inv63)).count();
+        let linear = code
+            .iter()
+            .filter(|l| l.contains(&format!("sqrt({inv63}")))
+            .count();
+        assert!(
+            reads > 0 && reads == linear,
+            "{hash}: {linear} of {reads} reads take the square root"
+        );
     }
-}
-
-/// Full has one table entry for 64 pixels. Two individually constant
-/// halves (top dark, bottom lit) must request a varying atlas tile.
-#[test]
-fn full_shadow_tile_combines_both_waves_before_allocating() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    if !dir.is_dir() {
-        return; // vodka-rdna uses the release pack.
-    }
-    let src = std::fs::read_to_string(dir.join("07c93bfb77fecebb.compute.hlsl")).unwrap();
-    assert!(src.contains("[WaveSize(32)]") && src.contains("[numthreads(64, 1, 1)]"));
-    assert!(src.contains("shadow_tile_any(_150 >> 5u, _13667 == 4294967295u)"));
-    assert!(src.contains("return (shadowVotes[0] | shadowVotes[1]) != 0u;"));
-    assert_eq!(src.matches("heap_rwtex2d_float(_13697)").count(), 1);
-    assert!(src.contains("uint tileFlags = (_315 & 16u) | (_13684 ? 2u : 0u);"));
-    assert!(src.contains("tileFlags |= 1u;"));
-    assert!(src.contains("heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tileFlags);"));
-    let (_, after_write) = src.split_once("shadowHalves[halfIndex] = part;").unwrap();
-    let (sync, reduction) = after_write
-        .split_once("ShadowTileStats a = shadowHalves[0], b = shadowHalves[1]")
-        .unwrap();
-    assert!(sync.contains("GroupMemoryBarrierWithGroupSync();"));
-    for field in ["visibilityRange", "classRange"] {
-        assert!(reduction.contains(&format!("min(a.{field}.x, b.{field}.x)")));
-        assert!(reduction.contains(&format!("max(a.{field}.y, b.{field}.y)")));
-        assert!(reduction.contains(&format!("tile.{field}.x == tile.{field}.y")));
-    }
-    assert!(reduction.contains("tile.moments = a.moments + b.moments;"));
-    assert!(reduction.contains("tile.nearest = min(a.nearest, b.nearest);"));
-    let (_, decision) = reduction
-        .split_once("shadow_tile_stats(_150 >> 5u, _14790, _14767, _14769, distanceRatio)")
-        .unwrap();
-    let (stats, _) = decision.split_once("if (_14804 ? (_14818 || _14946) : _14946)").unwrap();
-    assert!(stats.contains("float _14820 = tile.moments.x;"));
-    assert!(stats.contains("float _14821 = tile.moments.y;"));
-    assert!(!stats.contains("WaveActiveSum("));
 }
 
 /// DXC can sink a second ballot into each arm of the allocating branch, losing

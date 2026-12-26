@@ -1485,6 +1485,23 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// The folder the replacements were read from.
+pub fn place() -> Option<PathBuf> {
+    matches!(FOLDER.get(), Some(Ok(_))).then(folder)?.ok()
+}
+
+/// The code in `file`, a compiled program named as those of the folder are, that runs with what is bound for the replacement bound as
+/// `host`: an error if it binds more.
+pub fn code_for(file: &Path, host: &HostShader) -> Result<Vec<u8>, String> {
+    let (_, file) = load_file(file, bundled_dir(&folder()?))?;
+    match file.bindings.iter().find(|b| {
+        b.upper < b.lower || b.upper - b.lower >= 256 || (b.lower..=b.upper).any(|r| !declared(host, b, r))
+    }) {
+        Some(b) => Err(format!("{} binds {b}, which is not bound for it", file.path.display())),
+        None => Ok(file.bytes),
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.

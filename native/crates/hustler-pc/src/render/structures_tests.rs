@@ -1,12 +1,12 @@
-//! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and the corners of what was
-//! hit looked up.
+//! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and which way what was hit
+//! faces looked up.
 use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
 use super::super::super::{apart, records};
 use super::*;
 
 const TRACES: u64 = 0x7ace;
 /// A ray for each of eight places along x, two apart. For each: how far away it hit and what (a hundred numbers of instances, geometries and
-/// triangles), and the hit triangle's corners as they are kept in the pool.
+/// triangles), and which way the hit triangle faces, as that is kept in the pool.
 const RAYS: &str = "
     RaytracingAccelerationStructure scene : register(t248, space1);
     RWByteAddressBuffer places : register(u248, space1);
@@ -22,22 +22,19 @@ const RAYS: &str = "
         q.TraceRayInline(scene, 0, 0xff, ray);
         q.Proceed();
         uint2 hit = 0;
-        float3 corner[3] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
-        uint all = 0;
+        uint all = 0, facing = 0;
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             uint g = q.CommittedGeometryIndex(), t = q.CommittedPrimitiveIndex();
-            hit = uint2(asuint(q.CommittedRayT()), q.CommittedInstanceID() * 10000 + g * 100 + t);
+            hit = uint2(asuint(round(q.CommittedRayT() * 1024) / 1024), q.CommittedInstanceID() * 10000 + g * 100 + t);
             uint at = places.Load(4 * q.CommittedInstanceIndex());
             if (at == 0xffffffff) all = 0xffffffff;
             else {
                 uint count = pool.Load(at), first = pool.Load(at + 4 + 4 * g);
                 all = pool.Load(at + 4 + 4 * count);
-                for (uint c = 0; c < 3; ++c) corner[c] = asfloat(pool.Load3(at + 4 * (count + 2) + 36 * (first + t) + 12 * c));
+                facing = pool.Load(at + 4 * (count + 2) + 4 * (first + t));
             }
         }
-        o.Store2(48 * n, hit);
-        o.Store(48 * n + 8, all);
-        for (uint c = 0; c < 3; ++c) o.Store3(48 * n + 12 + 12 * c, asuint(corner[c]));
+        o.Store4(16 * n, uint4(hit, all, facing));
     }";
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -45,9 +42,11 @@ struct Hit {
     far: f32,
     what: u32,
     all: u32,
-    corners: [[f32; 3]; 3],
+    facing: u32,
 }
-const MISS: Hit = Hit { far: 0.0, what: 0, all: 0, corners: [[0.0; 3]; 3] };
+const MISS: Hit = Hit { far: 0.0, what: 0, all: 0, facing: 0 };
+/// (0, -1/2, 1), the way every triangle of [`corners`] faces: on the octahedron (0, -1/3), of 32,767.
+const FACING: u32 = (-10922i16 as u16 as u32) << 16;
 
 /// Where the test has its things, behind [`HIGH`].
 const INSTANCES: u64 = HIGH + 0x4000;
@@ -140,18 +139,18 @@ impl Scene {
     fn hits(&mut self) -> Vec<Hit> {
         // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
         unsafe { self.d.rec.dispatch([1, 1, 1], None) };
-        let float = |w: &u32| f32::from_bits(*w);
-        let hit = |w: &[u32]| Hit { far: float(&w[0]), what: w[1], all: w[2], corners: std::array::from_fn(|c| std::array::from_fn(|i| float(&w[3 + 3 * c + i]))) };
-        self.d.results(96).chunks(12).map(hit).collect()
+        let hit = |w: &[u32]| Hit { far: f32::from_bits(w[0]), what: w[1], all: w[2], facing: w[3] };
+        self.d.results(32).chunks(4).map(hit).collect()
     }
 }
 
-/// A triangle over the first ray's place, `x` to the right, `z` away, with its corners in this order.
+/// A triangle over the first ray's place, `x` to the right, `z` away and half a step further at its top, with its corners in this order.
 fn corners(x: f32, z: f32) -> [[f32; 3]; 3] {
-    [[x, 0.0, z], [x + 1.0, 0.0, z], [x, 1.0, z]]
+    [[x, 0.0, z], [x + 1.0, 0.0, z], [x, 1.0, z + 0.5]]
 }
-fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
-    Hit { far: z + 10.0, what, all, corners: corners(x, z) }
+/// (Rays go through at a quarter of its height.)
+fn hit(what: u32, z: f32, all: u32) -> Hit {
+    Hit { far: z + 10.125, what, all, facing: FACING }
 }
 
 /// Whoever records the builds writes them, and then somebody else does: rays hit the same.
@@ -203,12 +202,11 @@ fn hit_what_was_described() {
     unsafe { s.d.rec.build(&[a, b], &[a_at, b_at], &[0, 0]) };
     s.top(&[(0.0, 1, a_at), (8.0, 2, b_at), (12.0, 3, 0)]);
     let want = [
-        hit(10000, 5.0, 3, 0.0),
-        hit(10001, 6.0, 3, 2.0),
-        // (What is kept is where it lies in its structure: moved by the geometry's transform, not by the instance's.)
-        hit(10100, 6.0, 3, 4.0),
+        hit(10000, 5.0, 3),
+        hit(10001, 6.0, 3),
+        hit(10100, 6.0, 3),
         MISS,
-        Hit { corners: corners(0.0, 3.0), ..hit(20001, 3.0, 2, 0.0) },
+        hit(20001, 3.0, 2),
         MISS,
         MISS,
         MISS,
@@ -233,7 +231,7 @@ fn hit_what_was_described() {
     unsafe { s.d.rec.build(&[a], &[a_at], &[1]) };
     s.top(&[(0.0, 1, a_at)]);
     let got = s.hits();
-    assert_eq!((got[0], got[1], got[2]), (hit(10000, 7.5, 3, 0.0), want[1], hit(10100, 8.5, 3, 4.0)));
+    assert_eq!((got[0], got[1], got[2]), (hit(10000, 7.5, 3), want[1], hit(10100, 8.5, 3)));
 
     // Made smaller; the first one goes. It can still be brought up to date.
     let small = s.d.r.rays.take(size[0].into()).unwrap();
@@ -241,7 +239,7 @@ fn hit_what_was_described() {
     unsafe { s.d.rec.make_small(&[a_at], &[small]) };
     s.top(&[(0.0, 4, small)]);
     let got = s.hits();
-    assert_eq!((got[0], got[1]), (hit(40000, 7.5, 3, 0.0), Hit { what: 40001, ..want[1] }));
+    assert_eq!((got[0], got[1]), (hit(40000, 7.5, 3), Hit { what: 40001, ..want[1] }));
     assert!(s.d.r.rays.given_back(a_at, ""));
     (0..8).for_each(|_| s.d.r.frame());
     s.d.write(plain, &floats(&corners(0.0, 2.0)));
@@ -249,7 +247,7 @@ fn hit_what_was_described() {
     unsafe { s.d.rec.build(&[a], &[small], &[1]) };
     s.top(&[(2.0, 5, small)]);
     let got = s.hits();
-    assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));
+    assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3)));
     s.d.rec.tell();
     let line = s.d.r.rays.line();
     assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
@@ -259,7 +257,7 @@ fn hit_what_was_described() {
     let unbuilt = s.d.r.rays.take(0x1000).unwrap();
     s.top(&[(0.0, 1, a_at), (0.0, 2, unbuilt), (0.0, 3, HIGH), (0.0, 4, small + 8), (f32::NAN, 5, small), (2.0, 6, small)]);
     let got = s.hits();
-    assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
+    assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3)));
     s.d.rec.segment();
     s.d.quiet();
 }

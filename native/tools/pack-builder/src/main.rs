@@ -167,6 +167,9 @@ const STAGE_MESH: u8 = 4;
 /// The pack forms the PC renderer uses (`render/pack.rs`).
 const FORM_USUAL: u8 = 0;
 const FORM_JOINED: u8 = 2;
+/// The other code of a hand-written shadow program, for while Ray Reconstruction upscales (`render/raw_shadows.rs`): code alone, bound
+/// as the usual form is.
+const FORM_RAW: u8 = 3;
 /// The PC renderer's view heap (`render/views.rs`: `SLOTS`, `TITLE`/`NULL`).
 const VIEW_SLOTS: u32 = 1_000_000;
 const VIEW_TITLE: u32 = 606_782;
@@ -661,12 +664,17 @@ fn hustler_host(mut host: HostShader) -> HostShader {
 /// written by hand stands in place of the translation's code, and keeps only
 /// the roots that code binds (`shader_replace::bound`, as `pack_piece`'s
 /// finishing does in LarpSandwich_Native's `larp-gpu`).
-fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool) -> Result<EntryOut, String> {
+/// (`raw`: the other code that runs with the same roots, [`FORM_RAW`].)
+fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Option<&[u8]>) -> Result<EntryOut, String> {
     if ours {
-        let (read, written) = (
+        let (mut read, mut written) = (
             larp_gpu::shader_replace::bound(&host.dxil, 't')?,
             larp_gpu::shader_replace::bound(&host.dxil, 'u')?,
         );
+        if let Some(raw) = raw {
+            read.extend(larp_gpu::shader_replace::bound(raw, 't')?);
+            written.extend(larp_gpu::shader_replace::bound(raw, 'u')?);
+        }
         host.root_srvs.retain(|&t| read.contains(&u32::from(t)));
         host.root_uavs.retain(|&u| written.contains(&u32::from(u)));
     }
@@ -698,6 +706,9 @@ fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool) -> Resu
 /// replacement is, as `larp_gpu::pack_piece::usual` takes it in
 /// LarpSandwich_Native's pack tool.
 static REPLACEMENTS: AtomicBool = AtomicBool::new(false);
+
+/// The folder in `shaders/replace` with the raw versions of shadow programs ([`FORM_RAW`]).
+const RAW_FOLDER: &str = "raw";
 
 /// dxc's target profile of a replacement named `<16 hex>.<stage>`.
 fn replacement_profile(name: &str) -> Option<&'static str> {
@@ -782,7 +793,17 @@ fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<Strin
     let modified = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
     let mut stale: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
     let (mut made, mut total) = (0usize, 0usize);
-    for entry in std::fs::read_dir(sources).map_err(|e| format!("{}: {e}", sources.display()))?.flatten() {
+    let raw = sources.join(RAW_FOLDER);
+    if raw.is_dir() {
+        let to = out.join(RAW_FOLDER);
+        std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    let listed = std::fs::read_dir(sources).map_err(|e| format!("{}: {e}", sources.display()))?;
+    for (entry, out) in listed
+        .flatten()
+        .map(|e| (e, out.to_path_buf()))
+        .chain(std::fs::read_dir(&raw).into_iter().flatten().flatten().map(|e| (e, out.join(RAW_FOLDER))))
+    {
         let path = entry.path();
         let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
         if path.extension().is_none_or(|x| x != "hlsl") {
@@ -913,6 +934,30 @@ fn prepare_replacements(jobs: usize) -> String {
     }
 }
 
+/// Which hand-written programs are taken where there is a translation too (`LARP_PACK_REPLACE`): `rt`, only those that trace rays or share
+/// an atlas with one that does; else every compute and pixel program.
+fn only_tracing() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var("LARP_PACK_REPLACE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("rt")))
+}
+
+/// Whether program `hash` keeps its translation although one is written by hand: where the translation does something for this renderer that
+/// the hand-written one does not (the player's HDR settings), and where the layer draws the hand-written one another way than this renderer
+/// (rectangles without a geometry stage, mesh programs with limits of their own).
+fn translated_here(hash: u64, stage: HwStage) -> bool {
+    !matches!(stage, HwStage::Cs | HwStage::Ps) || emit::hdr_join::ALL.contains(&hash)
+}
+
+/// The raw version of shadow program `hex`, bound as `host` is.
+fn raw_version(hex: &str, host: &HostShader) -> Result<Option<Vec<u8>>, String> {
+    let Some(folder) = larp_gpu::shader_replace::place() else { return Ok(None) };
+    let file = folder.join(RAW_FOLDER).join(format!("{hex}.compute.dxil"));
+    if !file.is_file() {
+        return Ok(None);
+    }
+    larp_gpu::shader_replace::code_for(&file, host).map(Some)
+}
+
 /// The sun shadow's tile programs: the depth pass and the classifier. With promoted bindings NVIDIA's RTX 40 cards take whole tiles of
 /// 16 x 16 lit pixels for shadowed ones (VODKA 0.7.3; its guard is `pipeline::host`'s, which nothing made from a pack comes through).
 /// (As `larp_gpu::pack_piece::SUN_TILES`, from LarpSandwich_Native b6d1064; this tool's inlined copy of `usual` follows it.)
@@ -937,17 +982,25 @@ struct Done {
     entries: Vec<EntryOut>,
     info: Option<String>,
     failures: Vec<String>,
+    /// What is worth a word and no failure.
+    notes: Vec<String>,
+    /// The translation of a pixel program that is taken as written by hand: what stands beside a joined form of it.
+    spare: Option<EntryOut>,
+    by_hand: bool,
 }
 
 fn translate_one(index: usize, f: &Found, only: bool) -> Done {
-    let (mut entries, mut failures) = (Vec::new(), Vec::new());
-    let mut info = None;
+    let (mut entries, mut failures, mut notes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut info, mut raw, mut spare, mut by_hand_here) = (None, None, None, false);
     let Some(stage) = f.stage else {
         return Done {
             index,
             entries,
             info,
             failures,
+            notes,
+            spare,
+            by_hand: false,
         };
     };
     let stage_byte = pack_stage(stage);
@@ -1022,11 +1075,27 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         let mut ours = refused.is_none()
             && larp_gpu::shader_replace::stage_name(by_hand.stage)
                 .is_some_and(|s| larp_gpu::shader_replace::apply(&hex, s, &mut by_hand).is_some());
-        // (Only those that trace rays, those that share an atlas with them, and those there is no translation of, as in `pack_piece`.)
-        ours = ours
-            && (untranslated.is_some()
-                || one_of(&hex, &ATLAS_FILTERS)
-                || (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).any(|t| by_hand.root_srvs.contains(&t)));
+        let traces = one_of(&hex, &ATLAS_FILTERS)
+            || (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).any(|t| by_hand.root_srvs.contains(&t));
+        ours = ours && (untranslated.is_some() || traces || !(only_tracing() || translated_here(f.hash, stage)));
+        // What the renderer cannot bind is no reason to go without the program where there is a translation of it.
+        if ours
+            && untranslated.is_none()
+            && let Err(why) = finished(f.hash, stage_byte, by_hand.clone(), true, None)
+        {
+            notes.push(format!("{hex}: the hand-written program is not taken: {why}"));
+            ours = false;
+        }
+        if ours {
+            match raw_version(&hex, &by_hand) {
+                Ok(None) => {}
+                Ok(Some(code)) => raw = Some(code),
+                Err(why) => notes.push(format!("{hex}: no raw version: {why}")),
+            }
+            if stage == HwStage::Ps && untranslated.is_none() {
+                spare = finished(f.hash, stage_byte, host.clone(), false, None).ok();
+            }
+        }
         let host = if ours {
             by_hand
         } else if let Some(why) = &refused {
@@ -1068,7 +1137,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
             ));
         }
         if usable {
-            match finished(f.hash, stage_byte, host, ours) {
+            match finished(f.hash, stage_byte, host, ours, raw.as_deref()) {
                 Ok(e) => {
                     if only {
                         if let Some(text) = &mut info {
@@ -1078,6 +1147,11 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                             }
                         }
                     }
+                    if let Some(code) = raw {
+                        let (hash, stage, mark) = (e.hash, e.stage, e.mark);
+                        entries.push(EntryOut { hash, stage, form: FORM_RAW, mark, bindings: Vec::new(), code });
+                    }
+                    by_hand_here = ours;
                     entries.push(e);
                 }
                 Err(why) => {
@@ -1093,7 +1167,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
     }
     if stage == HwStage::Ps {
         match run(true, false) {
-            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false) {
+            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false, None) {
                 Ok(e) => entries.push(e),
                 Err(why) => failures.push(format!("{:016x} quad: {why}", f.hash)),
             },
@@ -1105,6 +1179,9 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         entries,
         info,
         failures,
+        notes,
+        spare,
+        by_hand: by_hand_here,
     }
 }
 
@@ -1445,6 +1522,9 @@ fn run() -> Result<(), String> {
                             entries: Vec::new(),
                             info: None,
                             failures: vec![format!("{:016x}: translation panicked", found[i].hash)],
+                            notes: Vec::new(),
+                            spare: None,
+                            by_hand: false,
                         },
                     };
                     done.lock().unwrap_or_else(|e| e.into_inner()).push(out);
@@ -1499,6 +1579,14 @@ fn run() -> Result<(), String> {
     for text in &infos {
         println!("{text}");
     }
+    println!(
+        "by hand      {} programs, {} of them with a raw version for Ray Reconstruction",
+        done.iter().filter(|d| d.by_hand).count(),
+        entries.iter().filter(|e| e.form == FORM_RAW).count()
+    );
+    for note in done.iter().flat_map(|d| &d.notes) {
+        println!("by hand      {note}");
+    }
     for (why, n) in reasons.iter().take(20) {
         println!("refused      {n:>6}  {why}");
     }
@@ -1526,6 +1614,7 @@ fn run() -> Result<(), String> {
         None => None,
     };
     let mut joined_notes: Vec<String> = Vec::new();
+    let mut spares: HashMap<u64, EntryOut> = done.iter_mut().filter_map(|d| d.spare.take()).map(|e| (e.hash, e)).collect();
     if !only {
         let by_key: HashMap<(u64, u8), usize> = scan
             .found
@@ -1633,7 +1722,7 @@ fn run() -> Result<(), String> {
             };
             let mesh_code = mesh_code.clone();
             let mesh_mark = *mesh_mark;
-            let pixel_mark = *pixel_mark;
+            let mut pixel_mark = *pixel_mark;
             // Only a pair whose mesh program is oversized has joined forms at all:
             // `link_mesh` answers none for the rest, and their pixel programs keep
             // only their usual forms.
@@ -1671,6 +1760,15 @@ fn run() -> Result<(), String> {
             };
             if !made_mesh {
                 continue;
+            }
+            // A joined pixel program is bound as its usual form is, and is made of the translation: so that is the usual form here.
+            if let Some(whole) = spares.remove(&pixel) {
+                pixel_mark = whole.mark;
+                usual.insert((pixel, STAGE_PIXEL), (whole.code.clone(), whole.mark));
+                joined_notes.push(format!("pixel {pixel:016x}: the translation is taken, it is drawn with a mesh program that is joined with it"));
+                if let Some(e) = entries.iter_mut().find(|e| (e.hash, e.stage, e.form) == (pixel, STAGE_PIXEL, FORM_USUAL)) {
+                    *e = whole;
+                }
             }
             for (quad_form, stage_byte, mark) in [
                 (false, STAGE_PIXEL, pixel_mark),
@@ -1899,7 +1997,7 @@ mod tests {
     fn a_written_pack_is_found_by_the_renderer() {
         let mut host = empty_host(HwStage::Ps);
         host.dxil = b"DXBCfake".to_vec();
-        let entry = finished(7, STAGE_PIXEL, host, false).unwrap();
+        let entry = finished(7, STAGE_PIXEL, host, false, None).unwrap();
         let dir = std::env::temp_dir().join(format!("pack-builder-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("render.pack");

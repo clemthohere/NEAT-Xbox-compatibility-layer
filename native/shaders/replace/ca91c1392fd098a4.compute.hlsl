@@ -72,6 +72,8 @@
 // candidate's own conditions were not followed through to rule out. The walk's other registers reach the bodies
 // only in arms the candidate does not take (the compiled body does not depend on them).
 
+#include "facing_walk.hlsli"
+
 static uint _738;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -3795,6 +3797,19 @@ void comp_main()
                             float rq_tmax = asfloat(_11034);
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
+                                // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                // F is read only as X > F and B < F on a hit or a capped lane, and as 0 > F on the others; X = 0.001 + cb +448.w (_13295).
+                                bool cap_ok4 = _1170 >= 65535u;
+                                uint xs4 = asuint(asfloat(table_lists.Load<uint>((_722 >> 2u) * 4 + 0)));
+                                bool xc4 = (xs4 >> 31u) != 0u;
+                                float x4 = 0.001000000047497451305389404296875f + asfloat(heap_ByteAddressBuffer(min((xc4 ? 606783u : xs4), 999999u)).Load<uint>(((min(((xc4 ? (xs4 << 4u) : 0u) + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0));
+                                FacingFast ff4 = facing_walk_needed();
+                                if (cap_ok4)
+                                {
+                                    ff4 = facing_fast(scene2, rq_origin, rq_direction, rq_tmax, 1176256512u, true, facing_band_end(x4, 1176256512u, rq_tmax), false);
+                                }
+                                if (facing_walks(true, ff4))
+                                {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
                                 rq4.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -3843,6 +3858,17 @@ void comp_main()
                                 {
                                     _11043 = 1u;
                                     _11035 = asuint(rq4.CommittedRayT());
+                                }
+                                }
+                                else
+                                {
+                                    _11036 = ff4.front;
+                                    _11037 = ff4.front;
+                                    if (ff4.hit)
+                                    {
+                                        _11043 = 1u;
+                                        _11035 = asuint(ff4.t);
+                                    }
                                 }
                             }
                         }
@@ -4089,6 +4115,19 @@ void comp_main()
                                 float rq_tmax = asfloat(_13485);
                                 if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
+                                    // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                    // F is read only as X > F and B < F on a hit or a capped lane, and as 0 > F on the others; X = cb +448.w + asfloat(_10867) (_15675).
+                                    bool cap_ok5 = _1170 >= 65535u;
+                                    uint xs5 = asuint(asfloat(table_lists.Load<uint>((_722 >> 2u) * 4 + 0)));
+                                    bool xc5 = (xs5 >> 31u) != 0u;
+                                    float x5 = asfloat(heap_ByteAddressBuffer(min((xc5 ? 606783u : xs5), 999999u)).Load<uint>(((min(((xc5 ? (xs5 << 4u) : 0u) + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0)) + asfloat(_10867);
+                                    FacingFast ff5 = facing_walk_needed();
+                                    if (cap_ok5)
+                                    {
+                                        ff5 = facing_fast(scene2, rq_origin, rq_direction, rq_tmax, 1176256512u, true, facing_band_end(x5, 1176256512u, rq_tmax), false);
+                                    }
+                                    if (facing_walks(true, ff5))
+                                    {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
                                     rq5.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -4136,6 +4175,17 @@ void comp_main()
                                     {
                                         _13494 = 1u;
                                         _13486 = asuint(rq5.CommittedRayT());
+                                    }
+                                    }
+                                    else
+                                    {
+                                        _13487 = ff5.front;
+                                        _13488 = ff5.front;
+                                        if (ff5.hit)
+                                        {
+                                            _13494 = 1u;
+                                            _13486 = asuint(ff5.t);
+                                        }
                                     }
                                 }
                             }

@@ -364,8 +364,8 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     // Resolution below is untouched either way.
     let rr_on = super::dlss::rr_wanted() && !super::dlss::rr_broken();
     let guides = rr_on.then(|| super::dlss::guides_for(ask.render, ask.vectors, ask.depth).ok()).flatten();
-    // (XeSS frame generation wants the camera too, with its constants.)
-    let camera = (rr_on || super::xess::capturing()).then(|| title_camera(ask)).flatten();
+    // (Frame generation wants the camera too, with its constants.)
+    let camera = (rr_on || super::skodar::capturing() || super::xess::capturing()).then(|| title_camera(ask)).flatten();
     // (What the reflections left this frame, noted at their passes: the hit snapshot, the water and
     // glass. Absent pieces are left unbound in the decode, never a reason to fail this dispatch.)
     let extras = rr_on.then(|| super::rrhit::find(ask.render, &vectors, super::frames::now()));

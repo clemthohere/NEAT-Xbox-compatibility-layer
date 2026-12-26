@@ -714,6 +714,18 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 mod tests {
     use super::*;
 
+    /// VODKA's servers may hand out tampered files: neither a runtime nor an
+    /// update comes from them.
+    #[test]
+    fn nothing_is_downloaded_from_vodka() {
+        let theirs = |url: &str| ["skuza", "vodka", "gtahub"].iter().any(|n| url.to_ascii_lowercase().contains(n));
+        for package in PACKAGES {
+            let (Source::Archive { url, .. } | Source::Files { base: url }) = package.source;
+            assert!(!theirs(url), "{}: {url}", package.id);
+        }
+        assert!(!theirs(crate::updater::REPO), "{}", crate::updater::REPO);
+    }
+
     #[test]
     fn commit_creates_nested_runtime_directories() {
         let temp = tempfile::tempdir().unwrap();

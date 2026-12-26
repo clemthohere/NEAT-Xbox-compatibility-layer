@@ -22,6 +22,8 @@
     0x9bdd33d77fb8ca0f, // CS_AlphaTransmissionDepthTileGenerationMip25 (without early-outs; 3 branches left out)
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16 (without skips; 5 branches left out)
     0x78c04f8d197a2904, // CS_AmbientMapSkyClassified32 (without skips; 6 branches left out)
+    0x407d9e8a4dae72e5, // CS_AmbientMapSkyClassified64 (sibling of 16/32)
+    0x504f6fdf91660520, // CS_AmbientMapSkyClassified128 (sibling of 16/32)
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts (without skips; 8 branches left out)
     0x058b0f6379a8e312, // CS_ComputeFeedbackList (without early-outs; 2 branches left out)
     0x5b2ce592c3a5dd09, // CS_DensityShadowMapMips (without skips; 3 branches left out)
@@ -44,7 +46,11 @@
     0xb96880482a17f632, // CS_ProjDecalReduceClassification_Vectorized (without early-outs; 2 branches left out)
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
+    0xedb8e66237fc38e6, // CS_RayPrePass_Alpha_SSR
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
+    0xfd8393c7f4e0e3da, // CS_RayPrePass_Opaque
+    0x049459e0c78e0d50, // CS_RayPrePass_Water
+    0x11276d0c8bbe180a, // CS_RayPrePass_Water_SSR
     // The tiled shadow programs that took lane pairs (`Rule::LanePairs`) before: there each
     // host thread ran two console lanes, and the wave-wide values these programs steer their
     // filtering by ("every lane's three weights are 1.0", "every lane holds the first lane's
@@ -60,10 +66,7 @@
     0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB (without skips, scalars followed)
     0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC (without skips, scalars followed; 316 branches left out)
     0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha (without skips, scalars followed; 163 branches left out)
-    // CS_ShadowRenderTiledCascades (191ecaed66eea3b1) left this list with the
-    // Sandwich port in `whole.rs`: paired like Sandwich's `TILED_SHADOW_PAIRS`
-    // entry (their `stripped_gone_of` is false for a paired program on a
-    // wave32 host), where the others above keep the guarded fallback.
+    0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades (without skips, scalars followed; 161 branches left out)
     0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha (without skips, scalars followed; 155 branches left out)
     0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC (without skips, scalars followed; 280 branches left out)
     0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB (without skips, scalars followed; 145 branches left out)

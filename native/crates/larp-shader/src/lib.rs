@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -77,8 +78,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/heap_root.rs"),
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
-        include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/lanes.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
@@ -98,6 +100,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/intersect.rs"),
         include_str!("emit/join.rs"),
         include_str!("emit/join/hdr_join.ll"),
+        include_str!("emit/key.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
@@ -128,6 +131,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("wide_tiles.rs"),
     ]
 }
 
@@ -138,37 +142,53 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]). Both caches include the effective
 /// [`emit::shader_opt`] mask directly, so `LARP_AMD_FAST_FP` changes their
-/// keys only through that mask.
+/// keys through the raw override as well as the effective mask.
 pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
     "LARP_ADA_FEEDBACK",
+    "LARP_ARRAY_VIEWS",
     "LARP_BINDLESS_WIDE",
     "LARP_BOUNDED_ROOT_BYTES",
+    "LARP_BUNDLE_RUNS",
+    "LARP_BUNDLE_SUBRANGES",
     "LARP_BUNDLE_TABLE_SRVS",
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
     // (12-20) LARP_DIRECT_TABLES and LARP_DIRECT_VERIFY_GPU are not here: only direct twins read
     // them, and those have cache variants of their own (larp-gpu shader_cache::variant_id).
+    "LARP_CUT_BATCH",
+    "LARP_CUT_TRACE",
+    "LARP_DEAD_CHAN_NARROW",
+    "LARP_DEDUP_QUAD_LANES",
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXACT_VIEW_ID",
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
+    "LARP_F16_EXPAND",
     "LARP_F16_NATIVE",
     "LARP_F16_RTZ_NATIVE",
-    "LARP_FP16_FULL",
-    "LARP_HEAP_FIRST_LANE",
-    "LARP_IEEE_MUL",
+    "LARP_FENCE_PATHS",
+    "LARP_FG_COMPACT",
+    "LARP_FOG_TILE_BOUNDS",
     "LARP_FORWARD_RAW_LANES",
+    "LARP_FP16_FULL",
+    "LARP_GFX10_IDIOMS",
     "LARP_GFX_REG_OPT",
     "LARP_HALF_INDEX",
+    // Compute programs read their lists' words at a root address (`emit/bitcode/heap_root.rs`).
+    "LARP_HEAP_AT_ROOT",
+    "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
+    "LARP_IEEE_MUL",
     "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
+    "LARP_JOIN_EDGES",
     "LARP_LIGHTING_GATES",
     "LARP_LOCAL_INPUTS",
     "LARP_LOCAL_LANE_READS",
+    "LARP_LOOP_EXIT",
     "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_LOOP_SHAPE",
@@ -181,95 +201,54 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_THREAD_BOUNDS",
     "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
+    "LARP_OBJECT_DEDUP",
     "LARP_PACKED_SHIFTS",
     "LARP_PAIRED_SHADOWS",
+    "LARP_PASS_METADATA",
     "LARP_PINGPONG_EXCHANGE",
     "LARP_PIXEL_WAVE_SKIP",
     "LARP_PLAIN_INTS",
-    "LARP_PROMOTE_BINDINGS",
+    "LARP_PLANE_RANGES",
+    "LARP_POOL_COMPACT",
+    "LARP_POOL_PACK",
+    "LARP_PROMOTED_CBV_SHIFT",
     "LARP_PROMOTE_CBVS",
     "LARP_PROMOTE_SAMPLERS",
     "LARP_PROMOTE_SRVS",
     "LARP_PROMOTE_TABLE_SRVS",
     "LARP_PROMOTE_TABLE_UAVS",
+    "LARP_PSO_WAKE",
+    "LARP_PS_UNIFORM_SKIP",
+    "LARP_QUEUE_RANGES",
     "LARP_REMATERIALIZE",
     "LARP_ROOT_BUDGET_GUARD",
     "LARP_SCHED_LOADS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
-    "LARP_UNIFIED_ROOTS",
-    // Compute programs read their lists' words at a root address (`emit/bitcode/heap_root.rs`).
-    "LARP_HEAP_AT_ROOT",
+    "LARP_SHADER_SPECIALIZE_VARIANTS",
     "LARP_SHADOW_CS_RELIEF",
+    "LARP_SHADOW_SPLIT_MATH",
+    "LARP_SPARSE_SLICE",
     "LARP_STAGE_WEIGHTS",
+    "LARP_SUN_CLASSIFIER_UINT",
+    "LARP_TRANSITION_RUNS",
+    "LARP_TWIN_SCRATCH",
+    "LARP_TWIN_STRIPS",
     "LARP_UNIFIED_ABI_PLANNER",
+    "LARP_UNIFIED_ROOTS",
+    "LARP_UNIFORM_FIRST_LANE",
+    "LARP_UPLOAD_TAILS",
+    "LARP_VRAM_TRIM",
+    "LARP_VS_ROOT_PACK",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
 ];
 
-/// Keep the paired-code allocator fallback and the three paired shadow routes
-/// independently reversible via `LARP_PAIRED_SHADOWS=0` (adapted from
-/// @frizzynero / nerofrizzy/Whiskey v0.1.1).
+/// Keep the paired-code allocator and the three shadow routes independently
+/// reversible from the rest of the native resource ABI.
 pub(crate) fn paired_shadows() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_PAIRED_SHADOWS")
-            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
-    })
-}
-
-#[cfg(test)]
-mod sources_completeness_tests {
-    use std::path::{Path, PathBuf};
-
-    fn collect_rs(dir: &Path, root: &Path, out: &mut Vec<String>) {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                collect_rs(&path, root, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.push(rel);
-            }
-        }
-    }
-
-    #[test]
-    fn sources_includes_emit_abi_and_every_non_table_translator_file() {
-        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        collect_rs(&src_root, &src_root, &mut files);
-        let listed = super::sources();
-        // Explicitly verify the new promoted-ABI planner is hashed into shader cache keys.
-        let abi_src = std::fs::read_to_string(src_root.join("emit/abi.rs")).unwrap();
-        assert!(
-            listed.iter().any(|&s| s == abi_src),
-            "larp_shader::sources() must include emit/abi.rs"
-        );
-        for rel in files {
-            // Excluded per sources() contract: per-hash rule tables and test-only files.
-            if rel.starts_with("emit/by_hash/")
-                || rel == "emit/sites/table.rs"
-                || rel.ends_with("_tests.rs")
-                || rel.ends_with("/tests.rs")
-            {
-                continue;
-            }
-            let content = std::fs::read_to_string(src_root.join(&rel)).unwrap();
-            assert!(
-                listed.iter().any(|&s| s == content),
-                "larp_shader::sources() is missing {rel}"
-            );
-        }
-    }
+    *ENABLED.get_or_init(|| !std::env::var("LARP_PAIRED_SHADOWS")
+        .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")))
 }

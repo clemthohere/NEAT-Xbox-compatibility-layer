@@ -68,6 +68,8 @@
 // - What the table bin's bits (0x1000, 0x800, 0x3c000, 9) and the outputs mean to the code after X.
 // - Which scene the two views are: the views file places them; what the title builds there is not read here.
 
+#include "facing_walk.hlsli"
+
 static uint _592;
 static bool _13229;
 
@@ -1302,20 +1304,32 @@ void comp_main()
                                 // Site 2 (console E 0x1b50, X 0x2720): structure view 1 (scene1), the ray at E: origin P (v10 v12 v13),
                                 // direction v7 v8 v9, t min 0, t max v26 10000.0.
                                 bool _q2_traced = (!isnan(_660)) && (!isnan(_663)) && (!isnan(_666)) && (!isnan(_463)) && (!isnan(_474)) && (!isnan(_479));
-                                if (_q2_traced)
+                                // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                // F is read only as X > F and B < F, on a hit or a capped lane; X = 0.001 + cb +448.w (_7804).
+                                bool cap_okq2 = _954 >= 65535u;
+                                uint xsq2 = asuint(asfloat(table_lists.Load<uint>((_931 >> 2u) * 4 + 0)));
+                                bool xcq2 = (xsq2 >> 31u) != 0u;
+                                float xq2 = 0.001000000047497451305389404296875f + asfloat(heap_ByteAddressBuffer(min((xcq2 ? 606783u : xsq2), 999999u)).Load<uint>(((min(((xcq2 ? (xsq2 << 4u) : 0u) + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0));
+                                FacingFast ffq2 = facing_walk_needed();
+                                if (_q2_traced && cap_okq2)
+                                {
+                                    ffq2 = facing_fast(scene1, float3(_660, _663, _666), float3(_463, _474, _479), 10000.0f, 1176256512u, true, facing_band_end(xq2, 1176256512u, 10000.0f), false);
+                                }
+                                bool walkq2 = facing_walks(_q2_traced, ffq2);
+                                if (walkq2)
                                 {
                                     RayDesc _q2_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                     // site 2
                                     _q2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, _q2_ray);
                                 }
                                 // The body's accumulator v27, the nearest front face's t: 10000.0 at E.
-                                uint _6529 = 1176256512u;
+                                uint _6529 = facing_front0(ffq2, 1176256512u);
                                 // v34, the walk's iteration count (0 at E).
                                 uint _q2_count = 0u;
                                 for (;;)
                                 {
                                     bool _q2_more = false;
-                                    if (_q2_traced)
+                                    if (walkq2)
                                     {
                                         _q2_more = _q2.Proceed();
                                     }
@@ -1351,10 +1365,15 @@ void comp_main()
                                     // loop's count, which the cap test after X (0x2724) reads; v27.
                                     bool _q2_hit = false;
                                     float _q2_t = 0.0f;
-                                    if (_q2_traced)
+                                    if (walkq2)
                                     {
                                         _q2_hit = _q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                         _q2_t = _q2.CommittedRayT();
+                                    }
+                                    else if (_q2_traced)
+                                    {
+                                        _q2_hit = ffq2.hit;
+                                        _q2_t = ffq2.t;
                                     }
                                     _7758 = _q2_hit ? asuint(_q2_t) : 1176256512u;
                                     _7759 = _6529;
@@ -1494,20 +1513,32 @@ void comp_main()
                                     // Site 3 (console E 0x28c0, X 0x3490): structure view 1 (scene1), the ray at E: origin P (v10 v12 v13),
                                     // direction v7 v8 v9, t min 0, t max v28 10000.0.
                                     bool _q3_traced = (!isnan(_660)) && (!isnan(_663)) && (!isnan(_666)) && (!isnan(_463)) && (!isnan(_474)) && (!isnan(_479));
-                                    if (_q3_traced)
+                                    // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                    // F is read only as X > F and B < F, on a hit or a capped lane; X = cb +448.w + asfloat(_4963) (_10650).
+                                    bool cap_okq3 = _954 >= 65535u;
+                                    uint xsq3 = asuint(asfloat(table_lists.Load<uint>((_931 >> 2u) * 4 + 0)));
+                                    bool xcq3 = (xsq3 >> 31u) != 0u;
+                                    float xq3 = asfloat(heap_ByteAddressBuffer(min((xcq3 ? 606783u : xsq3), 999999u)).Load<uint>(((min(((xcq3 ? (xsq3 << 4u) : 0u) + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0)) + asfloat(_4963);
+                                    FacingFast ffq3 = facing_walk_needed();
+                                    if (_q3_traced && cap_okq3)
+                                    {
+                                        ffq3 = facing_fast(scene1, float3(_660, _663, _666), float3(_463, _474, _479), 10000.0f, 1176256512u, true, facing_band_end(xq3, 1176256512u, 10000.0f), false);
+                                    }
+                                    bool walkq3 = facing_walks(_q3_traced, ffq3);
+                                    if (walkq3)
                                     {
                                         RayDesc _q3_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                         // site 3
                                         _q3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, _q3_ray);
                                     }
                                     // The body's accumulator v29, the nearest front face's t: 10000.0 at E.
-                                    uint _9390 = 1176256512u;
+                                    uint _9390 = facing_front0(ffq3, 1176256512u);
                                     // v35, the walk's iteration count (0 at E).
                                     uint _q3_count = 0u;
                                     for (;;)
                                     {
                                         bool _q3_more = false;
-                                        if (_q3_traced)
+                                        if (walkq3)
                                         {
                                             _q3_more = _q3.Proceed();
                                         }
@@ -1543,10 +1574,15 @@ void comp_main()
                                         // loop's count, which the cap test after X (0x3494) reads; v29.
                                         bool _q3_hit = false;
                                         float _q3_t = 0.0f;
-                                        if (_q3_traced)
+                                        if (walkq3)
                                         {
                                             _q3_hit = _q3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                             _q3_t = _q3.CommittedRayT();
+                                        }
+                                        else if (_q3_traced)
+                                        {
+                                            _q3_hit = ffq3.hit;
+                                            _q3_t = ffq3.t;
                                         }
                                         _10619 = _q3_hit ? asuint(_q3_t) : 1176256512u;
                                         _10620 = _9390;

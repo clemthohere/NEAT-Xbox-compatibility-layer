@@ -127,7 +127,9 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction | Target::BeerRr | Target::RrRaw | Target::RrRtBlend | Target::RtUltra => Some("off"),
+            Target::RayReconstruction => Some("on with DLSS"),
+            Target::RrRaw => Some("on"),
+            Target::BeerRr | Target::RrRtBlend | Target::RtUltra => Some("off"),
             Target::ReflectionRays => Some("full"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
@@ -830,7 +832,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "rr_raw",
         page: Page::Picture,
         label: "Raw reflections",
-        about: "Raw (unblended) ray-traced reflections under Ray Reconstruction, as Beer RR uses them. Needs Ray Reconstruction.",
+        about: "Reflections traced at the size that is drawn and given to Ray Reconstruction as they are. Sharpest; off traces a quarter of the rays. Needs Ray Reconstruction.",
         target: Target::RrRaw,
         choices: SWITCH,
         when: When::Now,
@@ -900,9 +902,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each. DLSS makes 2x on RTX 40 and 2x to 6x on RTX 50, where auto fills the screen's refresh rate. XeSS is 2x on NVIDIA. Needs DLSS upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0), c("auto", 6.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -910,7 +912,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: DLSS (Streamline; RTX 40/50), FSR (2x on any card), XeSS (2x, 4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside hustler.exe; counts at once, unless Skodar started this run; Reflex rests while it runs), or Skodar (DLSS through Streamline's own swap chain; needs HAGS and the streamline\\ files beside hustler.exe; to or from it takes effect at the next start).",
+        about: "What generates the pictures between the title's frames: DLSS (Streamline; RTX 40/50; needs HAGS and the streamline\\ files; to or from it takes effect at the next start), XeSS (2x; needs the xess\\ files; Reflex rests while it runs), or Skodar (DLSS, and Streamline is in even with Frame generation off, so that it can be switched on while the game runs).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("skodar", 4.0)],
         when: When::Now,
@@ -1429,7 +1431,7 @@ mod tests {
             assert_eq!(def.label, label, "{key}");
             assert_eq!(def.env, Some(env), "{key}");
             assert_eq!(def.choices, SWITCH, "{key}");
-            assert_eq!(def.target.layer_default(), Some("off"), "{key}");
+            assert_eq!(def.target.layer_default(), Some(if key == "rr_raw" { "on" } else { "off" }), "{key}");
             assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
             assert_eq!(def.when, When::Now, "{key}");
             assert!(lines(def.about, 74) <= 3, "{key}: {}", def.about);

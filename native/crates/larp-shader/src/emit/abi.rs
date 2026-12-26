@@ -143,7 +143,7 @@ impl Plan {
 pub(crate) fn stage_weight(stage: crate::native::HwStage, kind: Kind) -> u64 {
     use crate::native::HwStage::*;
     match (stage, kind) {
-        (Ps, Kind::View { shape: 1..=7, .. }) => 6,
+        (Ps, Kind::View { shape: 1..=7 | 9, .. }) => 6,
         (Ms, Kind::ConstRaw { .. } | Kind::Raw) => 6,
         (Cs, Kind::Raw | Kind::Uav { .. }) => 5,
         (_, Kind::Samplers { .. }) => 2,
@@ -204,8 +204,8 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
     let mut bundle_raw = false;
     let mut uav_table_reserved = false;
     // In `Bundle::Overflow`, non-view bindings (root CBVs, root SRVs, UAV table,
-    // sampler tables) cannot share the SRV bundle, whereas texture views — and
-    // if still short, raw table SRVs — can share one 1-DWORD SRV descriptor
+    // sampler tables) cannot share the SRV bundle, whereas texture views and
+    // raw table SRVs (if needed) can share one 1-DWORD SRV descriptor
     // table (`t0..`, space2) at zero extra shader cost. Reclaim lowest-weight
     // individual view tables first, then fold raw tables into the same bundle.
     let reclaim = |need: u32,
@@ -801,14 +801,5 @@ mod tests {
         assert_eq!(use_weight(0), 1);
         assert_eq!(use_weight(2), LOOP_BOOST * LOOP_BOOST);
         assert_eq!(use_weight(9), use_weight(LOOP_LEVELS));
-    }
-
-    #[test]
-    fn promote_bindings_kill_switch_disables_all_promotions_on_thread() {
-        let before = super::super::promote_bindings_enabled();
-        super::super::with_promote_cbvs_disabled(|| {
-            assert!(!super::super::promote_bindings_enabled());
-        });
-        assert_eq!(super::super::promote_bindings_enabled(), before);
     }
 }

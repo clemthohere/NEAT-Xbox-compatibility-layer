@@ -46,10 +46,51 @@
 //
 // 7ae3094cbc131d25: the content hash of the patched program the starting text is the translation of.
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
+// round(63 v) << 2 | min(class, 3) (below), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// Departure from the console code (blocky local shadows): the 6-bit value is round(63 v), not round(63 sqrt(v)).
+// The tiled lighting reads the byte as a plain visibility, as it reads the 8x8 table's constant tiles
+// (round(255 v)), so a square-root value lit the paged tiles of a soft shadow edge brighter than the constant
+// tiles beside them: 16x16 screen-pixel squares. Every read of the value here takes the square root back,
+// sqrt(q / 63), so the program's own arithmetic is the console's. The stored value is shadow_atlas_q's: round(63 v)
+// but 0 below 0.9 / 63 and 63 above 62.1 / 63. The history blend that reads the value back (h + (new - h) / 3 at
+// three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
+// stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
+// fully lit one at 62/63, beside constant tiles at 0 and 255.
+// Departure from the console code (tiles of moving shadows get N rays): when a lane's first shadow hit is on an
+// occluder that moved, the console drops the history of the wave's 8x8 tile for the frame (_17624): every pixel stores
+// class 0 and the visibility of this frame's one ray, 0 or 1. This keeps shadows from trailing, but a tile that holds a
+// moving character's shadow resets every frame and never averages. Later passes spread the flag three tiles out: around
+// a reset, and into the traced tiles beside tiles that no pass traced, where nothing clears it (a light's border, a
+// depth edge). A tile that comes in flagged (_377) reads frame 0's noise every frame, and many of its pixels have no
+// history to blend with: the history is last frame's denoised mask, class 0 where the tile had reset or had no mask.
+// Recorded noise of this pass's half-lit tiles: 0.38 in reset tiles, 0.36 in flagged ones (55% of their pixels without
+// usable history; 0.17 where all have it), 0.17 elsewhere.
+// Here, in waves with either flag, the visibility of each traced pixel is the mean of RESET_RAYS (4) rays: the
+// program's own and three more (reset_rays.hlsli), set up as trace 1 and trace 2 set up theirs but with the
+// light-sample noise of the table's next three slices at the same pixel (the program reads slice (frame / 2) mod 8 of
+// 8). Every slice draws the light point from the same distribution, so the mean estimates what the one ray does, with
+// about a quarter of its variance. In a wave that came in flagged the noise stays still from frame to frame, as the
+// console's does.
+// The first ray alone still decides the motion test and the reset, the votes that gate trace 2 (all lanes agree; an
+// occluder of class 3), the hit kind trace 2 starts with, and the hit distances the denoiser's radius comes from; the
+// classes are the program's. A pixel that neither trace reaches keeps its history, or copies or averages the lanes'
+// means as it did their rays. Because those votes look at the first ray and the mean holds only a quarter of it, a
+// pixel's average over frames can shift toward lit, by 3/4 q P: q the chance that its first ray hits the moving
+// occluder, P the chance that no lane's does. That is under 0.01 for a tile's mean, but 0.05 to 0.1 (0.19 at the limit)
+// for the darkest pixel of a tile that only a few lanes of a penumbra reach. It applies to waves that did not come in
+// flagged, where a frame without a reset keeps its one ray; 98% of this pass's recorded resets came in flagged, and
+// there every frame takes the mean.
+// Other waves run the program's code unchanged. A light whose own motion (the half at record +132, when +108 bit 22 is
+// set) passes the threshold resets all its tiles, and the global reset constant (byte +212 of the constants at table
+// +5824) resets every tile; those trace these rays too.
+float shadow_atlas_q(float v)
+{
+    float s = 63.0f * v;
+    return (s < 0.9f) ? 0.0f : ((s > 62.1f) ? 63.0f : (s + 0.5f));
+}
 
 static uint _141;
 static bool _35296;
@@ -86,6 +127,8 @@ groupshared uint _77[640];
 
 // view_shifts (t253 space1), table_cbv and spvTextureSize come with the include.
 #include "trace_shadow_rays.hlsli"
+#define RESET_TABLES table_lists
+#include "reset_rays.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1846,6 +1889,7 @@ void comp_main()
         uint _17461;
         bool _35269;
         bool _36543;
+        ResetPixel _rx1 = (ResetPixel)0; // trace 1's set-up for the extra rays of a moving shadow (header); not traced yet
         if ((_659 <= _431) || (_650 <= _552))
         {
             _17450 = _2120;
@@ -2667,6 +2711,19 @@ void comp_main()
                     float _3319 = _3318 + _3304;
                     uint _3320 = asuint(_3319);
                     uint _3328 = asuint((((_3320 | _3307) & 2147483647u) == 0u) ? asfloat(_3320 & _3307) : max(_3319, _3306));
+                    // For the extra rays of a reset tile (header): this ray's set-up, read by nothing else.
+                    _rx1.traced = true;
+                    _rx1.pos = float3(_1152, _1163, _1156);
+                    _rx1.normal = float3(_2569, _2573, _2579);
+                    _rx1.slope = clamp(_2489, 0.0f, 1.0f) * _2500;
+                    _rx1.off_min = asfloat(_2365);
+                    _rx1.off_add = asfloat(((1u == (1u & (_739 >> 7u))) ? _1251 : (_1251 && (75.0f < _1139))) ? 1042200658u : 0u);
+                    _rx1.thick = asfloat(_2455);
+                    _rx1.back = _2458;
+                    _rx1.curve = _2126;
+                    _rx1.cls = _1244;
+                    _rx1.material = _828;
+                    _rx1.tmin_add = asfloat((6u != _822) ? asuint(_3083) : 0u);
                     uint _17343;
                     uint _17344;
                     uint _17345;
@@ -4284,6 +4341,16 @@ void comp_main()
             bool _17688 = _17687 != 0u;
             heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat(WaveReadLaneFirst(asuint(heap_RWTexture2D_float4(_17645)[uint2(_360, _361)].xxxx.x)) | (_366 & 16u)).x;
             bool _17699 = !_17688;
+            // Departure (header, "tiles of moving shadows get N rays"): the traced pixel's visibility is the mean of RESET_RAYS
+            // rays. The votes on the first ray (_17569, _17492, _17624) are done; what reads _17455 from here on takes it as this
+            // frame's visibility: stored, averaged over the quad, or blended into the history.
+            if (_17624 || _377)
+            {
+                if (_rx1.traced)
+                {
+                    _17455 = asuint(reset_mean(asfloat(_17455), _rx1, _110, _264, uint2(_458, _415), _378, 0u, _72));
+                }
+            }
             uint _30633;
             uint _30634;
             uint _30635;
@@ -7169,6 +7236,24 @@ void comp_main()
                                 _35495 = _35494;
                                 _36658 = _36657;
                             }
+                            // Departure (header, "tiles of moving shadows get N rays"): the same for trace 2's pixel, whose rays are
+                            // entered with trace 1's hit kind as trace 2 is. Only waves with _17624 or _377 get here.
+                            {
+                                ResetPixel _rx2;
+                                _rx2.traced = true;
+                                _rx2.pos = float3(_18476, _18466, _18481);
+                                _rx2.normal = float3(_20059, _20063, _20070);
+                                _rx2.slope = clamp(_19962, 0.0f, 1.0f) * _19952;
+                                _rx2.off_min = asfloat(_19810);
+                                _rx2.off_add = asfloat(_20020 ? 1042200658u : 0u);
+                                _rx2.thick = asfloat(_19896);
+                                _rx2.back = _19898;
+                                _rx2.curve = _19609;
+                                _rx2.cls = _18593;
+                                _rx2.material = _18059;
+                                _rx2.tmin_add = asfloat(_20586 ? asuint(_20578) : 0u);
+                                _35495 = asuint(reset_mean(asfloat(_35495), _rx2, _110, _264, uint2(_17727, _17832), _378, _17453, _72));
+                            }
                             _35464 = _35463;
                             _35472 = _35471;
                             _35480 = _35479;
@@ -7687,7 +7772,7 @@ void comp_main()
                                 uint _31226 = (_31196 <= (_31220 ? (_31219 - _31196) : _31219)) ? (1u + _31222) : _31222;
                                 uint _31236 = asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_30982 ^ 4u) + 4u) * (_31175 - (_31226 * _31196))) + (7u & _31071), (_31226 << 3u) + _31110), 0u)).x);
                                 float _31241 = float((_31236 >> 2u) & 255u);
-                                float _31245 = 0.01587301678955554962158203125f * _31241;
+                                float _31245 = sqrt(0.01587301678955554962158203125f * _31241);
                                 float _31248 = (_31241 == 0.0f) ? 0.0f : _31245;
                                 float _31249 = _31248 * _31248;
                                 _35451 = asuint((_31248 == 0.0f) ? 0.0f : _31249);
@@ -8011,7 +8096,7 @@ void comp_main()
                                 uint _32095 = (_32065 <= (_32089 ? (_32088 - _32065) : _32088)) ? (1u + _32091) : _32091;
                                 uint _32105 = asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_31858 ^ 4u) + 4u) * (_32044 - (_32095 * _32065))) + (7u & _31946), (_32095 << 3u) + _31984), 0u)).x);
                                 float _32110 = float((_32105 >> 2u) & 255u);
-                                float _32114 = 0.01587301678955554962158203125f * _32110;
+                                float _32114 = sqrt(0.01587301678955554962158203125f * _32110);
                                 float _32116 = (_32110 == 0.0f) ? 0.0f : _32114;
                                 float _32117 = _32116 * _32116;
                                 _35449 = asuint(float((_32105 & 3u) & 255u));
@@ -8223,24 +8308,13 @@ void comp_main()
                     _33231 = _31745;
                     _33232 = asuint(_32614);
                 }
-                uint _33258;
-                if (countbits(WaveActiveBallot(!(WaveReadLaneAt(_33228, firstbitlow(WaveActiveBallot(true).x)) == _33228)).x) != 0u)
-                {
-                    _33258 = 0u;
-                }
-                else
-                {
-                    _33258 = ((_33229 == _33228) && (((countbits(WaveActiveBallot(!(WaveReadLaneAt(_33229, firstbitlow(WaveActiveBallot(true).x)) == _33229)).x) != 0u) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
-                }
-                uint _33284;
-                if (countbits(WaveActiveBallot(!(WaveReadLaneAt(_33231, firstbitlow(WaveActiveBallot(true).x)) == _33231)).x) != 0u)
-                {
-                    _33284 = 0u;
-                }
-                else
-                {
-                    _33284 = ((_33227 == _33231) && (((countbits(WaveActiveBallot(!(WaveReadLaneAt(_33227, firstbitlow(WaveActiveBallot(true).x)) == _33227)).x) != 0u) ? 0u : 1u) != 0u)) ? 4294967295u : 0u;
-                }
+                uint _33258_first = firstbitlow(WaveActiveBallot(true).x);
+                bool _33258_u0 = countbits(WaveActiveBallot(WaveReadLaneAt(_33228, _33258_first) != _33228).x) == 0u;
+                bool _33258_u1 = countbits(WaveActiveBallot(WaveReadLaneAt(_33229, _33258_first) != _33229).x) == 0u;
+                uint _33258 = ((uint(_33258_u0) & uint(_33258_u1) & uint(_33229 == _33228)) != 0u) ? 4294967295u : 0u;
+                bool _33284_u0 = countbits(WaveActiveBallot(WaveReadLaneAt(_33231, _33258_first) != _33231).x) == 0u;
+                bool _33284_u1 = countbits(WaveActiveBallot(WaveReadLaneAt(_33227, _33258_first) != _33227).x) == 0u;
+                uint _33284 = ((uint(_33284_u0) & uint(_33284_u1) & uint(_33227 == _33231)) != 0u) ? 4294967295u : 0u;
                 uint _33291 = WaveActiveMin((_33231 < _33227) ? _33231 : _33227);
                 float _33293 = WaveActiveSum(asfloat(_33232));
                 float _33295 = WaveActiveSum(asfloat(_33230));
@@ -8438,7 +8512,7 @@ void comp_main()
                     uint _33744 = (_33708 <= WaveReadLaneFirst(_33736 ? (_33735 - _33708) : _33735)) ? (_33738 + 1u) : _33738;
                     uint _33747 = (_33744 << 3u) + _230;
                     uint _33750 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33744 * _33708))) + _409;
-                    float _33751 = asfloat((uint(mad(63.0f, sqrt((_33660 == 0.0f) ? 0.0f : _33668), 0.5f)) << 2u) | ((3u < _33678) ? 3u : _33678));
+                    float _33751 = asfloat((uint(shadow_atlas_q(((_33660 == 0.0f) ? 0.0f : _33668))) << 2u) | ((3u < _33678) ? 3u : _33678));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), 999999u))[uint2(_33750, _33747)] = _33751.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), 999999u))[uint2(_33750, _33747)] = _33751.xxxx;
                 }
@@ -8462,7 +8536,7 @@ void comp_main()
                     uint _33841 = (_33805 <= WaveReadLaneFirst(_33833 ? (_33832 - _33805) : _33832)) ? (_33835 + 1u) : _33835;
                     uint _33844 = (_33841 << 3u) + _230;
                     uint _33847 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33841 * _33805))) + (1u | _409);
-                    float _33848 = asfloat((uint(mad(63.0f, sqrt((_33772 == 0.0f) ? 0.0f : _33774), 0.5f)) << 2u) | ((3u < _33779) ? 3u : _33779));
+                    float _33848 = asfloat((uint(shadow_atlas_q(((_33772 == 0.0f) ? 0.0f : _33774))) << 2u) | ((3u < _33779) ? 3u : _33779));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), 999999u))[uint2(_33847, _33844)] = _33848.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), 999999u))[uint2(_33847, _33844)] = _33848.xxxx;
                 }

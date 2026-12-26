@@ -10,16 +10,11 @@ const FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
 const EDITS: [(usize, u32); 2] = [(0x1330, 0x8709_8F14), (0x1354, 0x98AE_0809)];
 
 #[test]
-fn only_an_explicit_one_enables_the_matching_program() {
-    assert!(sun_tile_requested(Some("1")));
-    for value in [
-        None,
-        Some(""),
-        Some("0"),
-        Some("true"),
-        Some("on"),
-        Some(" 1 "),
-    ] {
+fn sun_tile_pack_is_on_by_default_and_disabled_only_explicitly() {
+    for value in [None, Some(""), Some("1"), Some("true"), Some("on"), Some(" 1 ")] {
+        assert!(sun_tile_requested(value));
+    }
+    for value in [Some("0"), Some("off"), Some("OFF"), Some(" false ")] {
         assert!(!sun_tile_requested(value));
     }
     for (len, fnv, enabled) in [
@@ -65,7 +60,7 @@ fn both_edits_are_keyed_in_order_without_lds_or_unrelated_changes() {
     assert_eq!(lds_rule(LEN, FNV), None);
 
     // Check the actual process setting used by both postfx and the shader cache.
-    let enabled = std::env::var("LARP_SUN_TILE_PACK").ok().as_deref() == Some("1");
+    let enabled = sun_tile_requested(std::env::var("LARP_SUN_TILE_PACK").ok().as_deref());
     assert_eq!(
         code_rules_for(LEN, FNV).count(),
         if enabled { 2 } else { 0 }
@@ -136,4 +131,37 @@ fn packed_byte_preserves_both_nibbles_before_any_store_conversion() {
     let (s20, s8) = (1, 16);
     assert_eq!(pack(s20, s8), 32);
     assert_ne!(pack(s20, s8), (s20 << 4) | s8);
+}
+
+#[test]
+fn depth_processing_non_hbo_sibling_replaces_only_shift_and_or() {
+    const STD_LEN: usize = 5376;
+    const STD_FNV: u64 = 0xef59_5edc_73bc_edba; // 6298cb5bfeb38e94
+    const STD_EDITS: [(usize, u32); 2] = [(0x0c6c, 0x870B_8F10), (0x0ca4, 0x98AC_0A0B)];
+
+    // Re-encode the two original scalar instructions at 0x0c6c and 0x0ca4.
+    let mut code = vec![0xa5; STD_LEN];
+    code[0x0c6c..0x0c70].copy_from_slice(&0x8F0B_8410u32.to_le_bytes()); // s_lshl_b32 s11, s16, 4
+    code[0x0ca4..0x0ca8].copy_from_slice(&0x882C_0B0Au32.to_le_bytes()); // s_or_b32 s44, s10, s11
+    let mut expected = code.clone();
+    apply_code_rules(&mut code, code_rules_with(STD_LEN, STD_FNV, || false));
+    assert_eq!(code, expected);
+    for (at, word) in STD_EDITS {
+        expected[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    apply_code_rules(&mut code, code_rules_with(STD_LEN, STD_FNV, || true));
+    assert_eq!(code, expected);
+    assert_eq!(lds_rule(STD_LEN, STD_FNV), None);
+    for ((at, _), text) in STD_EDITS
+        .into_iter()
+        .zip(["s_and_b32 s11, s16, 15", "s_lshl4_add_u32 s44, s11, s10"])
+    {
+        let mut bytes = code[at..at + 4].to_vec();
+        bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        assert_eq!(insts.len(), 2);
+        for wave64 in [false, true] {
+            assert_eq!(insts[0].text(wave64), text);
+        }
+    }
 }

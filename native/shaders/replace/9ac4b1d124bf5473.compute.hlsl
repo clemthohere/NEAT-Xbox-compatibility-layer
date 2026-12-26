@@ -203,6 +203,8 @@
 // - As f22a's: the resources' register numbers, the record bits' meaning, which scenes T5 +0x60 and +0xc0 are, and
 //   whether the order-dependent accumulator values (ties, v19's bit 31) differ visibly under a host traversal.
 
+#include "facing_walk.hlsli"
+
 static uint _583;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -1362,14 +1364,24 @@ void comp_main()
                         {
                             _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             bool _1445 = (((((!(isnan(_651) || isnan(_651))) && (!(isnan(_654) || isnan(_654)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
-                            if (_1445)
+                            // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                            // F is read only as X > F and B < F, on a hit or a capped lane; X = 0.001 + cb +448.w (_1526).
+                            bool cap_ok2 = _cap >= 65535u;
+                            float x2 = 0.001000000047497451305389404296875f + asfloat(heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0));
+                            FacingFast ff2 = facing_walk_needed();
+                            if (_1445 && cap_ok2)
+                            {
+                                ff2 = facing_fast(_37, float3(_651, _654, _657), float3(_457, _468, _473), 10000.0f, 1176256512u, true, facing_band_end(x2, 1176256512u, 10000.0f), false);
+                            }
+                            bool walk2 = facing_walks(_1445, ff2);
+                            if (walk2)
                             {
                                 RayDesc _7ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                 // Site 2 (console entry 0x1818): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
                                 _1416.TraceRayInline(_37, 2u, 255u, _7ident);
                             }
                             uint _1451;
-                            _1451 = 1176256512u;
+                            _1451 = facing_front0(ff2, 1176256512u);
                             uint _1452;
                             bool _3323;
                             bool _3592;
@@ -1379,7 +1391,7 @@ void comp_main()
                             for (;;)
                             {
                                 bool _1454;
-                                if (_1445)
+                                if (walk2)
                                 {
                                     bool _1453 = _1416.Proceed();
                                     _1454 = _1453;
@@ -1427,12 +1439,17 @@ void comp_main()
                             {
                                 bool _1481;
                                 float _1482;
-                                if (_1445)
+                                if (walk2)
                                 {
                                     uint _1478 = _1416.CommittedStatus();
                                     float _1480 = _1416.CommittedRayT();
                                     _1481 = _1478 == 1u;
                                     _1482 = _1480;
+                                }
+                                else if (_1445)
+                                {
+                                    _1481 = ff2.hit;
+                                    _1482 = ff2.t;
                                 }
                                 else
                                 {
@@ -1539,14 +1556,24 @@ void comp_main()
                             {
                                 _47[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 bool _1635 = (((((!(isnan(_651) || isnan(_651))) && (!(isnan(_654) || isnan(_654)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_457) || isnan(_457)))) && (!(isnan(_468) || isnan(_468)))) && (!(isnan(_473) || isnan(_473)));
-                                if (_1635)
+                                // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                // F is read only as X > F and B < F, on a hit or a capped lane; X = cb +448.w + asfloat(_1371) (_1679).
+                                bool cap_ok3 = _cap >= 65535u;
+                                float x3 = asfloat(heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0)) + asfloat(_1371);
+                                FacingFast ff3 = facing_walk_needed();
+                                if (_1635 && cap_ok3)
+                                {
+                                    ff3 = facing_fast(_37, float3(_651, _654, _657), float3(_457, _468, _473), 10000.0f, 1176256512u, true, facing_band_end(x3, 1176256512u, 10000.0f), false);
+                                }
+                                bool walk3 = facing_walks(_1635, ff3);
+                                if (walk3)
                                 {
                                     RayDesc _8ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                     // Site 3 (console entry 0x2200): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
                                     _1606.TraceRayInline(_37, 2u, 255u, _8ident);
                                 }
                                 uint _1640;
-                                _1640 = 1176256512u;
+                                _1640 = facing_front0(ff3, 1176256512u);
                                 uint _1641;
                                 bool _3327;
                                 bool _3595;
@@ -1556,7 +1583,7 @@ void comp_main()
                                 for (;;)
                                 {
                                     bool _1643;
-                                    if (_1635)
+                                    if (walk3)
                                     {
                                         bool _1642 = _1606.Proceed();
                                         _1643 = _1642;
@@ -1600,12 +1627,17 @@ void comp_main()
                                 {
                                     bool _1649;
                                     float _1650;
-                                    if (_1635)
+                                    if (walk3)
                                     {
                                         uint _1646 = _1606.CommittedStatus();
                                         float _1648 = _1606.CommittedRayT();
                                         _1649 = _1646 == 1u;
                                         _1650 = _1648;
+                                    }
+                                    else if (_1635)
+                                    {
+                                        _1649 = ff3.hit;
+                                        _1650 = ff3.t;
                                     }
                                     else
                                     {

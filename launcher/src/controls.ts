@@ -549,7 +549,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); Intel XeSS runs at 2× on NVIDIA GPUs.',
   scaling_mode: "The game's own render size as a part of the output size; while DLSS or XeSS upscales, its size is used instead.",
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
-  frame_warp: 'Experimental Reflex 2 Frame Warp. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, an NVIDIA-signed nvngx_latewarp.dll in the dlss folder, and an active upscaler. Works without Frame Generation or with DLSS Frame Generation; unsupported with XeSS Frame Generation. Off by default.',
+  frame_warp: 'Experimental Reflex 2 Frame Warp. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, your own copy of nvngx_latewarp.dll in dlss\\, and an active upscaler. Works without Frame Generation or with DLSS Frame Generation; unsupported with XeSS Frame Generation. Off by default.',
   frame_warp_reach: 'Limits how far Reflex 2 Frame Warp can rotate each frame (1.0°–4.0°). Default 1.9° matches the NGX single-pass gather kernel; higher values may cause edge artifacts.',
   neural_rendering_scale: 'At 25%, DLSS 5 processes fewer pixels for higher FPS, though lighting and fine detail may look softer. Display resolution stays the same.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',

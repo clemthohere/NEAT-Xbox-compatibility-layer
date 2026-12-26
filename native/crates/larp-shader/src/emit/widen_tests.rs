@@ -166,8 +166,8 @@ fn an_scc_join_around_a_group_barrier_in_several_waves_is_refused_not_widened() 
     }
 }
 
-/// The constant-cost classifier uses lane pairs (reversible via `LARP_PAIRED_SHADOWS=0`);
-/// the screen-space trace needs the full tile on Wave32 and has the guarded read of LDS[0]
+/// The constant-cost classifier keeps lane pairs (0.6.3's rule and larp-RT's); the
+/// screen-space trace needs the full tile on Wave32 and has the guarded read of LDS[0]
 /// (VODKA #468).
 #[test]
 fn local_shadow_tiles_keep_lane_pairs_with_the_trace_lds_guard() {
@@ -189,12 +189,63 @@ fn reflection_prepasses_keep_wave_exchange_and_guard_idle_reads() {
     use super::by_hash::Rule;
     let whole: &[(u64, Rule)] = include!("by_hash/whole.rs");
     let idle: &[u64] = include!("by_hash/idle_lds_reads.rs");
-    for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b] {
+    let prepasses = [
+        0xfd83_93c7_f4e0_e3da, // CS_RayPrePass_Opaque
+        0x7168_dd78_1ca7_efb9, // CS_RayPrePass_Opaque_SSR
+        0xd2b1_69b8_2f67_ec5b, // CS_RayPrePass_Alpha
+        0xedb8_e662_37fc_38e6, // CS_RayPrePass_Alpha_SSR
+        0x0494_59e0_c78e_0d50, // CS_RayPrePass_Water
+        0x1127_6d0c_8bbe_180a, // CS_RayPrePass_Water_SSR
+    ];
+    for hash in prepasses {
         let matches: Vec<_> = whole.iter().filter(|e| e.0 == hash).map(|e| e.1).collect();
-        assert_eq!(matches, [Rule::WaveWide]);
+        assert_eq!(matches, [Rule::WaveWide], "{hash:016x}");
+        assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1, "{hash:016x}");
     }
-    for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b, 0x3499_2f2b_65a7_89a5, 0x6735_3810_417f_6c19] {
+    for hash in [0x3499_2f2b_65a7_89a5, 0x6735_3810_417f_6c19] {
         assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1);
+    }
+}
+
+#[test]
+fn shadow_mask_tiling_volumetric_and_ambient_sky_siblings_have_matching_rules() {
+    use super::by_hash::Rule;
+    let whole: &[(u64, Rule)] = include!("by_hash/whole.rs");
+    let idle: &[u64] = include!("by_hash/idle_lds_reads.rs");
+    let gone: &[u64] = include!("by_hash/stripped_gone.rs");
+
+    for (hash, rule, in_idle, in_gone) in [
+        // SampleHairScreenSpace siblings of CS_GenerateShadowMasks*
+        (0x888a_f37a_584a_cf98, Some(Rule::WaveWide), true, false),
+        (0x2889_c213_28c6_9e58, Some(Rule::WaveWide), true, false),
+        // Tiling generator siblings of CS_Tiling_Generate_Opaque
+        (0xa14c_1da4_be7b_9837, Some(Rule::ConsoleBranches), false, false),
+        (0x5e7c_d6d3_557a_6c35, Some(Rule::ConsoleBranches), false, false),
+        (0xac11_be2c_8599_804e, Some(Rule::ConsoleBranches), false, false),
+        // Volumetric resolve & material tile classification
+        (0x89ed_0b98_1f99_573c, Some(Rule::WaveWide), false, false),
+        (0xbad0_1f53_f532_48e5, Some(Rule::WaveWide), true, false),
+        // AmbientMapSkyClassified 64/128 siblings of 16/32
+        (0x407d_9e8a_4dae_72e5, None, true, true),
+        (0x504f_6fdf_9166_0520, None, true, true),
+        // TemporalResolve1 siblings (idle LDS reads)
+        (0x0ffd_3b91_1e35_e7d0, None, true, false),
+        (0x6547_aeee_f562_cc81, None, true, false),
+        (0xcdaa_46da_629c_a631, None, true, false),
+    ] {
+        let found: Vec<_> = whole.iter().filter(|e| e.0 == hash).map(|e| e.1).collect();
+        let expected_whole: Vec<_> = rule.into_iter().collect();
+        assert_eq!(found, expected_whole, "{hash:016x} whole.rs");
+        assert_eq!(
+            idle.iter().filter(|&&v| v == hash).count(),
+            usize::from(in_idle),
+            "{hash:016x} idle_lds_reads.rs"
+        );
+        assert_eq!(
+            gone.iter().filter(|&&v| v == hash).count(),
+            usize::from(in_gone),
+            "{hash:016x} stripped_gone.rs"
+        );
     }
 }
 
