@@ -82,6 +82,8 @@ fn say(words: &[u32]) {
     let word = |at: usize| words[at / 4];
     let real = |at: usize| f32::from_bits(word(at));
     let three = |at: usize| [real(at), real(at + 4), real(at + 8)];
+    /// OFF_LOOK of `shaders/paths/shared.hlsli`, 640 bytes behind OFF_PATH, which lies at 1024 here.
+    const LOOK: usize = 1024 + 640;
     tracing::info!(
         tick = word(0),
         picture = ?[word(16), word(20)],
@@ -93,6 +95,9 @@ fn say(words: &[u32]) {
         sun_on = word(60),
         sun_rgb = ?three(64),
         lamps = word(76),
+        // (Counted by "lampsCopy", OFF_LOOK: of the lamp's word at 24 the bits 0x20000 and 0x4000000.)
+        lamps_for_people_alone = word(LOOK),
+        lamps_not_for_people = word(LOOK + 9 * 4),
         lamp_tick = word(92),
         sky_tick = word(96),
         camera = ?three(80),
