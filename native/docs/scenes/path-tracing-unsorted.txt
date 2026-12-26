@@ -5,6 +5,7 @@ go street -652.87 -182.82 2.39 -
 clock 12:00
 weather sunny
 player hide
+camera -652.87 -185.7 3.9 -6 0
 set path_tracing normal
 wait 60
 ready 60

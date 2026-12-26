@@ -22,7 +22,9 @@
 #                               is empty
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to
 # ten seconds after the last one the scene's camera, stopped time and hidden player are let go, and the title does not end
-# before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is sent away.
+# before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is sent away, but its
+# cinematic one can come in its place after half a minute without a touch: a scene whose pictures or times are compared
+# names a camera of its own.
 #
 # Run with (an exact build 1.0.2.1 only; any other build logs why the scene was not run and plays as usual):
 #   set LARP_SCENE=WORK\ref\hustler\docs\scenes\test-spot.txt
