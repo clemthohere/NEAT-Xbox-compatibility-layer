@@ -1057,12 +1057,15 @@ function formatSliderReadout(
   }
 }
 
+/** Without a size of the player's the game keeps the console's, whatever the screen has. */
+const consoleOutput = 'Console default (4K on Series X)'
+
 function renderResolutionSelectHtml(id: string): string {
   const resDef = definitions.get('resolution')
   const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
   const opts: [string, string][] = [
-    ['default', 'Desktop'],
+    ['default', consoleOutput],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -1351,7 +1354,7 @@ function renderQuickGraphicsInner(): string {
           { value: 'series-x', label: 'Series X' },
         ]),
       )}
-      ${row('Resolution', 'Game window size.', renderResolutionSelectHtml('quick-resolution'))}
+      ${row('Resolution', 'Size of the finished picture. More than your screen has is smoother, but slower.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
         'Upscaler',
         'Draws at a lower resolution and upscales the picture.',
@@ -1593,7 +1596,7 @@ function renderTitleSettingRow(def: Definition): string {
           [
             'default',
             isRes
-              ? 'Desktop'
+              ? consoleOutput
               : def.defaultDetail === 'game'
                 ? 'Game default'
                 : def.defaultDetail

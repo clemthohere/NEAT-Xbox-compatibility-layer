@@ -399,7 +399,7 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr_peak_nits: 'The brightest your display can show. Display takes what Windows reports, so run Windows HDR Calibration once.',
   hdr_game_nits: 'How bright white is in the scene, in nits (203 is the reference).',
   hdr_paper_white: 'HUD, menu, and overlay brightness in HDR (80–500 nits).',
-  resolution: 'Output display resolution.',
+  resolution: 'Size of the finished picture. More than your screen has is smoother, but slower.',
   frame_rate: 'The most frames the game itself draws in a second. Generated frames come on top.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with NVIDIA DLSS or Intel XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
