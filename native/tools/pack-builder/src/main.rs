@@ -485,7 +485,11 @@ fn root_code(root: RootType) -> u32 {
 /// the dxil list to be empty. The digest at the end is a plain BLAKE3 of
 /// the body; the cache's is keyed by its translation key, which this
 /// renderer does not check (`render/bindings.rs` strips 32 bytes).
-fn encode_bindings(host: &HostShader) -> Vec<u8> {
+///
+/// `named`: every view the program reads is one of its tables' or a root view, so that the
+/// renderer knows from what is bound what the program can touch (bit 2 of the flags, which only
+/// Hustler's packs have: without it nothing is known).
+fn encode_bindings(host: &HostShader, named: bool) -> Vec<u8> {
     const STAGES: [HwStage; 8] = [
         HwStage::Ls,
         HwStage::Hs,
@@ -602,7 +606,7 @@ fn encode_bindings(host: &HostShader) -> Vec<u8> {
     }
     word(
         &mut out,
-        u32::from(host.packed_shifts) | u32::from(host.direct_tables) << 1,
+        u32::from(host.packed_shifts) | u32::from(host.direct_tables) << 1 | u32::from(named) << 2,
     );
     word(&mut out, u32::from(host.raw_uav_shift_base));
     let digest = blake3::hash(&out);
@@ -664,8 +668,9 @@ fn hustler_host(mut host: HostShader) -> HostShader {
 /// written by hand stands in place of the translation's code, and keeps only
 /// the roots that code binds (`shader_replace::bound`, as `pack_piece`'s
 /// finishing does in LarpSandwich_Native's `larp-gpu`).
-/// (`raw`: the other code that runs with the same roots, [`FORM_RAW`].)
-fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Option<&[u8]>) -> Result<EntryOut, String> {
+/// (`raw`: the other code that runs with the same roots, [`FORM_RAW`]; `named` as in
+/// [`encode_bindings`], which is not known of a program written by hand.)
+fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Option<&[u8]>, named: bool) -> Result<EntryOut, String> {
     if ours {
         let (mut read, mut written) = (
             larp_gpu::shader_replace::bound(&host.dxil, 't')?,
@@ -683,7 +688,7 @@ fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Op
     }
     host = hustler_host(host);
     let mark = fingerprint(&host);
-    let bindings = encode_bindings(&host);
+    let bindings = encode_bindings(&host, named && !ours);
     let read = Bindings::read(&bindings)?;
     if read.stage != bindings_stage(pack_stage) {
         return Err(format!(
@@ -1043,7 +1048,11 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         && ["vertex", "pixel", "compute", "mesh"]
             .iter()
             .any(|s| larp_gpu::shader_replace::has(&hex, s));
-    let made = match run(false, lean(&hex, emit::host_nvidia())) {
+    // (What the thread's last program left behind is not this one's.)
+    emit::reads_views_by_number();
+    let made = run(false, lean(&hex, emit::host_nvidia()));
+    let named = !emit::reads_views_by_number();
+    let made = match made {
         Ok(host) => Some((host, None)),
         Err(why) => {
             let by_hand = ready.then(|| {
@@ -1081,7 +1090,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         // What the renderer cannot bind is no reason to go without the program where there is a translation of it.
         if ours
             && untranslated.is_none()
-            && let Err(why) = finished(f.hash, stage_byte, by_hand.clone(), true, None)
+            && let Err(why) = finished(f.hash, stage_byte, by_hand.clone(), true, None, false)
         {
             notes.push(format!("{hex}: the hand-written program is not taken: {why}"));
             ours = false;
@@ -1093,7 +1102,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                 Err(why) => notes.push(format!("{hex}: no raw version: {why}")),
             }
             if stage == HwStage::Ps && untranslated.is_none() {
-                spare = finished(f.hash, stage_byte, host.clone(), false, None).ok();
+                spare = finished(f.hash, stage_byte, host.clone(), false, None, named).ok();
             }
         }
         let host = if ours {
@@ -1137,7 +1146,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
             ));
         }
         if usable {
-            match finished(f.hash, stage_byte, host, ours, raw.as_deref()) {
+            match finished(f.hash, stage_byte, host, ours, raw.as_deref(), named) {
                 Ok(e) => {
                     if only {
                         if let Some(text) = &mut info {
@@ -1166,8 +1175,9 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         }
     }
     if stage == HwStage::Ps {
+        emit::reads_views_by_number();
         match run(true, false) {
-            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false, None) {
+            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false, None, !emit::reads_views_by_number()) {
                 Ok(e) => entries.push(e),
                 Err(why) => failures.push(format!("{:016x} quad: {why}", f.hash)),
             },
@@ -1866,6 +1876,8 @@ fn run() -> Result<(), String> {
         joined_held,
         pack_path.display()
     );
+    let named = entries.iter().filter(|e| e.form == FORM_USUAL && Bindings::read(&e.bindings).is_ok_and(|b| b.named)).count();
+    println!("views        {named} programs read only what is bound for them");
     // Which of the HDR programs took the player's words (Sandwich 165078c's pack report):
     // every program is translated afresh here, so the join is in or out by what its sites matched.
     let hdr_taken = larp_shader::emit::hdr_join::ALL
@@ -1941,9 +1953,11 @@ mod tests {
     #[test]
     fn an_empty_interfaces_bindings_read_back() {
         let host = empty_host(HwStage::Cs);
-        let read = Bindings::read(&encode_bindings(&host)).unwrap();
+        let read = Bindings::read(&encode_bindings(&host, false)).unwrap();
         assert_eq!(read.stage, PackStage::Compute);
         assert_eq!(read.word_count(), 0);
+        assert!(!read.named);
+        assert!(Bindings::read(&encode_bindings(&host, true)).unwrap().named);
     }
 
     #[test]
@@ -1968,7 +1982,7 @@ mod tests {
             host.root_uavs.contains(&254),
             "the pool stands with the places"
         );
-        let read = Bindings::read(&encode_bindings(&host)).unwrap();
+        let read = Bindings::read(&encode_bindings(&host, false)).unwrap();
         assert_eq!(read.structures.len(), 1);
         assert!(read.structures[0].places && read.structures[0].entry == 3);
         assert!(
@@ -2005,7 +2019,7 @@ mod tests {
     fn a_written_pack_is_found_by_the_renderer() {
         let mut host = empty_host(HwStage::Ps);
         host.dxil = b"DXBCfake".to_vec();
-        let entry = finished(7, STAGE_PIXEL, host, false, None).unwrap();
+        let entry = finished(7, STAGE_PIXEL, host, false, None, false).unwrap();
         let dir = std::env::temp_dir().join(format!("pack-builder-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("render.pack");
