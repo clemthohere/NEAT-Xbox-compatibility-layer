@@ -47,6 +47,10 @@ pub(crate) fn keep_for_a_scene(on: bool) {
     OF_A_SCENE.store(on, Ordering::Relaxed);
 }
 
+pub(super) fn of_a_scene() -> bool {
+    OF_A_SCENE.load(Ordering::Relaxed)
+}
+
 pub(super) fn installed() -> bool {
     AT.get().is_some()
 }
