@@ -573,6 +573,11 @@ impl<'a> List<'a> {
         unsafe { self.tell(&[], move |l, _: &[u64]| to.with(|to| l.SetPipelineState(to)), false) }
     }
 
+    pub(crate) unsafe fn SetPipelineState1(&self, to: &ID3D12StateObject) {
+        let to = Bare::of(to);
+        unsafe { self.tell(&[], move |l, _: &[u64]| to.with(|to| l.SetPipelineState1(to)), false) }
+    }
+
     /// One call of `Barrier`, for memory and for textures.
     pub(crate) unsafe fn barriers(&self, memory: &[D3D12_GLOBAL_BARRIER], textures: &[D3D12_TEXTURE_BARRIER]) {
         /// Nobody has more than so many for memory.
