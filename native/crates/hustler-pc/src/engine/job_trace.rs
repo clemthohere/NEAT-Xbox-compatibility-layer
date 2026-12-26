@@ -33,6 +33,9 @@ enum Kind {
     Sleep = 6,
     /// The number says which ([`Mark`]).
     Mark = 7,
+    /// Function (a place in the program), what it is called with: what a job of the engine's graphs or of its loops really does. They have a few
+    /// functions between them that call this one.
+    Inner = 8,
 }
 
 /// What the renderer's hooks say.
@@ -136,6 +139,34 @@ unsafe extern "system" fn run(job: usize) -> u8 {
     let done = unsafe { run(job) };
     tape().write(Kind::Job, behind.len() as u32, from, ticks(), [job as u64, place(function)], behind);
     done
+}
+
+/// A node of a graph runs: `and rcx, -16; call [rbx+0x50]`.
+#[unsafe(naked)]
+unsafe extern "system" fn node_runs() {
+    core::arch::naked_asm!("and rcx, -16", "mov r8, [rbx + 0x50]", "jmp {inner}", inner = sym inner)
+}
+/// A piece of a loop runs: `and rcx, -16; call [rsi+0x30]`.
+#[unsafe(naked)]
+unsafe extern "system" fn piece_runs() {
+    core::arch::naked_asm!("and rcx, -16", "mov r8, [rsi + 0x30]", "jmp {inner}", inner = sym inner)
+}
+/// Another kind of them: `call [rsi+0xB0]`.
+#[unsafe(naked)]
+unsafe extern "system" fn part_runs() {
+    core::arch::naked_asm!("mov r8, [rsi + 0xB0]", "jmp {inner}", inner = sym inner)
+}
+
+unsafe extern "system" fn inner(with: usize, and: usize, function: usize) -> usize {
+    // SAFETY: the function the engine would call here, with what it has in the registers for it.
+    let it = || unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize) -> usize>(function)(with, and) };
+    if !ON.load(Relaxed) {
+        return it();
+    }
+    let from = ticks();
+    let came = it();
+    tape().write(Kind::Inner, 0, from, ticks(), [place(function), with as u64], &[]);
+    came
 }
 
 type Queue = unsafe extern "system" fn(usize, usize);
@@ -305,8 +336,15 @@ fn written(file: &std::path::Path, second: u64, tapes: &[&Tape]) -> std::io::Res
     Ok(all)
 }
 
-/// Where a job is run, and where it goes into a queue without another before it: the bytes there, and the function of a call.
-const RUNS: (usize, [u8; 5]) = (0x0221_C297, [0x48, 0x89, 0xD9, 0xFF, 0x13]);
+/// Where a job, or the function behind one, is run: the bytes there, and what is called instead.
+const RUNS: [(usize, &[u8], unsafe extern "system" fn()); 5] = [
+    (0x0221_C297, &[0x48, 0x89, 0xD9, 0xFF, 0x13], runs),
+    (0x0006_3E71, &[0x48, 0x83, 0xE1, 0xF0, 0xFF, 0x53, 0x50], node_runs),
+    (0x0257_0357, &[0x48, 0x83, 0xE1, 0xF0, 0xFF, 0x56, 0x30], piece_runs),
+    (0x0256_FB7D, &[0xFF, 0x96, 0xB0, 0, 0, 0], part_runs),
+    (0x0256_FBD9, &[0xFF, 0x96, 0xB0, 0, 0, 0], part_runs),
+];
+/// Where a job goes into a queue without another before it: calls of one function.
 const QUEUES: [(usize, [u8; 5]); 3] = [(0x04DA_415C, [0xE8, 0x3F, 0, 0, 0]), (0x050F_6BE1, [0xE8, 0xBA, 0xD5, 0xCA, 0xFF]), (0x0527_1933, [0xE8, 0x68, 0x28, 0xB3, 0xFF])];
 const QUEUES_TO: usize = 0x04DA_41A0;
 
@@ -323,7 +361,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let failed = |at: usize, e: larp_loader::DetourError| format!("the engine: its jobs at +{at:#x}: {e}");
     // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do. The addresses are the program's own of the system's.
     unsafe {
-        larp_loader::call_instead(base + RUNS.0, &RUNS.1, runs as *const () as usize).map_err(|e| failed(RUNS.0, e))?;
+        for (at, is, ours) in RUNS {
+            larp_loader::call_instead(base + at, is, ours as usize).map_err(|e| failed(at, e))?;
+        }
         for (at, is) in &QUEUES {
             larp_loader::call_site(base + at, is, queue as *const () as usize).map_err(|e| failed(*at, e))?;
         }

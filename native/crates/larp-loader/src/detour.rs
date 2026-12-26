@@ -281,14 +281,18 @@ pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), 
     unsafe { retarget(target, 0xE9, old, hook) }
 }
 
-/// Puts a call of `hook` in the place of the five bytes `old` at `target`, whole instructions of which none looks at where it stands. What they did
-/// is `hook`'s to do, with the registers and the stack as they find them, but for the return address on top.
+/// Puts a call of `hook` in the place of the bytes `old` at `target`: five or more, whole instructions of which none looks at where it stands. What
+/// they did is `hook`'s to do, with the registers and the stack as they find them, but for the return address on top.
 ///
 /// # Safety
 /// As [`call_site`], for any such instructions where the stack is as a call wants it.
-pub unsafe fn call_instead(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    let mut new = [0xE8; 5];
-    new[1..].copy_from_slice(&reach(target, hook)?.to_le_bytes());
+pub unsafe fn call_instead(target: usize, old: &[u8], hook: usize) -> Result<(), DetourError> {
+    if old.len() < 5 {
+        return Err(DetourError::Length(old.len()));
+    }
+    let mut new = vec![0x90; old.len()];
+    new[0] = 0xE8;
+    new[1..5].copy_from_slice(&reach(target, hook)?.to_le_bytes());
     // SAFETY: as this function's contract; the bytes are compared.
     unsafe { patch(target, old, &new) }
 }
