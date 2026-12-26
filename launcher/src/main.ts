@@ -308,6 +308,7 @@ const CONCRETE_TITLE_DEFAULTS: Record<string, string> = {
   display_mode: 'borderless',
   hdr: 'off',
   frame_rate: '30',
+  path_tracing: 'off',
   upscaler: 'dlss',
   upscaler_mode: 'performance',
   upscaler_sharpening: '0.2',
@@ -362,6 +363,10 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
+function isPathTraced(): boolean {
+  return !['default', 'off'].includes(settingValue('path_tracing'))
+}
+
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
   const up = settingValue('upscaler')
@@ -372,10 +377,15 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
   const noDlss = up === 'off' || up === 'xess'
-  if (key === 'ray_reconstruction' && noDlss) {
+  if ((key === 'ray_reconstruction' || key === 'path_tracing') && noDlss) {
     return { disabled: true, offHint: 'Only when Upscaler is set to DLSS.' }
   }
+  const pathTraced = !noDlss && isPathTraced()
+  if (key === 'ray_reconstruction' && pathTraced) {
+    return { disabled: true, offHint: 'Path tracing keeps it on.' }
+  }
   if (key === 'rr_raw' || key === 'reflection_rays') {
+    if (pathTraced) return { disabled: true, offHint: 'Path tracing makes the reflections.' }
     if (noDlss || settingValue('ray_reconstruction') === 'off') {
       return { disabled: true, offHint: 'Only with DLSS Ray Reconstruction.' }
     }
@@ -756,7 +766,7 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? 'A native Windows program · DLSS Ray Reconstruction with raw reflections · Frame generation up to 6×'
+        ? 'A native Windows program · Path tracing and DLSS Ray Reconstruction · Frame generation up to 6×'
         : 'Two steps: point NEAT at the game and at neat.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
@@ -833,7 +843,9 @@ function loadoutSummary(): string {
     const mode = settingValue('upscaler_mode')
     const modeLabel = mode === 'default' ? '' : ' ' + formatChoiceLabel(mode).replace(/\s*\(Experimental\)$/, '')
     parts.push(formatChoiceLabel(up) + modeLabel)
-    if (up === 'dlss' && settingValue('ray_reconstruction') !== 'off') {
+    if (up === 'dlss' && isPathTraced()) {
+      parts.push('Path tracing')
+    } else if (up === 'dlss' && settingValue('ray_reconstruction') !== 'off') {
       parts.push('RR')
     }
   }
@@ -1276,7 +1288,7 @@ function requiredRuntimeIds(): string[] {
   const usesDlss = up === 'dlss' || (up === 'default' && isNvidiaGpu())
 
   if (usesDlss) ids.push('dlss')
-  if (usesDlss && settingValue('ray_reconstruction') !== 'off') ids.push('dlss-rr')
+  if (usesDlss && (settingValue('ray_reconstruction') !== 'off' || isPathTraced())) ids.push('dlss-rr')
   if (up === 'xess' || (fgActive && gen === 'xess')) ids.push('xess')
   if (fgActive && gen !== 'xess') ids.push('streamline')
   return ids
@@ -1316,6 +1328,7 @@ function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const rr = settingValue('ray_reconstruction')
   const rrDim = getFieldDimState('ray_reconstruction')
+  const ptDim = getFieldDimState('path_tracing')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
@@ -1350,6 +1363,11 @@ function renderQuickGraphicsInner(): string {
         'Ray Reconstruction',
         rrDim.disabled && rrDim.offHint ? rrDim.offHint : 'DLSS AI denoiser for ray-traced shadows and reflections.',
         renderSegmentedHtml('setting', 'ray_reconstruction', rr, segmentedTitleControls.ray_reconstruction, rrDim.disabled),
+      )}
+      ${row(
+        'Path tracing',
+        ptDim.disabled && ptDim.offHint ? ptDim.offHint : 'All light follows real rays: the best picture, for about half more time a frame.',
+        renderSegmentedHtml('setting', 'path_tracing', settingValue('path_tracing'), segmentedTitleControls.path_tracing, ptDim.disabled),
       )}
       ${row(
         'Frame generation',

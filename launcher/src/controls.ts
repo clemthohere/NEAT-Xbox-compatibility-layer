@@ -333,6 +333,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
   'console',
+  'path_tracing',
   'display_mode',
   'hdr',
   'hdr_tonemap',
@@ -401,6 +402,7 @@ export const advancedOverrideFields: string[] = ['ultimateEdition', 'viceCityPac
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
+  path_tracing: 'All light, shadows and reflections follow real rays: the best picture there is, for about half more time a frame. Needs DLSS, and turns Ray Reconstruction on.',
   hdr_tonemap: 'How bright scenes are fitted to your HDR display. Game keeps the picture as its makers graded it; the others reach further into the display\'s range. More HDR rows are in the F10 menu.',
   hdr_peak_nits: 'The brightest your display can show. Display takes what Windows reports, so run Windows HDR Calibration once.',
   hdr_game_nits: 'How bright white is in the scene, in nits (203 is the reference).',
@@ -447,6 +449,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   hdr: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+  ],
+  path_tracing: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'light', label: 'Light' },
+    { value: 'normal', label: 'Normal' },
+    { value: 'high', label: 'High' },
+    { value: 'max', label: 'Max' },
   ],
   frame_rate: [
     { value: '20', label: '20' },
