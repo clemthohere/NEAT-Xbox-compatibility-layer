@@ -1255,8 +1255,12 @@ extern "system" fn ingame_tick(state: usize) -> usize {
             }
         }));
     }
+    use crate::engine::job_trace::{Mark, mark};
+    mark(Mark::Waits);
     super::reflex::tick_begin();
+    mark(Mark::Tick);
     let result = original!(O_INGAME_TICK, fn(usize) -> usize, state);
+    mark(Mark::Ticked);
     super::reflex::tick_end();
     result
 }

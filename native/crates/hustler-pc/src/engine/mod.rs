@@ -14,6 +14,7 @@ pub mod effects;
 pub mod exit_game;
 pub mod first_person;
 mod hair;
+pub(crate) mod job_trace;
 pub(crate) mod jobs;
 mod occlusion;
 pub(crate) mod order;
@@ -104,6 +105,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         reflections::install(base)?;
         jobs::install(base)?;
+        job_trace::install(base)?;
         order::install(base, hooks)?;
         ray_scene::install(base)?;
         effects::install(base)?;

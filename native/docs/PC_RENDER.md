@@ -750,6 +750,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, takes the next leaf whole, and reads the pictures as coarse |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
+| `LARP_PC_JOB_WORKERS=8x8` | how many workers the engine's two pools have, 8 and 5 of its own (`engine/jobs.rs`) |
+| `LARP_PC_JOB_TRACE=<file>[,<seconds>[,<frames>]]` | every job, wait and wake of the engine's threads for so many frames (40), so long (90) after the world was first drawn, in a file (`engine/job_trace.rs`; about 0.5 MB a frame) |
 | `LARP_PC_RENDER_BARRIERS=draws`, `dispatches`, `every` | each of these waits for all before it, to see what waiting costs the card (a frame written down says at each call what it waited for: `WAITS`) |
 | `LARP_PC_RENDER_TAPE=0`, `=2` | whoever records a job makes the driver's calls (and asks it for the size of each update of a structure); every list goes over a tape, for tests |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |

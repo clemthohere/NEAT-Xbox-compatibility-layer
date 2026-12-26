@@ -10,6 +10,8 @@
 //!
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
+//!
+//! `LARP_PC_JOB_WORKERS=<first>x<second>` gives the two pools other numbers of workers than the engine's 8 and 5, up to [`WORKERS_MOST`] each.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -31,6 +33,17 @@ const WAKES: Call = Call { at: 0x04DA_42B1, is: [0xE8, 0x7A, 0x16, 0x26, 0xFB], 
 
 /// The two pools that have more than one worker. They stand one behind the other, and each takes from the other when it has nothing itself.
 const POOLS: usize = 0x071B_FD00;
+
+/// What the engine makes those two from: the last queue's number, how many workers, and how the system is to prefer them.
+const MADE_FROM: [(usize, [u32; 3]); 2] = [(0x0618_8D28, [6, 8, 2]), (0x0618_8D40, [6, 5, 2])];
+/// Some of the engine's jobs keep things by their worker's number in its pool, in tables of eight places that both pools share.
+const WORKERS_MOST: u32 = 8;
+
+fn workers(text: &str) -> Option<[u32; 2]> {
+    let (first, second) = text.trim().split_once('x')?;
+    let one = |n: &str| n.trim().parse().ok().filter(|n| (1..=WORKERS_MOST).contains(n));
+    Some([one(first)?, one(second)?])
+}
 
 /// The engine's functions behind those calls.
 static TAKE: AtomicUsize = AtomicUsize::new(0);
@@ -407,6 +420,19 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         vec![USUAL]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
+    if let Ok(asked) = std::env::var("LARP_PC_JOB_WORKERS") {
+        match workers(&asked) {
+            Some(wanted) => {
+                for ((at, is), count) in MADE_FROM.into_iter().zip(wanted) {
+                    let bytes = |words: [u32; 3]| words.map(u32::to_le_bytes).concat();
+                    // SAFETY: by contract; the bytes are compared, and nothing has been made from them yet.
+                    unsafe { super::change(base, at, &bytes(is), &bytes([is[0], count, is[2]]), "how many workers a pool has")? };
+                }
+                tracing::info!("the engine: its two pools have {wanted:?} workers");
+            }
+            None => tracing::warn!("the engine: LARP_PC_JOB_WORKERS={asked} says nothing: <first>x<second>, 1 to {WORKERS_MOST} each"),
+        }
+    }
     let _ = STATE.set(State::new(base, looks));
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
         engines.store(base + call.to, Release);
@@ -425,6 +451,14 @@ mod tests {
         for call in [ASKS, SLEEPS, WAKES] {
             let away = i32::from_le_bytes(call.is[1..].try_into().unwrap());
             assert_eq!((call.is[0], (call.at + 5).wrapping_add_signed(away as isize)), (0xE8, call.to));
+        }
+    }
+
+    #[test]
+    fn how_many_workers() {
+        assert_eq!((workers("8x5"), workers(" 8 x 8 ")), (Some([8, 5]), Some([8, 8])));
+        for not in ["", "8", "9x5", "8x0", "8x5x1", "ax5"] {
+            assert_eq!(workers(not), None, "{not}");
         }
     }
 
