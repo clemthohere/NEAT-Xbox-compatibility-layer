@@ -487,9 +487,8 @@ float3 albedo(Hit h, float footprint, out uint what)
     t.GetDimensions(0, size.x, size.y, mips);
     if (size.x < 1.0) return 0.32;
     float2 e = (b - a) * size, f = (c - a) * size;
-    float area = h.stretch * madeArea(slot, v), density = sqrt(abs(e.x * f.y - e.y * f.x) / max(area, 1e-6));
-    float lod = h.shaped && area > 0.0 ? log2(max(density * footprint, 1.0)) : mips - 5.0;
-    float3 colour = t.SampleLevel(wrapLinear, uv, clamp(lod, 0.0, max(mips - 1.0, 0.0))).rgb;
+    float area = h.stretch * madeArea(slot, v), density = h.shaped && area > 0.0 ? sqrt(abs(e.x * f.y - e.y * f.x) / max(area, 1e-6)) : 0.0;
+    float3 colour = t.SampleLevel(wrapLinear, uv, levelOf(density, footprint, mips)).rgb;
     if (family == 1u) colour = lerp(clamp(lum(colour), 0.08, 0.45), colour, 0.25); // people: tint masks
     what = 1;
     uint palette = recordWord(h.record, 60) & 0x7ffffffu;
