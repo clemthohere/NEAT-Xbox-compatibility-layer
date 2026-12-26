@@ -105,7 +105,8 @@
 //!    programs whose `link_key` gives one of its listed joined keys. Joined
 //!    halves are only kept when their bindings are the usual program's.
 //! 7. Mesh programs that wait less (`meshes.rs`): the pairs of `--pipelines` whose groups take so much of the card's room that it holds
-//!    few at a time stand in the pack a second time with two 16-bit values to a word, where that makes it hold more.
+//!    few at a time stand in the pack a second time with two 16-bit values to a word, where that makes it hold more; and beside the
+//!    translation of a few mesh programs stands one written by hand (`shaders/replace/meshes`).
 //!
 //! # `render.pipelines` is not made here
 //!
@@ -174,8 +175,11 @@ const FORM_JOINED: u8 = 2;
 /// The other code of a hand-written shadow program, for while Ray Reconstruction upscales (`render/raw_shadows.rs`): code alone, bound
 /// as the usual form is.
 const FORM_RAW: u8 = 3;
-/// One half of a mesh and pixel pair with two of its 16-bit values to a word ([`meshes`]): code alone, bound as the usual form is.
+/// One half of a mesh and pixel pair with two of its 16-bit values to a word, and a mesh program written by hand in the terms of its translation,
+/// as the usual one and as the packed one is ([`meshes`]): code alone, bound as the usual form is.
 const FORM_PACKED: u8 = 4;
+const FORM_WRITTEN: u8 = 5;
+const FORM_WRITTEN_PACKED: u8 = 6;
 /// The PC renderer's view heap (`render/views.rs`: `SLOTS`, `TITLE`/`NULL`).
 const VIEW_SLOTS: u32 = 1_000_000;
 const VIEW_TITLE: u32 = 606_782;
@@ -812,9 +816,9 @@ fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<Strin
     let modified = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
     let mut stale: Vec<Compile> = Vec::new();
     let (mut made, mut total) = (0usize, 0usize);
-    // The folder beside the replacements, into one of its name; and what can be compiled with two halves to a word, once more so.
+    // The folders beside the replacements, each into one of its name; and what can be compiled with two halves to a word, once more so.
     let mut folders = vec![(sources.to_path_buf(), out.to_path_buf())];
-    folders.extend([(sources.join(RAW_FOLDER), out.join(RAW_FOLDER))].into_iter().filter(|(from, _)| from.is_dir()));
+    folders.extend([RAW_FOLDER, meshes::FOLDER].map(|of| (sources.join(of), out.join(of))).into_iter().filter(|(from, _)| from.is_dir()));
     for (from, to) in &folders {
         let packed = to.join(meshes::PACKED_FOLDER);
         std::fs::create_dir_all(&packed).map_err(|e| format!("{}: {e}", packed.display()))?;
@@ -825,7 +829,8 @@ fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<Strin
                 continue;
             }
             let Some(profile) = replacement_profile(name) else { continue };
-            let both = std::fs::read_to_string(&path).is_ok_and(|text| text.contains(meshes::ASKS));
+            // (Those written for both have it from a file they share.)
+            let both = from.ends_with(meshes::FOLDER) || std::fs::read_to_string(&path).is_ok_and(|text| text.contains(meshes::ASKS));
             for (to, with) in [(to, None), (&packed, Some(meshes::ASKS))].into_iter().take(1 + usize::from(both)) {
                 total += 1;
                 let to = to.join(format!("{name}.dxil"));
@@ -1160,6 +1165,15 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
             ));
         }
         if usable {
+            // (A mesh program in the terms of its translation: written and measured for NVIDIA's cards.)
+            let written = if stage == HwStage::Ms && !ours && emit::host_nvidia() {
+                meshes::written(f.hash, &host, &host.dxil, false).unwrap_or_else(|why| {
+                    notes.push(format!("{hex}: the hand-written mesh program is not taken: {why}"));
+                    None
+                })
+            } else {
+                None
+            };
             match finished(f.hash, stage_byte, host, ours, raw.as_deref(), named) {
                 Ok(e) => {
                     if only {
@@ -1173,6 +1187,10 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                     if let Some(code) = raw {
                         let (hash, stage, mark) = (e.hash, e.stage, e.mark);
                         entries.push(EntryOut { hash, stage, form: FORM_RAW, mark, bindings: Vec::new(), code });
+                    }
+                    if let Some(code) = written {
+                        let (hash, stage, mark) = (e.hash, e.stage, e.mark);
+                        entries.push(EntryOut { hash, stage, form: FORM_WRITTEN, mark, bindings: Vec::new(), code });
                     }
                     by_hand_here = ours;
                     entries.push(e);
@@ -1855,15 +1873,22 @@ fn run() -> Result<(), String> {
     // Mesh programs that wait less: of the pairs the engine draws with, so only where they are known; and for the cards it was measured on.
     if let Some(pipes) = pipes.as_ref().filter(|_| emit::host_nvidia()) {
         let place: HashMap<u64, usize> = found.iter().enumerate().map(|(i, f)| (f.hash, i)).collect();
-        let note = meshes::pack_pairs(
+        let notes = meshes::pack_pairs(
             &mut entries,
             &pairs_of(pipes),
             &joined_keys,
             jobs,
             |hash, stage, usual| packed_one(&found[*place.get(&hash)?], stage, usual, by_hand.contains(&hash)),
+            |hash, packed| {
+                let f = &found[*place.get(&hash).ok_or("it is not in the game")?];
+                let host = as_usual(|| emit::translate(&f.bytes)).map_err(|e| e.to_string())?;
+                meshes::written(hash, &host, &packed.code, true)
+            },
         );
-        println!("meshes       {note}");
+        notes.iter().for_each(|note| println!("meshes       {note}"));
     }
+    let written = entries.iter().filter(|e| e.form == FORM_WRITTEN).count();
+    println!("meshes       {written} written by hand, {} of them with two halves to a word too", entries.iter().filter(|e| e.form == FORM_WRITTEN_PACKED).count());
 
     let out_dir = args.out.clone().expect("checked above");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;

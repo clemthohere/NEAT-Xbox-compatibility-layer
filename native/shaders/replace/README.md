@@ -13,10 +13,14 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
-The folder `raw` is the PC renderer's alone (`native/tools/pack-builder`): versions of the shadow programs that hand Ray Reconstruction their rays as they are.
+Two folders are the PC renderer's alone (`native/tools/pack-builder`):
+
+- `raw`: versions of the shadow programs that hand Ray Reconstruction their rays as they are.
+- `meshes`: mesh programs in the terms of the *usual* translation, not of the one a replacement stands in, so nothing of what is said here of tables and
+  sidecar files holds for them (`native/docs/PC_RENDER.md`, "Mesh programs written by hand").
 
 A source that asks for `PACKED_HALVES` (`packed_halves.hlsli`) is compiled once more with it, for pairs of mesh and pixel programs that hand 16-bit values on two to
-a word (`native/docs/PC_RENDER.md`, "Outputs that nothing reads").
+a word ("Outputs that nothing reads", there).
 
 ## The one rule: you replace the code, not the interface
 

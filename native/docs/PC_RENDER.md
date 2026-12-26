@@ -568,6 +568,27 @@ programs of a pair in this form or neither, and only where the card then holds m
 `LARP_MESH_PACK` has the values of `LARP_MESH_TRIM`. The pack has the form only for pairs of its list of pipelines that gain by it (`meshes.rs` of the pack builder, whose log
 says how many): for every program that could have one it would be half as large again.
 
+### Mesh programs written by hand
+
+`native/shaders/replace/meshes` (from Tequila) has mesh programs written in the terms of the *usual* translation: they read its words, registers and tables, views in the root signature and
+all, and hand on the same values. So nothing but the code changes. The pack has the translation as always and ours beside it (form 5, and 6 where the pair is packed), and the renderer takes
+ours: `LARP_NATIVE_MESHES=0` has it take the translation. The pack builder takes one only for NVIDIA's cards, if the translation binds what it was written for (a digest in
+`meshes.rs`) and if what it hands on is the same: names, kinds, columns, how each is weighed, the most vertices and triangles. Else its log says why, and the translation runs.
+
+What the translations are slow at is waiting for one word after the other, fifteen to twenty times in a row; ours ask for all that can be asked for at a time. Tequila's
+measurements with the draws of a frame by day, without their pixels, on an RTX 4080 (milliseconds; none of it was measured here yet):
+
+| program | draws, groups | usual form: translated, ours | packed form: translated, ours |
+|---|---|---|---|
+| `a6a6702e5c2a8ba9`, plants | 184, 2821 | 0.470, 0.285 | 0.355, 0.220 |
+| `df4b2c7798c14c90`, plants that flutter and give way | 302, 2768 | 0.616, 0.430 | 0.477, 0.334 |
+| `fd08d25a8c755b78`, things on one bone | 23, 633 | 0.188, 0.071 | 0.095, 0.037 |
+| `0a2ea81ca59d6510`, the same with less handed on | 132, 532 | 0.067, 0.026 | 0.067, 0.026 |
+| `29f7805ffefc2e63`, things on up to four bones | 36, 267 | 0.034, 0.019 | 0.034, 0.019 |
+
+Counts, triangles and `SV_Position` are the same bits as the translations' there. `SV_Position` has to be `precise`: the depth pass draws some of `fd08d25a8c755b78`'s pieces first, with
+`3cb9c0c4c2b74d03`, and the main pass tests against that depth, so with one bit less what is behind shows.
+
 ### Samplers in programs
 
 Most of the game's programs have samplers of their own ("static" ones, in the root signature). NVIDIA's driver has a table of all different ones, in the
@@ -907,6 +928,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_RUNS_ON=0` | with it: the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
+| `LARP_NATIVE_MESHES=0` | the translations run in the place of the mesh programs written by hand ("Mesh programs written by hand") |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
