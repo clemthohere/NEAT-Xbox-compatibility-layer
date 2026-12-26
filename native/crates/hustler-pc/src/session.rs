@@ -89,12 +89,13 @@ fn rate(times: &mut [f32], all: Duration, draws: u64) -> Option<[String; 2]> {
     let (seconds, each) = (all.as_secs_f64(), n as f64);
     Some([
         format!(
-            "times between presents over {n} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th {:.1}, longest {:.1}",
+            "times between presents over {n} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th {:.1}, longest {:.1}; {} took over 1.5 times the median",
             times[0],
             at(50),
             at(95),
             at(99),
-            times[last]
+            times[last],
+            times.iter().filter(|&&t| t > 1.5 * at(50)).count()
         ),
         format!("{:.1} fps, {:.1} ms/frame, {} draws/frame", each / seconds, seconds * 1000.0 / each, draws / n as u64),
     ])
@@ -131,7 +132,7 @@ mod tests {
         // A hundred frames: 95 of 20 ms, four of 40, one of 300.
         let mut times: Vec<f32> = (0..100).map(|n| if n == 50 { 300.0 } else if n % 25 == 3 { 40.0 } else { 20.0 }).collect();
         let [presents, fps] = rate(&mut times, Duration::from_secs(5), 512_345).unwrap();
-        assert_eq!(presents, "times between presents over 100 frames: shortest 20.0 ms, median 20.0, 95th percentile 20.0, 99th 40.0, longest 300.0");
+        assert_eq!(presents, "times between presents over 100 frames: shortest 20.0 ms, median 20.0, 95th percentile 20.0, 99th 40.0, longest 300.0; 5 took over 1.5 times the median");
         assert_eq!(fps, "20.0 fps, 50.0 ms/frame, 5123 draws/frame");
         assert!(rate(&mut [], Duration::from_secs(5), 1).is_none());
         let memory = in_use([7249 << 20, 11175 << 20, 898 << 20]);
