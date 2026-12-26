@@ -1009,11 +1009,10 @@ mod tests {
     #[test]
     fn the_test_spot_scene_parses_and_does_what_the_owner_asked() {
         let steps = parse(include_str!("../../../../docs/scenes/test-spot.txt")).unwrap();
-        assert!(matches!(steps[0], Step::Go(_)), "go first: {steps:?}");
+        assert!(matches!(steps[..2], [Step::Empty(true), Step::Go(_)]), "the streets first, then there: {steps:?}");
         for want in [
             Step::Clock(12, 0),
             Step::Weather("sunny".into()),
-            Step::Empty(true),
             Step::HidePlayer(true),
             Step::Freeze(true),
             Step::Wait(5000),
