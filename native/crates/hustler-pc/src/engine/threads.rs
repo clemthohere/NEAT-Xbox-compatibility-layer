@@ -35,10 +35,11 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Each recording thread has a second context for async compute, and the
+//! title has twelve track slots for all its contexts (the render thread's
+//! and five threads' two each are eleven). So the threads share as many as
+//! there is room for (`super::beside_shared`), or async compute is turned
+//! off by the title's own switch.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -859,7 +860,8 @@ fn asked(most: usize) -> Option<usize> {
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(base: usize) {
-    let Some(s) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender) else {
+    let hooks = larp_game::hooks::hooks(crate::title::BUILD);
+    let Some(s) = hooks.and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
@@ -897,17 +899,20 @@ pub fn recording_threads(base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+    let names = hooks.and_then(|h| h.render_phases.as_ref()).map_or(&[][..], |p| p.names);
+    match place(s, base, tls, threads, names) {
+        Ok((replayed, shared)) => tracing::info!(
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+            if shared == 0 { "off".to_owned() } else { format!("with {shared} contexts between them") }
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
-/// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+/// its five threads. The answer: how many setters are replayed, and how many
+/// contexts the threads share for async compute.
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, names: &'static [(u32, &'static str)]) -> Result<(usize, usize), String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -1009,7 +1014,10 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    let shared = unsafe { super::beside_shared::install(base, threads, names) };
+    if shared == 0 {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-    Ok(s.replay.len())
+    Ok((s.replay.len(), shared))
 }

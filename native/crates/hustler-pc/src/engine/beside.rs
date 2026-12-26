@@ -4,7 +4,8 @@
 //! `0x20`, `0x80`, `0x100` and `0x2000` (`0x10` belongs to none). The passes of those four know the way there, with their waits, and only the number leaves
 //! them out. It was found for the console's card, whose shader units have less to spare than an RTX card's while that sets up small triangles.
 //!
-//! It counts only while the title has its own five recording threads: with more there is no context for this work ([`super::threads`]).
+//! It counts only while there are contexts for this work: with the title's own five recording threads, or if more of them share some
+//! ([`super::beside_shared`]).
 //!
 //! `LARP_PC_BESIDE=<number>` (`0xFFFF`: all; `0`: none) is what holds instead.
 
@@ -36,7 +37,7 @@ pub(super) unsafe fn install(base: usize) {
     };
     // SAFETY: by contract; one whole instruction, compared first.
     match unsafe { super::change(base, WHICH, &takes(TITLES), &takes(which), "what is computed beside the drawing") } {
-        Ok(()) => tracing::info!("the engine: computed beside the drawing, with five recording threads: {which:#06x} (LARP_PC_BESIDE; the title's is {TITLES:#06x})"),
+        Ok(()) => tracing::info!("the engine: computed beside the drawing, if there are contexts for it: {which:#06x} (LARP_PC_BESIDE; the title's is {TITLES:#06x})"),
         Err(why) => tracing::warn!("{why}; it stays the title's"),
     }
 }

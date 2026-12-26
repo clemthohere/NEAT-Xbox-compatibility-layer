@@ -20,6 +20,7 @@
 //! threads, and pushed the lighting's off its processor twelve times a frame.
 //!
 //! `LARP_PC_JOB_ORDER=0` leaves all of it as the engine has it. What was measured is in the log either way.
+use super::beside_shared;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -268,12 +269,23 @@ impl State {
                 return None;
             }
             let threads = (self.threads as *const u32).read_volatile();
-            let chosen = if self.on && self.ahead.load(Relaxed) < threads / 2 { choice(&waits[..n], threads) } else { 0 };
+            let mut chosen = 0;
+            if self.on && self.ahead.load(Relaxed) < threads / 2 {
+                chosen = choice(&waits[..n], threads);
+                if chosen > 0 && !beside_shared::allows(kind(job(chosen))) {
+                    chosen = 0;
+                }
+                // (A thread that had to stand for a context takes the next one that needs none.)
+                if chosen == 0 && beside_shared::waits(kind(job(0))) {
+                    chosen = (1..n).find(|&k| waits[k].ready && !beside_shared::waits(kind(job(k)))).unwrap_or(0);
+                }
+            }
             if chosen > 0 {
                 put_first(slots, r.len, read, chosen);
                 self.ahead.fetch_add(1, Relaxed);
             }
             let kind = kind(job(0));
+            beside_shared::taken(kind);
             self.kinds.get(kind)?.taken.store(now, Relaxed);
             Some(Took { kind, ahead: chosen > 0 })
         }
@@ -364,8 +376,12 @@ extern "system" fn lock_to_take(ring: usize) -> usize {
 
 /// In place of the engine's call of a job.
 extern "system" fn record(what: usize) -> u64 {
-    // SAFETY: the function this stands in for, with its argument.
-    let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(RECORD.load(Acquire))(what) };
+    let engines = || {
+        // SAFETY: the function this stands in for, with its argument.
+        let answer = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(RECORD.load(Acquire))(what) };
+        beside_shared::ends();
+        answer
+    };
     // (The render thread has some of its own, which never were in the ring.)
     match (STATE.get(), TOOK.take()) {
         (Some(s), Some(took)) => s.record(took, engines),

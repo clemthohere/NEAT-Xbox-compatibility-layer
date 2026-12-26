@@ -92,6 +92,7 @@ given one change at a time: while a former one still waits, the next one does to
 | | |
 |---|---|
 | `threads` | eight recording threads instead of five |
+| `beside`, `beside_shared` | what is computed beside the drawing, and three contexts for it that eight recording threads share (off so far) |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |

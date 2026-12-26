@@ -9,6 +9,7 @@ use larp_game::hooks::{Function, Hooks};
 
 mod batch_contexts;
 mod beside;
+pub(crate) mod beside_shared;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
