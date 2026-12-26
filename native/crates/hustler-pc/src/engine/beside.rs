@@ -7,11 +7,52 @@
 //! It counts only while there are contexts for this work: with the title's own five recording threads, or if more of them share some
 //! ([`super::beside_shared`]).
 //!
-//! `LARP_PC_BESIDE=<number>` (`0xFFFF`: all; `0`: none) is what holds instead.
+//! `LARP_PC_BESIDE=<number>` (`0xFFFF`: all; `0`: none) is what holds instead. `beside=off` in `LARP_PC_TURNS` has none of them there for as long as a
+//! turn lasts ([`super::turns`]).
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+
+use crate::title::{get, put};
 
 /// `mov eax, 0DE4Fh`, in the initializer that puts it down for the passes to ask.
 const WHICH: usize = 0x01CA_31F0;
 const TITLES: u16 = 0xDE4F;
+
+/// Where the passes find it.
+const ASKED: usize = 0x76B_8FE0;
+/// Once a frame the engine puts down for the threads that draw it what it is then: the call of what does that, and what it calls.
+const NOTES: (usize, [u8; 5]) = (0x3D9_5E49, [0xE8, 0xE2, 0x36, 0x89, 0xFE]);
+const NOTES_TO: usize = 0x262_9530;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static OFF: AtomicBool = AtomicBool::new(false);
+/// What it was before it was none.
+static KEPT: AtomicU32 = AtomicU32::new(0);
+
+/// Whether all of them are in the drawing's lists from the next frame on.
+pub(super) fn turn_off(off: bool) {
+    OFF.store(off, Relaxed);
+}
+
+/// What there is to be asked for, and what is kept of it, when all is to be off or not and the first is `asked`.
+fn turned(off: bool, asked: u32, kept: u32) -> (u32, u32) {
+    match (off, asked, kept) {
+        (true, 0, _) | (false, _, 0) => (asked, kept),
+        (true, ..) => (0, asked),
+        (false, ..) => (kept, 0),
+    }
+}
+
+/// In place of the engine's call: it changes only here, so that a frame is one or the other.
+extern "system" fn notes() {
+    let base = BASE.load(Acquire);
+    // SAFETY: a number of the engine's, which this thread's code asks for and nobody else changes; and the function the call was to.
+    unsafe {
+        let (asked, kept) = turned(OFF.load(Relaxed), get(base + ASKED), KEPT.load(Relaxed));
+        put(base + ASKED, asked);
+        KEPT.store(kept, Relaxed);
+        std::mem::transmute::<usize, extern "system" fn()>(base + NOTES_TO)();
+    }
+}
 
 /// The instruction with this number.
 fn takes(which: u16) -> [u8; 5] {
@@ -31,6 +72,13 @@ fn number(text: &str) -> Option<u16> {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
+    if super::turns::turns_off_beside() {
+        BASE.store(base, Release);
+        // SAFETY: by contract; one call, compared first.
+        if let Err(why) = unsafe { super::beside_shared::call(base, &NOTES, notes as *const () as usize) } {
+            tracing::warn!("{why}; `beside=off` does nothing");
+        }
+    }
     let Ok(text) = std::env::var("LARP_PC_BESIDE") else { return };
     let Some(which) = number(&text) else {
         return tracing::warn!("the engine: LARP_PC_BESIDE={text} is not a number up to 0xFFFF; what is computed beside the drawing stays the title's");
@@ -45,6 +93,14 @@ pub(super) unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_asked_for_comes_back() {
+        assert_eq!(turned(false, 0xDE4F, 0), (0xDE4F, 0));
+        assert_eq!(turned(true, 0xDE4F, 0), (0, 0xDE4F));
+        assert_eq!(turned(true, 0, 0xDE4F), (0, 0xDE4F));
+        assert_eq!(turned(false, 0, 0xDE4F), (0xDE4F, 0));
+    }
 
     #[test]
     fn a_number_goes_into_the_instruction_as_it_is_written() {

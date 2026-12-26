@@ -1,0 +1,21 @@
+# The street of the test route by day with its people and cars, the camera still, for as long as four ways take three turns each: what each brings is
+# in the log ("threads: <way>: ..."), all of it from one start, so a quick build will do. One start for each size of the picture.
+#   LARP_SCENE_END=quit  LARP_PC_TURNS=8+60:usual/beside=off/old=end/beside=off,old=end
+#   LARP_PC_BESIDE_SHARED=1      the engine computes some passes beside its drawing     (`beside=off`: not)
+#   LARP_PC_RENDER_OVERLAP=says  Ray Reconstruction runs beside the next frame          (`old=end`: not)
+# No LARP_PC_RENDER_TIMES: the clocks make recording longer. The four pictures at the end are 8 s apart, one of each way.
+go street -652.87 -182.82 2.39 0
+clock 12:00
+weather sunny
+wait 15
+camera -652.87 -185.7 3.9 -6 0
+wait 4
+ready 60
+wait 110
+shot ways-1
+wait 8
+shot ways-2
+wait 8
+shot ways-3
+wait 8
+shot ways-4

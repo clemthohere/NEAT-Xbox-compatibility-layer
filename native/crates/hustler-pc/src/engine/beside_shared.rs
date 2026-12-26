@@ -490,7 +490,7 @@ pub(super) unsafe fn install(base: usize, threads: usize, names: &'static [(u32,
 
 /// # Safety
 /// See [`install`].
-unsafe fn call(base: usize, (rva, is): &(usize, [u8; 5]), ours: usize) -> Result<(), String> {
+pub(super) unsafe fn call(base: usize, (rva, is): &(usize, [u8; 5]), ours: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe { larp_loader::call_site(base + rva, is, ours) }.map_err(|e| format!("the engine: a call at +{rva:#x}: {e}"))
 }
