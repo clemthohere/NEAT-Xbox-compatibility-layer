@@ -162,9 +162,11 @@ uint4 recordWord4(uint record, uint at)
     ByteAddressBuffer b = ResourceDescriptorHeap[gRecordView];
     return b.Load4(record + at + gRecordShift);
 }
-uint3 corners(uint handle, uint prim)
+// The numbers of a triangle's corners, in the order the rays know them by. ("head": the record's first
+// four words. Of some things the first corner and the last change places.)
+uint3 corners(uint4 head, uint prim)
 {
-    uint slot = viewOf(handle), s = shiftOf(slot);
+    uint slot = viewOf(head.w), s = shiftOf(slot);
     ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
     uint2 h = b.Load2(s);
     uint base = ((h.x << 4) & 0x1ffff0u) | 12u;
@@ -178,7 +180,7 @@ uint3 corners(uint handle, uint prim)
         uint w = b.Load((at[k] & 0x7ffffffcu) + s);
         v[k] = (at[k] & 2u) ? w >> 16 : w & 65535u;
     }
-    return v;
+    return (head.y & 64u) ? v.zyx : v;
 }
 void texcoords(uint slot, uint3 v, out float2 a, out float2 b, out float2 c, uint which = 12u)
 {
@@ -229,12 +231,12 @@ float madeArea(uint slot, uint3 v)
 bool cutOut(uint head, uint record) { return (head & 256u) && ((head & 7u) == 0u || (head & 7u) == 2u) && asfloat(recordWord(record, 84)) > 0.0; }
 // Panes, water and the like: light goes through.
 #define SEE_THROUGH (4096u | 2048u | 245760u | 512u)
-bool holeless(uint indices, uint record, uint prim, float2 bary)
+bool holeless(uint4 head, uint record, uint prim, float2 bary)
 {
     uint slot = viewOf(recordWord(record, 52));
     if (slot == 0u) return true;
     float2 a, b, c;
-    texcoords(viewOf(recordWord(record, 16)), corners(indices, prim), a, b, c);
+    texcoords(viewOf(recordWord(record, 16)), corners(head, prim), a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
     return !all(isfinite(uv)) || t.SampleLevel(wrapLinear, uv, 1.0).w >= max(asfloat(recordWord(record, 84)), 0.1);
@@ -245,10 +247,10 @@ bool solid(uint record, uint prim, float2 bary)
 {
     uint4 head = recordWord4(record, 0);
     if (head.x & SEE_THROUGH) { gPane = record; return false; }
-    if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head.w, record, prim, bary);
+    if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head, record, prim, bary);
     // Trees far off, without a texture of their own: about half of them holes.
     if (viewOf(recordWord(record, 52)) == 0u) return (hash32(prim * 0x9e3779b1u ^ uint(bary.x * 48.0) * 0x85ebca77u ^ uint(bary.y * 48.0) * 0xc2b2ae3du) & 255u) < 140u;
-    uint3 v = corners(head.w, prim);
+    uint3 v = corners(head, prim);
     float2 a, b, c;
     texcoords(viewOf(recordWord(record, 16)), v, a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
@@ -347,7 +349,7 @@ float3 rounded(Hit h, float3 d)
     bool own = form.y == 0u && apart != 0u;
     if (!h.shaped || (own ? place.y : place.w) == 0u || (!own && form.y == 0u && form.x == 1u)) return h.normal;
     uint rule = form.y != 0u ? 0u : (own ? (form.x == 2u ? 2u : 1u) : (form.x == 0u ? 0u : 2u));
-    uint3 v = corners(recordWord(h.record, 12), h.prim), w;
+    uint3 v = corners(recordWord4(h.record, 0), h.prim), w;
     if (own)
     {
         Buffer<uint> b = ResourceDescriptorHeap[NonUniformResourceIndex(viewOf(apart))];
@@ -377,7 +379,7 @@ Hit beyond(float3 o, float3 d, float tmin, float tmax)
         h = intersect(o, d, tmin, tmax);
         if (!h.kind || i == 3u) break;
         uint4 head = recordWord4(h.record, 0);
-        if (!cutOut(head.x, h.record) || holeless(head.w, h.record, h.prim, h.bary)) break;
+        if (!cutOut(head.x, h.record) || holeless(head, h.record, h.prim, h.bary)) break;
         tmin = h.t + 0.002;
     }
     return h;
@@ -426,7 +428,7 @@ float3 albedo(Hit h, float footprint, out uint what)
     if (gKnown)
     {
         gVb = viewOf(recordWord(h.record, 16)); gVs = shiftOf(gVb);
-        gV = corners(head.w, h.prim);
+        gV = corners(head, h.prim);
         gW3 = float3(1.0 - h.bary.x - h.bary.y, h.bary);
         gArea = h.stretch * madeArea(gVb, gV); gFoot = footprint; gShaped = h.shaped && gArea > 0.0;
         float3 own;
@@ -446,7 +448,7 @@ float3 albedo(Hit h, float footprint, out uint what)
         return 0.32;
     }
     uint slot = viewOf(recordWord(h.record, 16));
-    uint3 v = corners(head.w, h.prim);
+    uint3 v = corners(head, h.prim);
     float2 a, b, c;
     texcoords(slot, v, a, b, c);
     float2 uv = a + (b - a) * h.bary.x + (c - a) * h.bary.y;
@@ -501,7 +503,7 @@ float3 glow(Hit h, float3 d, float footprint)
     gVb = viewOf(recordWord(h.record, 16)); gVs = shiftOf(gVb);
     int row = glowRow(head.x >> 22);
     if (row < 0) return 0.0;
-    gV = corners(head.w, h.prim);
+    gV = corners(head, h.prim);
     gW3 = float3(1.0 - h.bary.x - h.bary.y, h.bary);
     gArea = h.stretch * madeArea(gVb, gV); gFoot = footprint; gShaped = h.shaped && gArea > 0.0;
     return titleGlow(uint(row), h.record, h.instance, saturate(-dot(d, h.normal)));
@@ -980,10 +982,10 @@ bool solidShadow(uint record, uint prim, float2 bary, uint instance, float3 p)
     uint4 head = recordWord4(record, 0);
     if (head.y & 32u) { float s = silhouette(instance, p); return s >= 0.0 && s >= asfloat(recordWord(record, 84)); }
     if (head.x & SEE_THROUGH) return false;
-    if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head.w, record, prim, bary);
+    if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head, record, prim, bary);
     // Trees far off as the eye sees them: the ones above cast their shade.
     if (viewOf(recordWord(record, 52)) == 0u) return false;
-    uint3 v = corners(head.w, prim);
+    uint3 v = corners(head, prim);
     float2 a, b, c;
     texcoords(viewOf(recordWord(record, 16)), v, a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
@@ -991,6 +993,28 @@ bool solidShadow(uint record, uint prim, float2 bary, uint instance, float3 p)
     uv = uv * xform.xy + xform.zw;
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(viewOf(recordWord(record, 52)))];
     return t.SampleLevel(wrapLinear, uv, 0.0).w >= max(asfloat(recordWord(record, 84)), 0.05);
+}
+// What stops the sun's own rays is what stops the title's (its near trace of the sun, with the test of
+// sun_leaf_alpha.hlsli): of things that are not solid each casts the shade of its picture, leaves without
+// one that is tested all of theirs, and anything else without one none.
+static bool gSunRays; // these are asked for
+bool stopsSun(uint record, uint prim, float2 bary, bool front, uint instance, float3 p)
+{
+    uint4 head = recordWord4(record, 0);
+    float least = asfloat(recordWord(record, 84));
+    if (head.y & 32u) { float s = silhouette(instance, p); return s >= 0.0 && s >= least; }
+    bool leaf = (head.x & 7u) == 3u;
+    uint slot = viewOf(recordWord(record, 52));
+    if (slot == 0u) return false;
+    if ((head.x & 245760u) || !(least > 0.0)) return leaf;
+    // (A sheet with one side only is there for those who look at it.)
+    if (!leaf && ((head.x & SEE_THROUGH) || !(front || (head.x & 256u)))) return false;
+    float2 a, b, c;
+    texcoords(viewOf(recordWord(record, 16)), corners(head, prim), a, b, c);
+    float4 xform = asfloat(recordWord4(record, 68));
+    float2 uv = (a + (b - a) * bary.x + (c - a) * bary.y) * xform.xy + xform.zw;
+    Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    return t.SampleLevel(wrapLinear, uv, 0.0).w >= least;
 }
 // Distance to the first thing on the way, or a negative number.
 static uint gBlocker; // its material record
@@ -1008,7 +1032,9 @@ float block(uint which, uint mask, float3 o, float3 d, float tmin, float tmax, u
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
             uint record = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u;
-            if (solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+            float3 at = o + d * q.CandidateTriangleRayT();
+            if (gSunRays ? stopsSun(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateTriangleFrontFace(), q.CandidateInstanceID(), at)
+                         : solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), at)) q.CommitNonOpaqueTriangleHit();
         }
     }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1.0;
@@ -1017,13 +1043,13 @@ float block(uint which, uint mask, float3 o, float3 d, float tmin, float tmax, u
     return q.CommittedRayT();
 }
 bool isPerson() { return (recordWord(gBlocker, 0) & 7u) == 1u; }
-// What is known of a shadow by what casts it: 1 all, 0.8 leaves, 0.6 a tree so
+// What is known of a shadow by what casts it: 1 all, 0.8 leaves and fences, 0.6 a tree so
 // far off that the rays' scene has it as a solid lump without holes.
 float castBy()
 {
     uint4 head = recordWord4(gBlocker, 0);
     if (head.y & 32u) return 0.8;
-    if ((head.x & 7u) != 3u) return 1.0;
+    if ((head.x & 7u) != 3u) return cutOut(head.x, gBlocker) ? 0.8 : 1.0;
     return viewOf(recordWord(gBlocker, 52)) == 0u ? 0.6 : 0.8;
 }
 // Things in the rays' scene are simpler than in the picture: they stand a
@@ -1076,15 +1102,16 @@ void beforeAll(inout Outer o, float3 p, float3 n, float3 back, float z)
     o.found = false;
     o.front = true;
 }
-Outer outsideNear(float3 p, float3 back, float z)
+// "things", "ground": what counts, of the second structure and of the first.
+Outer outsideNear(float3 p, float3 back, float z, uint things = 218u, uint ground = 218u)
 {
     Outer o = (Outer)0;
     if (!second || z > 40.0) return o;
-    float r = 0.1 + 0.001 * z, t = block(1u, 218u, p + back * r, -back, 0.0, 2.0 * r);
+    float r = 0.1 + 0.001 * z, t = block(1u, things, p + back * r, -back, 0.0, 2.0 * r);
     o.person = t >= 0.0 && isPerson();
     if (!o.person)
     {
-        float g = block(0u, 218u, p + back * r, -back, 0.0, t >= 0.0 ? t : 2.0 * r);
+        float g = block(0u, ground, p + back * r, -back, 0.0, t >= 0.0 ? t : 2.0 * r);
         if (g >= 0.0) t = g;
     }
     if (t < 0.0) return o;
@@ -1146,7 +1173,7 @@ float building(float3 o, float3 d, float tmin, float tmax)
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
             uint record = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u;
-            if (solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+            if (stopsSun(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateTriangleFrontFace(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
         }
     }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1.0;
@@ -1225,6 +1252,11 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
     else if (strength > 0.0)
     {
         asked = true;
+        // The second structure is another one here than for "sunStarts": the title's own for the sun,
+        // where things near are as finely made as they are drawn. (It holds none: the title's sun has
+        // no rays, and what it drew instead says all of near things.)
+        gSunRays = true;
+        if (second && !place.front) place = outsideNear(p, back, z, 0xE5u, 0xA0u);
         float3 o = startOf(place, p, n, back, z);
         float2 u = evenly(id.xy, gTick, uint2(0x9e3779b9u, 0x7f4a7c15u));
         float3 side = normalize(cross(abs(s.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), s)), up = cross(s, side);

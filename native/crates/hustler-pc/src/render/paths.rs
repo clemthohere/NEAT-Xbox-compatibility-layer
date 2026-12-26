@@ -338,6 +338,8 @@ pub(crate) enum Role {
     Series,
     /// The sun's shadows: records for far off, the first of the passes over the picture, and the last.
     SunRecords,
+    /// (One of its traces of the near things. In which entry of the second table their structure is.)
+    SunRays(u32),
     SunFirst,
     SunLast,
     /// The lamps' shadows: has the view when the sun has none.
@@ -380,6 +382,9 @@ impl Role {
             0x3273_8648_a576_fea0 => Materials,
             0x008f_3e09_ac72_b1e0 => Series,
             0xa1b2_0bc4_7e3c_9597 => SunRecords,
+            // `RTShadowTrace32HQ` and `RTShadowTrace32TemporalHQ` with their rates, by tiles or not (`shaders/replace/<hash>.compute.views`).
+            0xfb51_5ca9_5d69_4c18 | 0x1250_dc06_56b3_c091 | 0xffd9_788b_a9fe_c033 | 0x693d_1d78_7d4a_22eb | 0x7ec1_22fc_9eed_f367 => SunRays(3),
+            0xe9c3_9e7e_fe3c_508d | 0x43ce_3255_529b_200a | 0xc2d3_fdef_fa83_9418 | 0x9ad3_5778_22ed_8af2 | 0xd50c_03da_6d93_5d87 => SunRays(2),
             0x191e_caed_66ee_a3b1 => SunFirst,
             // (The last of its eighteen kinds of tiles. Each writes tiles of its own: ours would be lost in those of a kind behind it.)
             0xabd7_a221_0689_8c66 => SunLast,
@@ -429,6 +434,10 @@ impl Role {
 
 /// The near structures as the engine's probes were traced through them: buildings and ground, then everything else near (0: none).
 pub(super) static SCENES: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+
+/// The near things as the engine's rays of the sun went through them since ours last did, 0: they did not. (A list of its own: there they are
+/// made as finely as they are drawn, where the probes have to do with leaves without holes.)
+pub(super) static SUN_SCENE: Mutex<u64> = Mutex::new(0);
 
 /// The frame's switches (`tune` of `shaders/paths/trace.hlsl`).
 pub(super) const CACHE: u32 = 0x200;

@@ -467,15 +467,22 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// The sun's shadows: a ray to it where the engine found it lit, one to what is near for each pixel, and ours over the engine's.
+    /// The sun's shadows: a ray to it where the engine found it lit, one to what is near for each pixel, and ours over the engine's. `near`: the
+    /// near things as the engine's own rays of the sun have them, and where in the pool their triangles are.
     ///
     /// # Safety
     /// The engine's own were made in this list, and what they read was taken over.
-    pub(crate) unsafe fn sun(self) {
+    pub(crate) unsafe fn sun(self, near: Option<(u64, u64)>) {
         // SAFETY: the caller's.
         unsafe {
             (self.mark)("paths: sun starts");
             self.picture(Program::SunStarts);
+            // (What the first pass found is for all rays after it, which go through the probes' structures.)
+            if let Some((scene, places)) = near {
+                self.list.SetComputeRootShaderResourceView(7, scene);
+                self.list.SetComputeRootUnorderedAccessView(8, places);
+            }
+            self.word(7, u32::from(near.is_some()));
             (self.mark)("paths: sun trace");
             self.picture(Program::SunTrace);
             (self.mark)("paths: sun compose");

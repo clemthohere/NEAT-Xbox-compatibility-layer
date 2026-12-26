@@ -737,7 +737,8 @@ came from, and a cache of light by place.
   that dispatch and copies what it reads into our buffer (`tables.rs`: hand-made bindings, `paths/recorded.rs`: when). Behind the engine's last pass over
   its light, its mirrors, its glass or its water another writes ours over its picture.
 - **What they hit**: the near structures the engine's probes are traced through, each triangle's side from our list of triangles, the sizes for the
-  levels of textures from the vertices themselves.
+  levels of textures from the vertices themselves. The rays that make the sun's shadows in the picture go through the near structure of the engine's own
+  rays of the sun instead (`Role::SunRays`): the probes' has palms and hedges as a few leaves without holes, and their shadows were filled shapes.
 - **What is left out**: the engine's probes, its reflections, its gather of the light and the filter behind it (`LARP_PATH_CUT` takes the sum of 1, 2, 16
   and 4 for these, to compare). The shadow maps stay: the haze reads them, and hair and folds are finer in them than in the structures. The sun's own
   traces run with the engine's filter instead of raw, as ours lays a ray of its own over them.

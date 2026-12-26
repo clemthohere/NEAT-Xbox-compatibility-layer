@@ -53,6 +53,7 @@ impl Recorder {
                 Role::Materials => _ = self.beside_theirs(list, pipe, &world, own, &[(Materials, ONCE)]),
                 Role::Series => _ = self.beside_theirs(list, pipe, &world, own, &[(Series, ONCE)]),
                 Role::SunRecords => _ = self.beside_theirs(list, pipe, &world, own, &[(SunRecords, ONCE)]),
+                Role::SunRays(entry) => self.note_sun_scene(pipe, entry),
                 Role::LampShadows => _ = self.beside_theirs(list, pipe, &world, own, &[(NightInputs, ONCE)]),
                 Role::SunFirst if paths::running() => self.done.sunlit = self.beside_theirs(list, pipe, &world, own, &[(SunInputs, ONCE)]),
                 Role::GatherA | Role::GatherB if !std::mem::replace(&mut self.done.gathered, true) => {
@@ -174,6 +175,11 @@ impl Recorder {
             Frame::Water => paths::pane_words(scenes.near, true),
         };
         let Some(words) = words else { return };
+        let sun = match what {
+            Frame::Sun => std::mem::take(&mut *paths::SUN_SCENE.lock().unwrap_or_else(PoisonError::into_inner)),
+            _ => 0,
+        };
+        let sun = self.scene_at(sun);
         self.tracker.emit(list);
         rays::barrier(list);
         // SAFETY: the caller's; the buffers of a frame outlive it ([`paths::frame`]), and what the programs read was taken over just before.
@@ -188,7 +194,7 @@ impl Recorder {
                         told::fetch(list);
                     }
                 }
-                Frame::Sun => run.sun(),
+                Frame::Sun => run.sun(sun),
                 Frame::Glass => run.panes(false, &words),
                 Frame::Water => run.panes(true, &words),
             }
@@ -212,15 +218,29 @@ impl Recorder {
         *paths::SCENES.lock().unwrap_or_else(PoisonError::into_inner) = at;
     }
 
+    /// And the near things for its sun.
+    unsafe fn note_sun_scene(&mut self, pipe: Pipe, entry: u32) {
+        // SAFETY: the caller's.
+        let at = unsafe {
+            let Some(roots) = self.tables_now(pipe) else { return };
+            let Some(i) = roots.table_at(1) else { return };
+            self.structure_named(1, i, entry).unwrap_or(0)
+        };
+        *paths::SUN_SCENE.lock().unwrap_or_else(PoisonError::into_inner) = at;
+    }
+
+    /// A structure of instances and where in the pool their triangles are, if it is built.
+    fn scene_at(&self, at: u64) -> Option<(u64, u64)> {
+        let r = self.shared();
+        let there = at != 0 && r.rays.at(at).is_some_and(|(_, built)| built.is_some());
+        there.then(|| (at, r.rays.beside(at).map_or(r.nothing.va, |place| r.rays.pool() + place)))
+    }
+
     fn scenes(&self) -> Option<Scenes> {
         let r = self.shared();
         let [first, second] = *paths::SCENES.lock().unwrap_or_else(PoisonError::into_inner);
-        let built = |at: u64| {
-            let there = at != 0 && r.rays.at(at).is_some_and(|(_, built)| built.is_some());
-            there.then(|| (at, r.rays.beside(at).map_or(r.nothing.va, |place| r.rays.pool() + place)))
-        };
-        let far = built(first)?;
-        let near = built(second);
+        let far = self.scene_at(first)?;
+        let near = self.scene_at(second);
         let other = near.unwrap_or(far);
         Some(Scenes { scenes: [far.0, other.0], places: [far.1, other.1], pool: r.rays.pool(), near: near.is_some() })
     }
