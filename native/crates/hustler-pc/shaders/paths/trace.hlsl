@@ -430,7 +430,10 @@ bool fromBehind(bool front, uint record) { return !front && (recordWord(record, 
 bool inShell(bool front, float t, uint record) { return t < SHELL && fromBehind(front, record); }
 // A simplified tree is there twice: solid, for the light that bounces, and as a card with its picture
 // as the sun sees it, for the sun's rays alone.
-#define SUN_SEES 0xBAu
+// (What the title's own rays to the sun and to its lamps meet, and no more: only its probes' structure has the
+// blocks that stand in windows and doors, 0x08, which keep what bounces out of rooms, and its water, 0x10.)
+#define SUN_SEES 0xA0u
+#define LAMP_SEES 0xC0u
 float silhouette(uint instance, float3 p);
 bool pictures() { return world.Load(OFF_SILH) != 0u && world.Load(OFF_SILH + 8u) != 0u && gTick - world.Load(OFF_SILH + 16u) <= 2u; }
 bool stops(uint record, uint prim, float2 bary, uint instance, float3 p)
@@ -440,6 +443,8 @@ bool stops(uint record, uint prim, float2 bary, uint instance, float3 p)
     return s >= 0.0 && s >= asfloat(recordWord(record, 84));
 }
 #define WALK_CLEAR(q) WALKS(q, 48u, stops(r, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT()))
+#define BLOCKER(q) (((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u)
+static uint gStopped; // the material record of what was in the way near by, 0xffffffff for none ("clear")
 bool clear1(uint which, uint sees, float3 o, float3 d, float tmin, float tmax)
 {
     RayDesc w = { o, tmin, d, tmax };
@@ -453,18 +458,37 @@ bool clear1(uint which, uint sees, float3 o, float3 d, float tmin, float tmax)
     // Plain things do not count from behind, however far: a pane is one sheet that looks out, and rooms got
     // none of the street lamps' light through their doors. (The title's own rays to the lamps, and ours for
     // light that bounces, meet nothing from behind; what has two sides is marked so in the scene.)
-    if (!which || !fromBehind(q.CommittedTriangleFrontFace(), ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u)) return false;
+    if (!which) return false;
+    gStopped = BLOCKER(q);
+    if (!fromBehind(q.CommittedTriangleFrontFace(), gStopped)) return false;
     q.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sees, w);
     WALK_CLEAR(q)
-    return q.CommittedStatus() == COMMITTED_NOTHING;
+    if (q.CommittedStatus() == COMMITTED_NOTHING) return true;
+    gStopped = BLOCKER(q);
+    return false;
 }
-bool clear(float3 o, float3 d, float tmax, uint sees = LIGHT_SEES)
+bool clear(float3 o, float3 d, float tmax, uint sees = LAMP_SEES)
 {
     float tmin = min(gSkip, 0.5 * tmax), from = farFrom(o, d, tmin);
+    gStopped = 0xffffffffu;
     return (!isNear(o) || clear1(1u, sees, o, d, tmin, tmax)) && (from >= tmax || clear1(0u, sees, o, d, from, tmax));
 }
+// What a thing is made of: its program, picture, list of pictures and settings.
+uint4 madeOf(uint record) { return uint4(recordWord(record, 0), recordWord(record, 52), recordWord(record, 64), recordWord(record, 96)); }
+// The panes of doors have two sides: solid for the rays from within, too. What the eye looks through at a
+// pixel is glass all the same, whatever the rays' scene says ("paneOf"), and so is all that is made of the same.
+bool clearThrough(uint4 pane, float3 o, float3 d, float tmax)
+{
+    float tmin = min(gSkip, 0.5 * tmax), from = farFrom(o, d, tmin);
+    RayDesc w = { o, tmin, d, tmax };
+    QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) q;
+    q.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, LAMP_SEES, w);
+    WALKS(q, 64u, any(madeOf(r) != pane) && stops(r, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT()))
+    if (q.CommittedStatus() != COMMITTED_NOTHING) { gStopped = BLOCKER(q); return false; }
+    return from >= tmax || clear1(0u, LAMP_SEES, o, d, from, tmax);
+}
 // Whether the sun shines there. (Where the trees' pictures are not known their solid ones cast the shade.)
-bool sunny(float3 o, float3 d) { return clear(o, d, sunReach, pictures() ? SUN_SEES : LIGHT_SEES); }
+bool sunny(float3 o, float3 d) { return clear(o, d, sunReach, pictures() ? SUN_SEES : LAMP_SEES); }
 // The sun is a disc: a way to some place of it. What is seen itself or in a mirror has
 // shadows that get softer the farther away what casts them is.
 #define SUN_DISC 0.0047
