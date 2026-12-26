@@ -60,7 +60,7 @@ impl Size {
         let glass = seen + 256 + n / 4 * 16 + 16384 * 16 + n / 4 * 3 + 49152 + 17664 + 133120;
         let rise = glass + 256 + n * 20 + n / 8 + 8192 + 4096;
         let sea = rise + 16 + n / 4 + 16384;
-        Areas { face: FACE, light: FACE + n * 16, mirrored: FACE + n * 24, sun: FACE + n * 36, stuff, glass, rise, sea, end: sea + 256 + n * 16 + CELLS_LIT * 20 }
+        Areas { face: FACE, light: FACE + n * 16, mirrored: FACE + n * 24, sun: FACE + n * 36, stuff, glass, rise, sea, end: sea + 256 + n * 16 + CELLS_LIT * 20 + 16 + 8 * 16 * 8 }
     }
 }
 
@@ -167,6 +167,12 @@ fn leaves_out() -> u32 {
     static GIVEN: OnceLock<u32> = OnceLock::new();
     const ALL: u32 = PROBES | REFLECTIONS | FILTER | GATHERS;
     *GIVEN.get_or_init(|| std::env::var("LARP_PATH_CUT").ok().and_then(|v| v.trim().parse().ok()).map_or(ALL, |v: u32| v & ALL))
+}
+
+/// What is mirrored lies in the haze too, unless `LARP_PATH_HAZE=0` says otherwise, to compare.
+fn misty() -> u32 {
+    static GIVEN: OnceLock<u32> = OnceLock::new();
+    *GIVEN.get_or_init(|| if std::env::var("LARP_PATH_HAZE").is_ok_and(|v| v.trim() == "0") { 0 } else { MISTY })
 }
 
 /// Whether the player wants it. Nothing here is asked for while they do not.
@@ -442,6 +448,7 @@ pub(super) static SCENES: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 pub(super) static SUN_SCENE: Mutex<u64> = Mutex::new(0);
 
 /// The frame's switches (`tune` of `shaders/paths/trace.hlsl`).
+const MISTY: u32 = 8;
 pub(super) const CACHE: u32 = 0x200;
 const HALF: u32 = 0x1000;
 pub(super) const GRID: u32 = 0x2000;
@@ -470,7 +477,7 @@ fn set(p: &Profile, whole: u32, cut: u32, near: bool) -> [u32; 16] {
     const MERGE: u32 = 50;
     // The engine's own measure of narrow places, in hundredths: everywhere, among plants, and for what dull surfaces mirror.
     const NARROW: u32 = 55 | 100 << 10 | 100 << 20;
-    let tune = KEPT | SHARED << 6 | CACHE | GRID | HINTED | if p.half { HALF } else { 0 };
+    let tune = KEPT | misty() | SHARED << 6 | CACHE | GRID | HINTED | if p.half { HALF } else { 0 };
     [
         p.bounces,
         p.samples,
@@ -549,7 +556,7 @@ mod tests {
             let water = rise + 16 + n / 4 + 16384;
             let a = size.areas();
             assert_eq!([a.face, a.light, a.mirrored, a.sun, a.stuff], [65536, light, glow, sun, stuff]);
-            assert_eq!([a.glass, a.rise, a.sea, a.end], [glass, rise, water, water + 256 + n * 16 + 131072 * 20]);
+            assert_eq!([a.glass, a.rise, a.sea, a.end], [glass, rise, water, water + 256 + n * 16 + 131072 * 20 + 1040]);
             assert!(a.end < 1 << 32, "the programs count its bytes in 32 bits");
         }
     }

@@ -111,6 +111,8 @@ fn say(words: &[u32]) {
     const PATH: usize = 1024;
     let mean = |at: usize| word(PATH + at) as f32 / (word(PATH + 472).max(1) as f32 * 4096.0);
     let unknown: Vec<usize> = (0..512).filter(|n| word(PATH + 1088 + n / 32 * 4) >> (n % 32) & 1 != 0).collect();
+    // Of a kilometre of air, red, green and blue ("airKnown").
+    let air = |at: usize| [word(at) as u16, (word(at) >> 16) as u16, word(at + 4) as u16].map(half);
     let taken: u32 = (0..32).map(|i| word(PATH + 4 * i).count_ones()).sum();
     tracing::info!(
         whole = word(PATH + 392),
@@ -127,7 +129,15 @@ fn say(words: &[u32]) {
         see_through = word(PATH + 564),
         glass = ?[word(PATH + 600), word(PATH + 612)],
         water = ?[word(PATH + 460), word(PATH + 500)],
+        air_near = ?air(2196),
+        air_far = ?air(2208),
         materials_without_a_rule = ?unknown,
         "path tracing: what it found"
     );
+}
+
+/// A number of 16 bits as the programs pack it, none below nothing.
+fn half(v: u16) -> f32 {
+    let (e, m) = (i32::from(v >> 10 & 31), f32::from(v & 1023) / 1024.0);
+    if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) }
 }

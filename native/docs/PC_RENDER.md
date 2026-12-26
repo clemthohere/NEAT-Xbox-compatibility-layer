@@ -752,6 +752,10 @@ came from, and a cache of light by place.
 - **What is left out**: the engine's probes, its reflections, its gather of the light and the filter behind it (`LARP_PATH_CUT` takes the sum of 1, 2, 16
   and 4 for these, to compare). The shadow maps stay: the haze reads them, and hair and folds are finer in them than in the structures. The sun's own
   traces run with the engine's filter instead of raw, as ours lays a ray of its own over them.
+- **Haze behind a mirror**: the engine lays its haze between the eye and the surface, so a skyline stood pale over water and dark in it. After the
+  engine's last pass over its haze `airKnown` (`instead.hlsl`) looks at how much light that lets through, by a way's rise and length, and keeps the
+  mean over the frames; `hazed` (`path.hlsl`) takes as much from what mirrors, varnish, glass and water show and adds the sky low over there.
+  `air_near` and `air_far` in the log are what a kilometre takes, over 128 m and 1024 m. `LARP_PATH_HAZE=0` leaves it out, to compare.
 - **What it needs**: an NVIDIA RTX card, DLSS and Ray Reconstruction, which it turns on. What the denoiser is told of comes from the paths: how far
   mirrored things are, the surfaces' relief, how quickly the light changes (`rr_decode.hlsl` with `PATHS`). While something is missing the engine's own
   light stays and the menu says why (`hindered`).
@@ -976,6 +980,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LOOK=scene` | with a `shot`: which structures there are for rays, of how many triangles (`-structures.txt`), and the lists of what stands where (`-top-….bin`): some hundred KiB, where `rays` keeps all of their memory |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow) |
+| `LARP_PATH_HAZE=0` | what is mirrored lies in no haze |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

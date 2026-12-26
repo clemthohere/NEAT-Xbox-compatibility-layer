@@ -71,6 +71,7 @@ instead lampsNone lampsNone -DLAMPS -DTABLES
 instead lampsKnown lampsKnown -DLAMPS -DTABLES
 instead lampsTaken lampsTaken -DLAMPS -DTABLES
 instead fogLight fogLight -DFOG
+instead airKnown airKnown -DFOG
 matter matter matter
 pane glassInputs glassInputs
 pane glassPut glassPut -DPUT

@@ -130,7 +130,7 @@ impl Recorder {
                 }
                 return;
             }
-            Role::Haze => &[(FogLight, full)],
+            Role::Haze => &[(FogLight, full), (AirKnown, ONCE)],
             Role::Light => &[(PutLight, full), (PutWaves, every(groups(picture, 16)))],
             Role::Matter => &[(Matter, full)],
             Role::Gleam => &[(PutGleam, full)],

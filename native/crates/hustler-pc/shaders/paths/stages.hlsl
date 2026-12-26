@@ -774,8 +774,8 @@ void settle(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 gro
                 }
             }
         }
-        else if (kind == 1u) { gleam += bounded(came * shadowing(s, d), 4.0 * top); away += dist; }
-        else if (kind == 3u) { other = bounded(came * shadowing(c, d), 4.0 * top); coatAway = dist; }
+        else if (kind == 1u) { gleam += bounded(hazed(d, dist, came) * shadowing(s, d), 4.0 * top); away += dist; }
+        else if (kind == 3u) { other = bounded(hazed(d, dist, came) * shadowing(c, d), 4.0 * top); coatAway = dist; }
         // Under low plants it is dark: the bare ground there is not.
         else { other = bounded(came * (plantsReach > 0.0 && z < 150.0 ? lerp(1.0, saturate(dist / 0.6), saturate(plantsReach)) : 1.0), top); coatAway = dist; }
     }

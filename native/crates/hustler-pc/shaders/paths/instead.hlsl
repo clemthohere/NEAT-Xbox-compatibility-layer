@@ -481,4 +481,74 @@ void fogLight(uint3 id : SV_DispatchThreadID)
     airAll[id.xy] += float4(sum * amount, 0.0);
     if (split) airNear[id.xy] += float4(part * amount, 0.0);
 }
+// How much of the light the title's haze lets through, by the way's rise and length, for what
+// is mirrored ("hazed", path.hlsl): 64 looks into that picture, others in each frame.
+groupshared float4 gsLook[64 * AIR_FAR]; // what a kilometre takes; how much the look counts
+groupshared float gsRise[64];
+groupshared float4 gsAir[AIR_UP * AIR_FAR];
+[numthreads(64, 1, 1)]
+void airKnown(uint lane : SV_GroupIndex)
+{
+    uint tick = world.Load(0), k, i;
+    uint2 size; ends.GetDimensions(size.x, size.y);
+    uint3 deep; letThrough.GetDimensions(deep.x, deep.y, deep.z);
+    uint shift = (ud[2].x & 3u) << 2, seed = mixed(lane + mixed(tick));
+    float2 rule = asfloat(farBuf.Load2(592u + shift)), uv = (float2(lane & 7u, lane >> 3) + float2(seed & 65535u, seed >> 16) / 65536.0) / 8.0;
+    float reach = asfloat(farBuf.Load(576u + shift)), end = ends.Load(int3(min(uint2(uv / max(2.0 * asfloat(cbMain_d[27].xy), 1e-6)), size - 1u), 0)).y;
+    uint a = OFF_CAM + (tick & 1u) * 96u;
+    float3 way = asfloat(world.Load3(a)) * (uv.x * 2.0 - 1.0) + asfloat(world.Load3(a + 16u)) * (1.0 - 2.0 * uv.y) + asfloat(world.Load3(a + 32u));
+    float long_ = length(way);
+    bool ready = world.Load(4) == MAGIC && reach > 0.0 && long_ > 0.5 && long_ < 8.0;
+    int2 column = clamp(int2(uv * float2(deep.xy)), 0, int2(deep.xy) - 1);
+    gsRise[lane] = ready ? way.z / long_ : -9.0;
+    [loop] for (k = 0u; k < AIR_FAR; k++)
+    {
+        float far = AIR_NEAR * exp2(0.5 * float(k)), z = far / max(long_, 0.5);
+        float4 look = 0.0;
+        if (ready && z <= min(end, reach))
+        {
+            float w = saturate(rule.x * log2(saturate(z / reach) * rule.y + 1.0)) * float(deep.z) - 0.5;
+            int s = int(floor(w)), last = int(deep.z) - 1;
+            float3 t = lerp(letThrough.Load(int4(column, clamp(s, 0, last), 0)).rgb, letThrough.Load(int4(column, clamp(s + 1, 0, last), 0)).rgb, w - floor(w));
+            // (thicker than this its last digits tell nothing)
+            if (all(isfinite(t)) && all(t > 0.02)) look = float4(-log(min(t, 1.0)) * (1000.0 / far), 1.0);
+        }
+        gsLook[lane * AIR_FAR + k] = look;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (i = lane; i < AIR_UP * AIR_FAR; i += 64u)
+    {
+        float up = -0.15 + 0.1 * float(i / AIR_FAR);
+        float4 sum = 0.0;
+        [loop] for (k = 0u; k < 64u; k++)
+        {
+            float4 look = gsLook[k * AIR_FAR + i % AIR_FAR];
+            sum += float4(look.rgb, 1.0) * (look.w * max(1.0 - abs(gsRise[k] - up) / 0.1, 0.0));
+        }
+        gsAir[i] = sum.w > 0.05 ? float4(sum.rgb / sum.w, 1.0) : 0.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (i = lane; i < AIR_UP * AIR_FAR; i += 64u)
+    {
+        // What this frame does not show, for the ground or for what stands there: as nearer
+        // by on such a way, or as on the next one that is known.
+        float4 now = gsAir[i];
+        uint far = i % AIR_FAR, up = i / AIR_FAR;
+        [loop] for (k = 1u; k <= far && now.w == 0.0; k++) now = gsAir[i - k];
+        [loop] for (k = 1u; k < AIR_UP && now.w == 0.0; k++)
+        {
+            if (up >= k) now = gsAir[i - k * AIR_FAR];
+            if (now.w == 0.0 && up + k < AIR_UP) now = gsAir[i + k * AIR_FAR];
+        }
+        uint2 had = world.Load2(airAt(up, far));
+        float4 was = float4(f16tof32(had.x), f16tof32(had.x >> 16), f16tof32(had.y), f16tof32(had.y >> 16));
+        bool kept = tick - world.Load(OFF_AIR) < 8u && was.w == 1.0 && all(isfinite(was));
+        if (now.w == 0.0) now = kept ? was : 0.0;
+        else if (kept) now.rgb = lerp(was.rgb, now.rgb, 0.1);
+        uint3 h = f32tof16(clamp(now.rgb, 0.0, 60000.0));
+        world.Store2(airAt(up, far), uint2(h.x | h.y << 16, h.z | (now.w > 0.0 ? 0x3c000000u : 0u)));
+    }
+    AllMemoryBarrierWithGroupSync();
+    if (lane == 0u) { MARK(15u) world.Store(OFF_AIR, tick); }
+}
 #endif

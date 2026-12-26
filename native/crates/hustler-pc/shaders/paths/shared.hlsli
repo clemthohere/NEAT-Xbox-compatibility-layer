@@ -217,7 +217,16 @@ uint fitAt(uint2 tile, uint width) { return OFF_FIT + (tile.y * ((width + 7u) >>
 // they meet moves the cells' own), 16 bytes, and the hint they went by, 4.
 #define OFF_FROM (OFF_WATER + 256u + PIXELS * 16u)
 #define OFF_WENT (OFF_FROM + TODO_MAX * 16u)
-#define OFF_END (OFF_WENT + TODO_MAX * 4u)
+// How much the air takes of light on its way ("airKnown", instead.hlsl; "hazed", path.hlsl): 16
+// bytes (the tick), then for AIR_UP ways that rise, a tenth from one to the next, and for
+// AIR_FAR distances, half as long again from two to two, 8 bytes: what a kilometre takes
+// (halves, red, green and blue), 1 if known.
+#define OFF_AIR (OFF_WENT + TODO_MAX * 4u)
+#define AIR_UP 8u
+#define AIR_FAR 16u
+#define AIR_NEAR 8.0
+uint airAt(uint up, uint far) { return OFF_AIR + 16u + (up * AIR_FAR + far) * 8u; }
+#define OFF_END (OFF_AIR + 16u + AIR_UP * AIR_FAR * 8u)
 float fogDepth(float k) { return FOG_NEAR * pow(FOG_FAR / FOG_NEAR, k / float(FOG_Z)); }
 float fogSlice(float z) { return float(FOG_Z) * log2(max(z, FOG_NEAR) / FOG_NEAR) / log2(FOG_FAR / FOG_NEAR); }
 // 9216: 32 dwords, the title's lamps taken over; 9344 count and 64 marks of the

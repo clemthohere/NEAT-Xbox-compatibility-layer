@@ -171,6 +171,26 @@ float3 skyFine(float3 d)
     }
     return d.z >= 0.0 ? v : v * 0.35;
 }
+// What comes along a way, behind the air on it: that takes some and sends on what the sky
+// has low down over there, which is nothing but such air for many kilometres. The title has
+// its haze between the eye and a mirror, but none behind that: a skyline stood pale over
+// the water and dark in it.
+float3 hazed(float3 d, float away, float3 light)
+{
+    if (!MISTY || !(away > AIR_NEAR) || away > 4900.0 || gTick - world.Load(OFF_AIR) > 8u) return light;
+    float2 at = float2(clamp((d.z + 0.15) * 10.0, 0.0, float(AIR_UP - 1u)), clamp(2.0 * log2(away / AIR_NEAR), 0.0, float(AIR_FAR - 1u)));
+    uint2 low = min(uint2(at), uint2(AIR_UP, AIR_FAR) - 2u);
+    float2 f = at - float2(low);
+    float3 takes = 0.0;
+    [unroll] for (uint i = 0u; i < 4u; i++)
+    {
+        uint2 v = world.Load2(airAt(low.x + (i & 1u), low.y + (i >> 1)));
+        if (!(v.y >> 16)) return light;
+        takes += float3(f16tof32(v.x), f16tof32(v.x >> 16), f16tof32(v.y)) * (((i & 1u) ? f.x : 1.0 - f.x) * ((i >> 1) ? f.y : 1.0 - f.y));
+    }
+    float3 left = exp(-takes * (away * 0.001));
+    return all(isfinite(left)) ? light * left + skyFine(float3(d.xy, 0.03 * length(d.xy) + 1e-4)) * (1.0 - left) : light;
+}
 static uint gRays, gMissed;
 static bool gDark = false; // the first way out of the scene counts for nothing
 // ------------------------------------------------- what only the picture has
