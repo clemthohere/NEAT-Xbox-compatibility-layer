@@ -13,6 +13,9 @@ freeze on
 ready 60
 wait 8
 shot as-is
+# (The world stands still: what differs between these two flickers.)
+wait 1
+shot as-is-again
 # While everything moves, and quickly one after the other.
 freeze off
 set ray_reconstruction off
