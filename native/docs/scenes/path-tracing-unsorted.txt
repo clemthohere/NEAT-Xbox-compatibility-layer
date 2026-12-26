@@ -1,5 +1,5 @@
-# Path tracing, run 2, with LARP_PATH_SORT=0: the same street and minute as run 1, without the card's sorting of rays.
-# TO BE MEASURED: the 35 seconds before each shot.
+# Path tracing, run 2, with LARP_PATH_SORT=turns: the same street and minute as run 1, with the card's sorting of rays in every other frame.
+# TO BE MEASURED: the 35 seconds before each shot. The card's times have the passes of the frames without it by the same names and "(unsorted)".
 empty on
 go street -652.87 -182.82 2.39 -
 clock 12:00
@@ -12,9 +12,9 @@ ready 60
 freeze on
 wait 12
 wait 35         # measured: normal
-shot day-normal-unsorted
+shot day-normal-turns
 set path_tracing high
 wait 12
 wait 35         # measured: high
-shot day-high-unsorted
+shot day-high-turns
 wait 3

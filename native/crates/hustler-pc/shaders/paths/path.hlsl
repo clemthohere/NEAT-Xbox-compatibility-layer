@@ -289,7 +289,7 @@ float3 varnish(Hit h, float3 d, float3 a, float2 finish)
     {
         float nh = saturate(dot(h.normal, m)), lh = saturate(dot(l, m)), a2 = alpha * alpha, e = nh * nh * (a2 - 1.0) + 1.0;
         float g = min(a2 * INV_PI * nl / max(e * e * 4.0 * lh * lh, 1e-6), 8.0);
-        if (g > 0.02 && clear(o, l, sunReach))
+        if (g > 0.02 && sunny(o, l))
             light += f * g * asfloat(world.Load3(64)) * cloudAt(h.position + gCam.position - asfloat(world.Load3(80)));
     }
     if (dot(r, h.normal) <= 0.0) return light;
@@ -414,7 +414,7 @@ float3 lead(Hit h, bool met, float3 through, float3 o, float3 d, float start, fl
             if (FIRST(b)) { away = h.t; face = h.normal; if (spread < 0.1) h.normal = rounded(h, d); }
             float3 behind;
             bool ends = meet(h, d, b, spread, through, light, behind);
-            if (any(behind > 0.0) && clear(h.position - h.normal * 0.012, asfloat(world.Load3(48)), sunReach)) light += behind;
+            if (any(behind > 0.0) && sunny(h.position - h.normal * 0.012, asfloat(world.Load3(48)))) light += behind;
             if (ends) break;
         }
         met = false;

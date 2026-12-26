@@ -17,6 +17,8 @@ mod sorted;
 pub(super) mod tables;
 pub(super) mod told;
 
+pub(crate) use sorted::others_turn;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 

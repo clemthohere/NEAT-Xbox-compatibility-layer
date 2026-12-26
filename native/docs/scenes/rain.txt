@@ -1,0 +1,52 @@
+# The rainy weathers by day, from the drizzle to the hurricane, in the street of the test route, and the rain once more at night. What to look for:
+# - The sky is closed and dark, and nothing has a sharp shadow from the sun.
+# - The ground is wet everywhere under the open sky and dry under roofs, with puddles and reflections; the drizzle only darkens it.
+# - The drops get heavier from the drizzle to the hurricane.
+# The least rain comes first, because the ground dries slowly. The puddles take 100 seconds of rain in all until they are full. For as long as it
+# rains, the log says every 20 seconds how wet everything is ("the engine: the wet ground").
+empty on
+go street -652.87 -182.82 2.39 0
+clock 11:00
+weather drizzle
+camera -652.87 -185.7 3.9 -6 0
+wait 40
+freeze on
+ready 60
+wait 8
+shot drizzle
+freeze off
+weather shower
+wait 40
+freeze on
+ready 60
+wait 8
+shot shower
+freeze off
+weather rain
+wait 40
+freeze on
+ready 60
+wait 8
+shot rain
+freeze off
+weather thunderstorm
+wait 30
+freeze on
+ready 60
+wait 8
+shot thunderstorm
+freeze off
+weather hurricane
+wait 30
+freeze on
+ready 60
+wait 8
+shot hurricane
+freeze off
+weather rain
+clock 22:00
+wait 30
+freeze on
+ready 60
+wait 8
+shot rain-night

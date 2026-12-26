@@ -638,7 +638,7 @@ void leafSun(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (k >= world.Load(OFF_RAYS + 16u)) return;
     uint i = world.Load(OFF_LEAVES + k * 4u);
     Hit h = loadHit(i, startOfRay(world.Load2(rayAt(PART + i))), false);
-    if (clear(h.position - h.normal * 0.012, asfloat(world.Load3(48)), sunReach)) addTo(i, unpack9(world.Load(heldAt(i, gTick & 1u))));
+    if (sunny(h.position - h.normal * 0.012, asfloat(world.Load3(48)))) addTo(i, unpack9(world.Load(heldAt(i, gTick & 1u))));
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]

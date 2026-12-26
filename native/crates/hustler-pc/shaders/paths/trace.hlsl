@@ -60,6 +60,14 @@ Camera seenFrom(uint a)
     return c;
 }
 Camera camera(uint parity) { return seenFrom(OFF_CAM + (parity & 1u) * 96u); }
+// The records that the title's sun reads in this frame, if it has noted them. (The frame's own are
+// taken over later, by its probes: until then the last frame's do.)
+void sunsRecords()
+{
+    if (world.Load(OFF_SILH + 16u) != gTick) return;
+    uint2 r = world.Load2(776);
+    gRecordView = r.x; gRecordShift = r.y;
+}
 void header()
 {
     gTick = world.Load(0);
@@ -78,7 +86,7 @@ void header()
 #endif
         // What the title's sun pass noted in this frame; at night there is none, and
         // what it noted last may be long gone: the last frame's own does then.
-        if (world.Load(40) != gTick && world.Load(OFF_SILH + 16u) == gTick) { r = world.Load2(776); gRecordView = r.x; gRecordShift = r.y; }
+        if (world.Load(40) != gTick) sunsRecords();
     }
     materialHeader();
 }
@@ -276,12 +284,13 @@ struct Hit
 #else
 #define QUERY(flags) RayQuery<flags>
 #endif
-#define WALK(q, limit) \
+#define WALK(q, limit) WALKS(q, limit, solid(r, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+#define WALKS(q, limit, stops) \
     { uint n = 0; while (q.Proceed()) { \
         if (++n > limit) { q.Abort(); break; } \
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) { \
             uint r = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u; \
-            if (solid(r, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics())) q.CommitNonOpaqueTriangleHit(); } } }
+            if (stops) q.CommitNonOpaqueTriangleHit(); } } }
 
 static float3x3 gTurned; // how the thing hit last stands in the world
 Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax)
@@ -394,25 +403,40 @@ static float gSkip = 0.004;
 // does not count. (Not of people, vehicles nor leaves.)
 #define SHELL 0.4
 bool inShell(bool front, float t, uint record) { return !front && t < SHELL && (recordWord(record, 0) & 7u) == 0u; }
-bool clear1(uint which, float3 o, float3 d, float tmax)
+// A simplified tree is there twice: solid, for the light that bounces, and as a card with its picture
+// as the sun sees it, for the sun's rays alone.
+#define LIGHT_SEES 218u
+#define SUN_SEES 0xBAu
+float silhouette(uint instance, float3 p);
+bool pictures() { return world.Load(OFF_SILH) != 0u && world.Load(OFF_SILH + 8u) != 0u && gTick - world.Load(OFF_SILH + 16u) <= 2u; }
+bool stops(uint record, uint prim, float2 bary, uint instance, float3 p)
 {
-    RayDesc r = { o, min(gSkip, 0.5 * tmax), d, tmax };
+    if (!(recordWord(record, 4) & 32u)) return solid(record, prim, bary);
+    float s = silhouette(instance, p);
+    return s >= 0.0 && s >= asfloat(recordWord(record, 84));
+}
+#define WALK_CLEAR(q) WALKS(q, 48u, stops(r, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT()))
+bool clear1(uint which, uint sees, float3 o, float3 d, float tmax)
+{
+    RayDesc w = { o, min(gSkip, 0.5 * tmax), d, tmax };
     QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) q;
     // The ground of the rays' scene is rougher than the picture's and here and
     // there above it: from below it does not count, as for the sun.
-    if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
-    else q.TraceRayInline(scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, r);
-    WALK(q, 48u)
+    if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, sees, w);
+    else q.TraceRayInline(scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sees, w);
+    WALK_CLEAR(q)
     if (q.CommittedStatus() == COMMITTED_NOTHING) return true;
     if (!which || !inShell(q.CommittedTriangleFrontFace(), q.CommittedRayT(), ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u)) return false;
-    q.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, r);
-    WALK(q, 48u)
+    q.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sees, w);
+    WALK_CLEAR(q)
     return q.CommittedStatus() == COMMITTED_NOTHING;
 }
-bool clear(float3 o, float3 d, float tmax)
+bool clear(float3 o, float3 d, float tmax, uint sees = LIGHT_SEES)
 {
-    return clear1(0u, o, d, tmax) && (!second || clear1(1u, o, d, tmax));
+    return clear1(0u, sees, o, d, tmax) && (!second || clear1(1u, sees, o, d, tmax));
 }
+// Whether the sun shines there. (Where the trees' pictures are not known their solid ones cast the shade.)
+bool sunny(float3 o, float3 d) { return clear(o, d, sunReach, pictures() ? SUN_SEES : LIGHT_SEES); }
 #include "colour.hlsli"
 // The title's generic GI colour: diffuse texture times the tint palette row
 // picked by the vertex colour. Filtered at the footprint of a diffuse ray.
@@ -827,7 +851,7 @@ template<uint MOST> float3 direct(float3 p, float3 n, float3 geometric, uint tur
     uint4 sun = world.Load4(48);
     float3 s = asfloat(sun.xyz);
     float c = dot(n, s);
-    if (!kept && sun.w && c > 0.0 && clear(o, s, sunReach))
+    if (!kept && sun.w && c > 0.0 && sunny(o, s))
     {
         e += asfloat(world.Load3(64)) * (c * cloudAt(p + gCam.position - asfloat(world.Load3(80))));
         gLit |= 1u;
@@ -967,7 +991,7 @@ float3 sunNormal(uint2 p)
 float silhouette(uint instance, float3 p)
 {
     uint4 v = world.Load4(OFF_SILH);
-    if (v.x == 0u || v.z == 0u || gTick - world.Load(OFF_SILH + 16u) > 2u) return -1.0;
+    if (!pictures()) return -1.0;
     ByteAddressBuffer kinds = ResourceDescriptorHeap[v.x], rows = ResourceDescriptorHeap[v.z];
     uint kind = ((instance >> 10) & 8191u) * 68u + v.y;
     uint row = ((kinds.Load(kind + 60u) >> 16) + (instance & 1023u)) * 32u + v.w;
@@ -1219,8 +1243,7 @@ void sunStarts(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= gSize) || gSize.x * gSize.y > PIXELS) return;
     float z = sunDepth(id.xy);
     if (!(z > 0.0) || z > sunReach) return;
-    uint2 fresh = world.Load2(776);
-    gRecordView = fresh.x; gRecordShift = fresh.y;
+    sunsRecords();
     float3 p = sunRay(id.xy) * z;
     world.Store(OFF_SUN + (id.y * gSize.x + id.x) * 4u, packOuter(outside(p, sunNormal(id.xy), -normalize(p), z)));
 }
@@ -1237,8 +1260,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
     float had = mask[id.xy].x;
     uint aside = uint(round(saturate(had) * 255.0)) << 8;
     if (!(z > 0.0) || z > sunReach) { world.Store(OFF_SUN + index * 4u, packSun(1.0, 1.0) | aside); return; }
-    uint2 fresh = world.Load2(776);
-    gRecordView = fresh.x; gRecordShift = fresh.y;
+    sunsRecords();
     float3 n = sunNormal(id.xy), p = sunRay(id.xy) * z, back = -normalize(p);
     float3 s = -normalize(asfloat(world.Load3(880)));
     float sun = 1.0, cast = 1.0;
