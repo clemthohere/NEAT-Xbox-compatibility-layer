@@ -1739,6 +1739,7 @@ impl Recorder {
                 let (_, constants, shader, unordered) = pipe.values();
                 let plan = made.plan.clone();
                 let looked = self.program.as_ref().is_some_and(|(_, p)| listing::wanted(&p.names()));
+                let mirrors = self.program.as_ref().and_then(|(_, p)| p.of.compute).is_some_and(super::mirror_leaves::traces);
                 let mut bytes = String::new();
                 if looked {
                     for stage in &plan.stages {
@@ -1792,6 +1793,13 @@ impl Recorder {
                             if let Source::Constant { dword, .. } = from {
                                 let word: u32 = ctx!(self, constants + 4 * dword as usize);
                                 what.push_str(&format!(" w{i}={word:x}"));
+                            }
+                            if let (4, Source::Table { slot, .. }, true) = (i, from, mirrors) {
+                                let (entry, places) = super::mirror_leaves::CONSTANTS;
+                                let mut look = Look { recorder: self, roots };
+                                let read: Vec<_> = places.iter().map(|&at| super::rrhit::Given::constants(&mut look, slot, entry, at).map(|w| w[0])).collect();
+                                let said = |i: usize| read[i].map_or(0, f32::to_bits);
+                                what.push_str(&format!(" MIRRORS width by way {:?} leaves {:x} most {:x}", &read[..3], said(3), said(4)));
                             }
                         }
                     }

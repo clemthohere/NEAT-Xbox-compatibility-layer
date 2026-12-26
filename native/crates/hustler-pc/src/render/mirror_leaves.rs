@@ -23,6 +23,15 @@ const PROGRAMS: [u64; 6] = [
 /// `MIRROR_LEAVES_ON` of the shaders.
 const ON: u32 = 0x4641_454C;
 
+/// Where these programs' constants are: the entry of the table word 4 names, and the bytes in it that say how wide a ray gets with its way (of
+/// solid things, water, glass), which kinds look at leaves, and how many triangles one looks at.
+pub(crate) const CONSTANTS: (u32, [u32; 5]) = (129, [10 * 16 + 12, 23 * 16, 39 * 16 + 8, 38 * 16 + 8, 26 * 16 + 12]);
+
+/// Whether a program is one of these, by its hash.
+pub(crate) fn traces(hash: u64) -> bool {
+    PROGRAMS.binary_search(&hash).is_ok()
+}
+
 /// What the lowest bits of that word can ask for in a test: any sum below this.
 const TESTS: u32 = 64;
 
@@ -35,7 +44,9 @@ static PIXEL: AtomicU32 = AtomicU32::new(0);
 /// The numbers of the words and the words for a program that reads them. (Always for those: what the engine left there is not meant for them.)
 #[inline]
 pub(crate) fn words(hash: u64) -> Option<[(u32, u32); 2]> {
-    PROGRAMS.binary_search(&hash).ok()?;
+    if !traces(hash) {
+        return None;
+    }
     Some(match word() {
         0 => [(0, 0), (1, 0)],
         word => [(0, word), (1, if super::rrhit::raw() { PIXEL.load(Relaxed) } else { 0 })],
