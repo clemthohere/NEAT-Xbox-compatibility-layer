@@ -83,13 +83,15 @@ engine's settings end at 60 a second: what is as short as that is as short as th
 nothing by it. How long that is, the engine and the card say:
 
 * **The threads.** The update thread's tick ends where it needs the render thread (`sync_render`), and has it as the frame heaps turn; the render
-  thread's frame ends in `await_update`. Whichever is there first stands. The wait is the shortest of the last twelve that would have had the update
-  thread there just in time, less 1.5 ms.
+  thread's frame ends in `await_update`. The heaps turn as soon as the render thread has begun the frame before, so a tick can be over nearly a whole
+  frame before the render thread takes it. By that time, less what the render thread stood for the tick, it could have begun later.
 * **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
-  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later. From that a tick has its
-  time of the day, some frames ahead, and is let go so much sooner that the card stands no more than 0.4 ms a frame.
+  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still.
 
-The longer of the two waits is given. The driver's own (`NvAPI_D3D_Sleep`) begins a tick for when the card is through with the frame before, which
+From that each frame's tick has a time of the day at which it was due for the render thread, and one for the card. The next tick's are forecast from
+the last twelve, a frame apart, and it is let go so much sooner than them that nobody stands for more than 0.4 ms a frame, going by how far off the
+last forecasts were. The later of the two counts. Both have to be put down to the tick they were made for: the next one may have begun before the
+render thread takes this one. The driver's own (`NvAPI_D3D_Sleep`) begins a tick for when the card is through with the frame before, which
 is too late for an engine that sends its lists all through a frame: threads and card then stand. It is used where NVIDIA's frame generation makes
 frames, and with `LARP_REFLEX_PACE=driver`. While ours is used the driver's mode is off (without its sleep it would hold frames back in the present)
 and the markers go on. With the rate, every five seconds, the log has a line of the ticks: the waits, who stood for whom, and how old the input was
@@ -736,7 +738,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_VSYNC=1` | every present waits for the screen's refresh |
 | `LARP_REFLEX_PACE=driver`, `=none` | with Reflex on: the driver's sleep before a game tick, or none, in the place of our own wait ("Reflex") |
 | `LARP_REFLEX_LEAD=0` | our wait goes by the engine's threads alone, not by the card |
-| `LARP_REFLEX_STANDS_US=<n>` | how long the card may stand in a frame for the input to be younger (400) |
+| `LARP_REFLEX_STANDS_US=<n>` | how long the card, or the render thread, may stand in a frame for the input to be younger (400) |
 | `LARP_REFLEX_TRACE=1` | every frame's numbers in the log, and the card is looked at whoever paces |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F9) are there from the start |
