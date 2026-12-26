@@ -4414,9 +4414,9 @@ impl Module {
 
     /// Decomposes `v` into a finite sum of squares `x_0^2 + x_1^2 + ...` (built
     /// from `fmul(x, x)`, `FMad(x, x, rest)`, and `fadd(rest, fmul(x, x))`),
-    /// returning `true` iff every squared term `x_i` is provably finite (so
+    /// returning `true` iff every squared term `x_i` is `finite` (so
     /// `v == 0.0` implies every `x_i == 0.0` and `v` is never NaN/negative).
-    fn collect_finite_square_terms(&self, v: V, terms: &mut Vec<V>, depth: u32) -> bool {
+    fn collect_finite_square_terms(&self, v: V, terms: &mut Vec<V>, finite: &dyn Fn(V) -> bool, depth: u32) -> bool {
         if depth == 0 {
             return false;
         }
@@ -4428,7 +4428,7 @@ impl Module {
             Op::Bin(Bin::Mul, a, b)
                 if *a == *b
                     && matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float)
-                    && self.bounded(*a, 4).is_some() =>
+                    && finite(*a) =>
             {
                 if !terms.contains(a) {
                     terms.push(*a);
@@ -4438,19 +4438,19 @@ impl Module {
             Op::Bin(Bin::Add, a, b)
                 if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
             {
-                self.collect_finite_square_terms(*a, terms, depth - 1)
-                    && self.collect_finite_square_terms(*b, terms, depth - 1)
+                self.collect_finite_square_terms(*a, terms, finite, depth - 1)
+                    && self.collect_finite_square_terms(*b, terms, finite, depth - 1)
             }
             Op::Call(f, args)
                 if self.funcs[*f as usize].name == "dx.op.tertiary.f32"
                     && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
             {
                 let [_, a, b, c] = args.as_slice() else { return false };
-                if a == b && self.bounded(*a, 4).is_some() {
+                if a == b && finite(*a) {
                     if !terms.contains(a) {
                         terms.push(*a);
                     }
-                    self.collect_finite_square_terms(*c, terms, depth - 1)
+                    self.collect_finite_square_terms(*c, terms, finite, depth - 1)
                 } else {
                     false
                 }
@@ -4467,7 +4467,7 @@ impl Module {
                     for k in 0..n {
                         let a = args[1 + k];
                         let b = args[1 + n + k];
-                        if a != b || self.bounded(a, 4).is_none() {
+                        if a != b || !finite(a) {
                             ok = false;
                             break;
                         }
@@ -11372,7 +11372,7 @@ impl Module {
         }
         self.backward_cone(&seeds, &mut protected);
 
-        // Normalize `Rsqrt(dot)` clamp: when `dot = x0^2 + x1^2 + ...` is a proven-finite
+        // Normalize `Rsqrt(dot)` clamp: when `dot = x0^2 + x1^2 + ...` is a finite
         // sum of squares and every user of `r = Rsqrt(dot)` multiplies `r` by `dot` or one
         // of those squared terms (or its negation / abs / finite-constant scale), clamping
         // `dot` with `FMax(dot, FLT_MIN)` makes `r` strictly finite while keeping every
@@ -11397,6 +11397,11 @@ impl Module {
                 cond_used[u as usize] = true;
             }
         }
+        let mut non_finite = self.finite_memory.then(|| self.non_finite(&reached));
+        let finite = |v: V| {
+            self.bounded(v, 4).is_some()
+                || non_finite.as_ref().is_some_and(|all| matches!(v, V::Inst(i) if all[i as usize] == 0))
+        };
         let mut clamp_sites: Vec<(usize, u32, V)> = Vec::new();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
@@ -11413,7 +11418,7 @@ impl Module {
                     continue;
                 }
                 let mut terms: Vec<V> = Vec::new();
-                if !self.collect_finite_square_terms(dot, &mut terms, 6) || terms.is_empty() {
+                if !self.collect_finite_square_terms(dot, &mut terms, &finite, 6) || terms.is_empty() {
                     continue;
                 }
                 let r_users = &users_of[r_id as usize];
@@ -11489,6 +11494,7 @@ impl Module {
                 }
                 self.blocks[b].body = new_body;
             }
+            non_finite = self.finite_memory.then(|| self.non_finite(&reached));
         }
 
         let match_oeq_zero = |m: &Module, v: V| -> Option<V> {
@@ -11504,7 +11510,6 @@ impl Module {
             }
         };
 
-        let non_finite = self.finite_memory.then(|| self.non_finite(&reached));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         let mut any_repl = false;
@@ -22706,7 +22711,7 @@ mod pr3145_tests {
         assert!(!s.m.is_nonneg_not_nan(xy2, 4));
         assert_eq!(s.m.min_positive_bound(fmad_eps, 4), None);
         let mut terms = Vec::new();
-        assert!(!s.m.collect_finite_square_terms(dot, &mut terms, 6));
+        assert!(!s.m.collect_finite_square_terms(dot, &mut terms, &|v| s.m.bounded(v, 4).is_some(), 6));
 
         let r = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[dot]);
         for (v, out) in [(x, ptr_o1), (y, ptr_o2), (z, ptr_o3)] {
