@@ -41,7 +41,7 @@ use super::finished::Finished;
 use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
-use super::{joined, rectangles, rootsig, sampler_places, slow, values};
+use super::{joined, micromaps, rectangles, rootsig, sampler_places, slow, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -658,7 +658,10 @@ impl Shared {
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
-        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting }))
+        // (Told to the driver, so part of the name as well.)
+        let traces = plan.stages.iter().any(|s| !s.structures.is_empty()) && micromaps::usable(&self.device);
+        let name = if traces { compiled::name(name, b"micromaps") } else { name };
+        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting, traces }))
     }
 
     /// The one object of a root signature, and of a plan over it.
@@ -931,6 +934,8 @@ struct Recipe {
     name: Name,
     /// What is compiled in one run is of use in the next ([`sampler_places`]).
     lasting: bool,
+    /// It traces rays, and may meet micromaps ([`micromaps::TRACES_THEM`]).
+    traces: bool,
 }
 
 impl Recipe {
@@ -1010,6 +1015,9 @@ impl Recipe {
     {
         let mut stream = Stream::default();
         stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw());
+        if self.traces {
+            stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, micromaps::TRACES_THEM);
+        }
         if let Some(b) = before {
             let blob = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr().cast(), CachedBlobSizeInBytes: b.len() };
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, blob);

@@ -25,6 +25,7 @@ use windows::core::{Interface, w};
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
+use super::micromaps::{self, Micromaps};
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
@@ -39,10 +40,10 @@ const UNKEPT: u32 = NOWHERE - 1;
 
 /// Kinds of structures, as the API numbers them: one of instances, one of geometry.
 pub(super) const TOP: u32 = 0;
-const BOTTOM: u32 = 1;
+pub(super) const BOTTOM: u32 = 1;
 pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
-const FAST_TRACE: u32 = 4;
+pub(super) const FAST_TRACE: u32 = 4;
 const FAST_BUILD: u32 = 8;
 const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
@@ -256,6 +257,8 @@ struct Taken {
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// Its entry with the micromaps, if it has triangles that are not solid.
+    leaf: Option<u32>,
 }
 
 /// Programs of ours that run for builds.
@@ -318,6 +321,8 @@ pub(crate) struct Rays {
     not_again: u32,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// What a card knows of the holes in leaves (none: it cannot, or is not to).
+    micromaps: Option<Micromaps>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -368,7 +373,7 @@ pub(super) fn inputs(kind: u32, flags: u32, count: u32, instances: u64, descript
 }
 
 /// How much a structure takes, a build's own notes, and an update's.
-fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
+pub(super) fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: a description that lives for the call, and our own answer.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
@@ -438,7 +443,13 @@ impl Rays {
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        let micromaps = if micromaps::usable(device) {
+            Micromaps::new(device, mapper).inspect_err(|why| tracing::warn!(why, "PC renderer: rays go without micromaps")).ok()
+        } else {
+            None
+        };
         Ok(Rays {
+            micromaps,
             device: own,
             nothing,
             least,
@@ -461,6 +472,22 @@ impl Rays {
     /// Structures are built.
     pub(super) fn on(&self) -> bool {
         self.on
+    }
+
+    pub(super) fn micromaps(&self) -> Option<&Micromaps> {
+        self.micromaps.as_ref().filter(|_| self.on)
+    }
+    /// The memory of all structures.
+    pub(super) fn structures(&self) -> &Field {
+        &self.structures
+    }
+    /// The frame counted here.
+    pub(super) fn now(&self) -> u64 {
+        self.frame.load(Relaxed)
+    }
+    /// The entry of a structure's leaves.
+    pub(super) fn leaf_of(&self, address: u64) -> Option<u32> {
+        self.taken().get(&address.wrapping_sub(self.structures.va))?.leaf
     }
 
     /// The flags a structure built with `flags` is brought up to date with.
@@ -605,6 +632,9 @@ impl Rays {
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
+        if let (Some(leaf), Some(m)) = (t.leaf, &self.micromaps) {
+            m.gone(leaf, &self.structures, now);
+        }
         if t.dealt {
             self.structures.leave_memory(at, t.len, now);
         } else {
@@ -624,26 +654,37 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
-    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more.
-    /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it; `top`: it is one of instances, next time it may
+    /// be some more; `leaf`: its entry with the micromaps. Where they go (the same place as before if it serves), or [`NOWHERE`].
+    pub(super) fn built(&self, address: u64, built: Built, beside: u64, top: bool, leaf: Option<u32>) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
         let mut taken = self.taken();
-        let Some(t) = taken.get_mut(&at) else { return NOWHERE };
+        let Some(t) = taken.get_mut(&at) else {
+            leaf.zip(self.micromaps.as_ref()).inspect(|(l, m)| m.gone(*l, &self.structures, now));
+            return NOWHERE;
+        };
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
             self.pool.leave(place, bytes, now);
             t.beside = None;
         }
         if t.beside.is_none() && beside != 0 {
-            let bytes = if varies { beside + beside / 4 } else { beside };
+            let bytes = if top { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        self.places.put((at / ALIGN) as u32, place.unwrap_or(UNKEPT));
+        if let Some(m) = &self.micromaps {
+            // (The entry is found by what is kept beside the structure.)
+            let leaf = if place.is_some() { leaf } else { leaf.inspect(|l| m.gone(*l, &self.structures, now)).and(None) };
+            if let Some(before) = std::mem::replace(&mut t.leaf, leaf).filter(|b| Some(*b) != leaf) {
+                m.gone(before, &self.structures, now);
+            }
+            leaf.inspect(|l| m.is(*l, (at / ALIGN) as u32));
+        }
+        self.places.put((at / ALIGN) as u32, place.map_or(UNKEPT, |p| p | u32::from(t.leaf.is_some())));
         place.unwrap_or(NOWHERE)
     }
 
@@ -657,15 +698,22 @@ impl Rays {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
-            t.beside = None;
+            (t.beside, t.leaf) = (None, None);
         }
         if let Some(t) = taken.get_mut(&to) {
+            let now = self.frame.load(Relaxed);
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                self.pool.leave(place, bytes, now);
             }
-            (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            if let (Some(leaf), Some(m)) = (t.leaf.take(), &self.micromaps) {
+                m.gone(leaf, &self.structures, now);
+            }
+            (t.built, t.beside, t.leaf) = (source.built.map(|b| Built { small: true, ..b }), source.beside, source.leaf);
+            if let (Some(leaf), Some(m)) = (t.leaf, &self.micromaps) {
+                m.is(leaf, (to / ALIGN) as u32);
+            }
         }
-        self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32 | u32::from(source.leaf.is_some())));
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
@@ -682,6 +730,7 @@ impl Rays {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.structures.frame(now);
         self.pool.frame(now);
+        self.micromaps.iter().for_each(|m| m.frame(now));
         self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
     }
 
@@ -718,7 +767,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory",
+             {} sizes asked, {} taken, {} given back, {} without memory{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -737,7 +786,8 @@ impl Rays {
             n(&c.asked),
             n(&c.taken),
             n(&c.given_back),
-            n(&c.refused)
+            n(&c.refused),
+            self.micromaps().map_or(String::new(), Micromaps::line)
         )
     }
 }

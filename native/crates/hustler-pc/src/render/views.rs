@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, Seen, Shows};
+use super::micromaps_bake::RECORD;
 use super::places::Places;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
@@ -383,6 +384,8 @@ pub(crate) struct Views {
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
+    /// Where the records of the materials rays hit are, as a view showed them last: the title's address, and above 48 bits how many (0: nowhere yet).
+    records: AtomicU64,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
@@ -440,6 +443,7 @@ impl Views {
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
+            records: AtomicU64::new(0),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             old: Mutex::new(VecDeque::new()),
@@ -497,6 +501,15 @@ impl Views {
     /// Keeps something until no list reads it.
     fn past(&self, k: Keep) {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+    }
+
+    /// A texture of a test's at a persistent place.
+    #[cfg(test)]
+    pub(crate) fn shows(&self, slot: u32, texture: &ID3D12Resource) {
+        for h in [&self.plain, &self.seen] {
+            // SAFETY: a view of the whole of it, in our own heap.
+            unsafe { self.device.CreateShaderResourceView(texture, None, h.at(slot)) };
+        }
     }
 
     /// The heaps every list of ours sets.
@@ -690,7 +703,23 @@ impl Views {
             }
         }
         self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
+        if u64::from(v.stride) == RECORD && !v.unordered && v.form == Form::Raw {
+            self.records.store(v.address + u64::from(v.shift) | (v.bytes() / RECORD).min(0xffff) << 48, Relaxed);
+        }
         true
+    }
+
+    /// Where the records of the materials rays hit are ([`super::micromaps`]): the title's address, and how many. (Nothing else the title has is read in
+    /// entries as long as those.)
+    pub(crate) fn records(&self) -> Option<(u64, u64)> {
+        let r = self.records.load(Relaxed);
+        (r != 0).then_some((r & (1 << 48) - 1, r >> 48))
+    }
+
+    /// How often a persistent slot has been written.
+    #[inline]
+    pub(crate) fn times(&self, slot: u32) -> u32 {
+        self.turns.get(slot as usize).map_or(0, |t| t.load(Relaxed))
     }
 
     fn constants(&self, slot: u32, address: u64, size: u32, says: &Says, last: bool) {

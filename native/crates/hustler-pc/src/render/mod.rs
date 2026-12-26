@@ -67,6 +67,8 @@ mod layouts;
 pub(crate) mod libraries;
 pub(crate) mod mapper;
 mod met;
+mod micromaps;
+mod micromaps_bake;
 pub(crate) mod ngx;
 mod objects;
 mod on256;

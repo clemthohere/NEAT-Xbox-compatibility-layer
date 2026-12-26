@@ -1,4 +1,5 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
+use super::super::micromaps_bake::RECORD;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
@@ -37,7 +38,17 @@ struct Run {
     to: u64,
     /// The second thing it writes, if it does.
     beside: u64,
+    /// The materials' records, if it reads them.
+    records: u64,
     groups: u32,
+}
+
+/// Geometry that is kept for later ([`super::super::micromaps`]): from where, to where in their memory, and how much.
+struct Keep {
+    from: ID3D12Resource,
+    at: u64,
+    to: u64,
+    bytes: u64,
 }
 
 /// Builds that can run beside each other, and what has to run before them.
@@ -46,6 +57,7 @@ struct Batch {
     unpacking: Vec<Run>,
     /// What reads the same as the builds.
     beside: Vec<Run>,
+    keeps: Vec<Keep>,
     builds: Vec<Build>,
 }
 
@@ -191,6 +203,9 @@ impl Recorder {
                 }
             }
             self.finish(&mut batch);
+            if jobs.iter().any(|j| j.of.kind == TOP) {
+                self.micromaps();
+            }
             if listing::rays() {
                 for job in jobs.iter().filter(|j| j.of.kind == TOP) {
                     let mut instances = vec![0u8; 64 * job.of.count as usize];
@@ -239,8 +254,18 @@ impl Recorder {
         space.va(address)
     }
 
+    /// Sees to it that the empty bench has room for so much.
+    pub(super) unsafe fn room_on_bench(&mut self, bytes: u64) -> Result<(), String> {
+        // SAFETY: the caller's.
+        unsafe { self.make_room(&mut Batch::default(), bytes, 0) }
+    }
+    pub(super) fn bench_buffer(&self) -> (ID3D12Resource, u64) {
+        let b = self.bench.as_ref().expect("a bench");
+        (b.buffer.clone(), b.va)
+    }
+
     /// Room on the bench, which was seen to have it.
-    fn bench(&mut self, bytes: u64) -> u64 {
+    pub(super) fn bench(&mut self, bytes: u64) -> u64 {
         let b = self.bench.as_mut().expect("a bench");
         let at = b.used;
         b.used = (at + bytes).next_multiple_of(256);
@@ -296,9 +321,13 @@ impl Recorder {
         unsafe { self.make_room(batch, needs, job.to) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 4 * u64::from(triangles) };
+        // (The word behind the triangles is the entry of the leaves.)
+        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 3) + 4 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept, top);
+        // SAFETY: the caller's.
+        let leaf = all.micromaps().filter(|_| !top && !again).and_then(|m| unsafe { m.wants(&job.of, &geometries) });
+        let entry = if again { all.leaf_of(job.to) } else { leaf.as_ref().map(|l| l.entry) };
+        let place = all.built(job.to, is, kept, top, entry);
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -308,7 +337,7 @@ impl Recorder {
                 let (from, at) = split(numbers_at);
                 let end = self.end_of(g.numbers_at(), at);
                 let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, records: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
                 numbers_at = to;
             } else if g.turned() {
                 r.why("a geometry whose triangles are turned and not packed");
@@ -318,7 +347,7 @@ impl Recorder {
                 let (from, at) = split(corners_at - SMALL_HEAD);
                 let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
                 let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
-                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
+                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, records: 0, groups: g.counts().1.div_ceil(THREADS) });
                 corners_at = to;
             }
             // (Rows of four floats, in the record itself.)
@@ -336,26 +365,51 @@ impl Recorder {
                 r.views.tables.va + at
             };
             build.geometries.push(g.for_card([moved, numbers_at, corners_at]));
+            if let Some(leaf) = leaf.as_ref().filter(|l| place != NOWHERE && !l.places.is_empty()) {
+                let unpacked = [numbers != 0, corners != 0];
+                let plain = [g.numbers_at(), g.corners_at()];
+                for (part, at) in [numbers_at, corners_at].into_iter().enumerate().filter(|p| p.1 != 0) {
+                    let bytes = if unpacked[part] { g.unpacked()[part] } else { g.bytes()[part] };
+                    let from = if unpacked[part] {
+                        self.bench.as_ref().map(|b| (b.buffer.clone(), at - b.va))
+                    } else {
+                        let address = r.space.title_address(plain[part]);
+                        r.space.place(address).filter(|_| r.space.room(address) >= bytes).map(|(buffer, at)| (buffer.clone(), at))
+                    };
+                    match from {
+                        Some((from, at)) => batch.keeps.push(Keep { from, at, to: leaf.places[i][part], bytes }),
+                        None => {
+                            r.why("leaves whose geometry lies in two buffers");
+                            all.micromaps().inspect(|m| m.without(leaf.entry));
+                        }
+                    }
+                }
+            }
             if place != NOWHERE {
                 let ((from, at), (others, numbers_from)) = (split(corners_at), split(numbers_at));
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
                 let mut words: Vec<u32> = rows.iter().map(|f| f.to_bits()).collect();
                 words.extend([here, first, i as u32, geometries.len() as u32]);
                 words.extend([g.corners_format(), if g.small() { 12 } else { g.stride() as u32 }, at, g.counts().1]);
-                words.extend([g.number_bytes(), numbers_from, place, triangles]);
+                words.extend([g.number_bytes(), numbers_from, place, triangles, entry.unwrap_or(NOWHERE)]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
-                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
+                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, records: 0, groups: here.div_ceil(THREADS).max(1) });
             }
             first += g.triangles();
         }
         if top && job.of.count != 0 {
             let (table, [low, high, entries]) = all.places();
             let (from, at) = split(instances);
-            let words = vec![job.of.count, at, place, low, high, entries];
+            let mut words = vec![job.of.count, at, place, low, high, entries];
+            // (For the leaves: where the records of the materials are.)
+            let (address, bytes) = r.views.records().map_or((0, 0), |(address, count)| (address, RECORD * count));
+            let (records, records_at) = split(if address != 0 && all.micromaps().is_some() { self.on_card(address, bytes) } else { 0 });
+            let bytes = if records != 0 { bytes.min(r.space.room(r.space.title_address(address))) as u32 } else { 0 };
+            words.extend([all.micromaps().map_or(0, |m| m.list().1), records_at, records_at + bytes]);
             let beside = self.bench(descriptions);
             build.instances = beside;
-            batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
+            batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, records, groups: job.of.count.div_ceil(THREADS) });
         }
         build.notes = self.bench(notes);
         if job.size_to != 0 {
@@ -446,8 +500,15 @@ impl Recorder {
         self.tracker.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
+            let of_leaves = r.rays.micromaps().map(|m| m.list());
             let run = |runs: &[Run]| {
+                if runs.is_empty() {
+                    return;
+                }
                 let mut last = None;
+                // (The three that only the last program uses are always something.)
+                list.SetComputeRootShaderResourceView(5, of_leaves.map_or(r.nothing.va, |l| l.0));
+                list.SetComputeRootUnorderedAccessView(7, of_leaves.map_or(r.rays.pool(), |l| l.2));
                 for step in runs {
                     if last != Some(step.step) {
                         last = Some(step.step);
@@ -458,6 +519,7 @@ impl Recorder {
                     list.SetComputeRootShaderResourceView(2, step.from[1]);
                     list.SetComputeRootUnorderedAccessView(3, step.to);
                     list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
+                    list.SetComputeRootShaderResourceView(6, if step.records != 0 { step.records } else { r.nothing.va });
                     list.Dispatch(step.groups, 1, 1);
                 }
             };
@@ -472,6 +534,11 @@ impl Recorder {
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
+            if let Some(m) = r.rays.micromaps() {
+                for k in &batch.keeps {
+                    list.CopyBufferRegion(m.kept().resource(), k.to, &k.from, k.at, k.bytes);
+                }
+            }
             for b in &batch.builds {
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };

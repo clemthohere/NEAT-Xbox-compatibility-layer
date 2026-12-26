@@ -4,6 +4,9 @@ use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
 use super::super::super::records;
 use super::*;
 
+#[path = "micromaps_tests.rs"]
+mod micromaps;
+
 const TRACES: u64 = 0x7ace;
 /// A ray for each of eight places along x, two apart. For each: how far away it hit and what (a hundred numbers of instances, geometries and
 /// triangles), and which way the hit triangle faces, as that is kept in the pool.
@@ -58,8 +61,9 @@ struct Scene {
 }
 
 impl Scene {
-    fn new() -> Option<Scene> {
-        let code = compiled("cs_6_6", RAYS)?;
+    /// With a program that has the resources of [`RAYS`].
+    fn new(name: &str, program: &str) -> Option<Scene> {
+        let code = compiled("cs_6_6", program)?;
         let data = Data {
             stage: COMPUTE,
             roots: [vec![], vec![248], vec![ROOT_UAV, 248, 254]],
@@ -67,7 +71,7 @@ impl Scene {
             ..Data::default()
         };
         let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::new("rays", &[(TRACES, 3, 0, data.written(), code)], &[object])?;
+        let mut d = Desk::new(name, &[(TRACES, 3, 0, data.written(), code)], &[object])?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -155,7 +159,7 @@ fn hit(what: u32, z: f32, all: u32) -> Hit {
 
 #[test]
 fn rays_hit_what_the_engine_described() {
-    let Some(mut s) = Scene::new() else { return };
+    let Some(mut s) = Scene::new("rays", RAYS) else { return };
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
     let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();

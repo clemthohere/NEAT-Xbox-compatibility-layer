@@ -60,19 +60,19 @@ fn what_is_kept_beside_a_structure_follows_it() {
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
     assert_eq!((place(a), r.beside(a)), (NOWHERE, None));
-    let first = r.built(a, is, 5000, false);
+    let first = r.built(a, is, 5000, false, None);
     assert!(first != 0 && first != NOWHERE);
     assert_eq!((place(a), r.beside(a)), (first, Some(first.into())));
-    assert_eq!(r.built(a, is, 4900, false), first, "the same place as long as it serves");
-    let more = r.built(a, is, 6000, false);
+    assert_eq!(r.built(a, is, 4900, false, None), first, "the same place as long as it serves");
+    let more = r.built(a, is, 6000, false, None);
     assert_ne!(more, first);
     r.made_small(a, b);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
-    assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
+    assert_eq!((r.built(b, is, 0, false, None), place(b)), (NOWHERE, UNKEPT));
     r.given_back(b, "");
     assert_eq!(place(b), NOWHERE);
-    assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+    assert_eq!(r.built(0x1230_0000, is, 100, false, None), NOWHERE, "memory of somebody else");
 }
 
 #[test]

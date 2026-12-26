@@ -504,6 +504,32 @@ the six that do not convert at all (their data comes from their `.interface` fil
 What to look at when rays go wrong: `LARP_PC_RENDER_LOOK=rays` with a `shot` keeps all structures of the frame, each one's life (`-past.txt`), the lists of
 instances and which way the triangles face.
 
+### Micromaps
+
+A leaf is two triangles with a picture on them, and most of the picture is a hole. For each triangle a ray meets there the program has to read the
+picture and say whether something is there. RTX cards from the 40 series on can be told beforehand where nothing is (an *opacity micromap*: the triangle in up to
+16,384 small ones, two bits each), and then go on by themselves. `micromaps.rs` (what becomes of each structure), `micromaps_lists.rs` (what a list does for them),
+`micromaps_bake.rs` (what a micromap says; no card needed), `shaders/micromaps.hlsl`.
+
+* **Only "nothing here" or "ask the program" is said**, never "something is here". Every test of the programs (which side, whose leaf, how far) goes
+  on as before for whatever may be there, so a ray that asks for each leaf hits the same with and without. A small triangle is "nothing" if no
+  sample in it can reach the alpha the programs ask for: in any of the first four levels, however it is filtered, with a margin.
+* **One picture changes, to the better**: rays that take every triangle as solid (`FORCE_OPAQUE`, the far part of the sun's raw trace) go through holes a
+  micromap says are there. Before, such leaves threw the shadow of whole triangles.
+* **What a triangle's picture is** stands in the records of the materials (116 bytes each), which only an instance leads to. So a structure is built
+  as always, its geometry is kept, and `instances` of `rays.hlsl` notes which records it is used with. Then the card looks at the pictures and the
+  places in them, a thread makes the micromap, and the card builds the structure a second time with it, its *double*, and makes that smaller. All
+  of it takes some fifty frames, a few structures at a time, and nothing waits for it.
+* **An instance gets the double only if its records are those it was made by** (`instances` compares a sum over the words that matter). With other
+  materials, or a texture that came anew, it gets the plain one, and the double is made again.
+* **Without**: structures that are brought up to date each frame (their micromaps would have to be linked anew), the solid, water and panes, cards
+  before tier 1.2. The line `rays:` of the log ends with the counts.
+* **Every program that traces has to be told** when it is made (`TRACES_THEM`, a flag of the pipeline from Agility SDK 1.619 on, valid for programs of before shader
+  model 6.9): one that is not may do anything where it meets a micromap. So these pipelines have other names among the kept ones, and are compiled
+  once more.
+
+`LARP_PC_RENDER_MICROMAPS=0` does without. The test on the card (`micromaps_tests.rs`) compares 4,096 rays in every frame from the first build to the double.
+
 ### Shadows for Ray Reconstruction
 
 While Ray Reconstruction makes the picture, the traces of the sun's and the lamps' shadows run in raw versions (`shaders/replace/raw`, form 3 of the
@@ -633,6 +659,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_RAW_SHADOWS=0`, `=sun` | the shadows stay as the title smooths them while Ray Reconstruction makes the picture; only the sun's do not |
 | `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_PC_RENDER_MICROMAPS=0` | the card is not told where leaves and fences have holes: rays ask the program at each |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
