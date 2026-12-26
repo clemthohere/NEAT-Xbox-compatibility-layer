@@ -177,6 +177,8 @@ fn ground(words: &[u32]) {
             material = (row[0] & 0xffff) - 1,
             from_the_front = row[0] >> 16 & 1,
             light_goes_through = row[0] >> 17 & 1,
+            pane_known = row[0] >> 18 & 1,
+            is_that_pane = row[0] >> 19 & 1,
             after = real(1),
             of = real(2),
             instance = format_args!("{:#x}", row[3]),
