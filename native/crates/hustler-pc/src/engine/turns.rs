@@ -1,7 +1,7 @@
 //! Ways to spread the engine's threads over the processor, told apart in one run.
 //!
-//! `LARP_PC_TURNS=[<seconds>:]<way>/<way>/...` lets the ways take turns of so many seconds (10), again and again, once the world is drawn. A way is
-//! `usual`, or some of these with commas between them:
+//! `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>/...` lets the ways take turns of so many seconds (10), again and again, from so many seconds (0)
+//! after the world was first drawn. A way is `usual`, or some of these with commas between them:
 //!
 //! * `workers=<first>x<second>`: so many workers in the engine's two pools ([`super::jobs`]).
 //! * `chips=one`: all of the game's threads on the first of the processor's chips. The cores of a chip share a cache; what lies in the other chip's
@@ -56,18 +56,27 @@ fn way(text: &str) -> Option<Way> {
     Some(way)
 }
 
-fn asked(text: &str) -> Option<(Duration, Vec<Way>)> {
-    let (seconds, ways) = text.split_once(':').map_or((Some(TURN), text), |(seconds, ways)| (seconds.trim().parse().ok().filter(|&s| s > 1), ways));
+/// How long a turn is, how long after the world's first frame they begin, and the ways.
+fn asked(text: &str) -> Option<([Duration; 2], Vec<Way>)> {
+    let (times, ways) = text.split_once(':').map_or((None, text), |(times, ways)| (Some(times), ways));
+    let (turn, after) = match times {
+        None => (TURN, 0),
+        Some(times) => {
+            let (turn, after) = times.split_once('+').unwrap_or((times, "0"));
+            (turn.trim().parse().ok().filter(|&s| s > 1)?, after.trim().parse().ok()?)
+        }
+    };
     let ways: Vec<_> = ways.split('/').map(way).collect::<Option<_>>()?;
-    (ways.len() <= MOST).then_some((Duration::from_secs(seconds?), ways))
+    (ways.len() <= MOST).then_some(([turn, after].map(Duration::from_secs), ways))
 }
 
 struct State {
     turn: Duration,
+    after: Duration,
     ways: Vec<Way>,
     /// The processors of each chip, by Windows' numbers for them.
     chips: Vec<Vec<u32>>,
-    /// Since when the one that is on is on.
+    /// Since when the one that is on is on; before the first, since when the world is drawn.
     since: Mutex<Option<Instant>>,
     frames: [Frames; MOST],
 }
@@ -144,12 +153,15 @@ pub(crate) fn along() {
 pub(crate) fn frame(took: Duration) {
     let Some(state) = STATE.get() else { return };
     let mut since = state.since.lock().unwrap_or_else(PoisonError::into_inner);
-    let way = NOW.load(Relaxed) as usize % MOST;
-    let Some(begun) = *since else {
-        state.begin(0);
-        *since = Some(Instant::now());
+    let (now, begun) = (NOW.load(Relaxed), *since.get_or_insert_with(Instant::now));
+    if now == 0 {
+        if begun.elapsed() >= state.after {
+            state.begin(0);
+            *since = Some(Instant::now());
+        }
         return;
-    };
+    }
+    let way = now as usize % MOST;
     if begun.elapsed() >= SETTLES {
         state.frames[way].one(took);
     }
@@ -174,13 +186,13 @@ pub(super) fn most_workers() -> Option<[u32; 2]> {
 /// Before the workers are made.
 pub(super) fn install() {
     let Ok(text) = std::env::var("LARP_PC_TURNS") else { return };
-    let Some((turn, ways)) = asked(&text) else {
-        tracing::warn!("the engine: LARP_PC_TURNS={text} says nothing: [seconds:]way/way, up to {MOST}, each `usual` or of workers=AxB and chips=one|two|swapped");
+    let Some(([turn, after], ways)) = asked(&text) else {
+        tracing::warn!("the engine: LARP_PC_TURNS={text} says nothing: [seconds[+after]:]way/way, up to {MOST}, each `usual` or of workers=AxB and chips=one|two|swapped");
         return;
     };
     let chips = chips();
     tracing::info!("the engine: its threads go by {ways:?}, {} s each; the processor has {} chips of {:?} threads", turn.as_secs(), chips.len(), chips.iter().map(Vec::len).collect::<Vec<_>>());
-    let _ = STATE.set(State { turn, ways, chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] });
+    let _ = STATE.set(State { turn, after, ways, chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] });
 }
 
 #[cfg(test)]
@@ -190,17 +202,17 @@ mod tests {
     #[test]
     fn what_can_be_asked() {
         let of = |name: &str, workers, chips| Way { name: name.into(), workers, chips };
-        assert_eq!(asked("usual"), Some((Duration::from_secs(10), vec![of("usual", [8, 5], Chips::Any)])));
-        let (turn, ways) = asked("8:usual/workers=8x8/chips=two, workers=8x7").unwrap();
-        assert_eq!((turn.as_secs(), ways), (8, vec![of("usual", [8, 5], Chips::Any), of("workers=8x8", [8, 8], Chips::Any), of("chips=two, workers=8x7", [8, 7], Chips::Two)]));
-        for not in ["", "chips=three", "workers=9x5", "0:usual", "x:usual", "usual//usual", "usual/usual/usual/usual/usual/usual/usual/usual/usual"] {
+        assert_eq!(asked("usual"), Some(([10, 0].map(Duration::from_secs), vec![of("usual", [8, 5], Chips::Any)])));
+        let (times, ways) = asked("8+60:usual/workers=8x8/chips=two, workers=8x7").unwrap();
+        assert_eq!((times.map(|t| t.as_secs()), ways), ([8, 60], vec![of("usual", [8, 5], Chips::Any), of("workers=8x8", [8, 8], Chips::Any), of("chips=two, workers=8x7", [8, 7], Chips::Two)]));
+        for not in ["", "chips=three", "workers=9x5", "0:usual", "x:usual", "8+:usual", "usual//usual", "usual/usual/usual/usual/usual/usual/usual/usual/usual"] {
             assert_eq!(asked(not), None, "{not}");
         }
     }
 
     #[test]
     fn each_goes_to_its_chip() {
-        let state = |chips| State { turn: TURN_ONE, ways: Vec::new(), chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] };
+        let state = |chips| State { turn: TURN_ONE, after: TURN_ONE, ways: Vec::new(), chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] };
         const TURN_ONE: Duration = Duration::from_secs(1);
         let two = state(vec![vec![1, 2], vec![3, 4]]);
         assert_eq!([Chips::Any, Chips::One, Chips::Two, Chips::Swapped].map(|c| two.places(c).map(<[u32]>::to_vec)),
