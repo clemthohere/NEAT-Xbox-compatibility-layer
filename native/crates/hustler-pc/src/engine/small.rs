@@ -37,7 +37,7 @@ extern "system" fn upscaler() -> u32 {
 /// In place of `frame_upscaler_fsr_render_size`: the function itself first, then, where DLSS answers, our render size over its
 /// results. On a device that is not a smaller console the function gives the output size, which no state of the title renders at;
 /// DLSS renders at the mode the player chose (`upscaler_mode`: DLAA at native to ultra performance at a third), through
-/// [`crate::render::dlss::render_size_for`], so changing the mode changes the sizes inside at the next frame reset. Where DLSS
+/// [`crate::render::dlss::render_size_for`], so changing the mode changes the sizes inside at the frame reset it asks for. Where DLSS
 /// does not answer, the function's own sizes stand untouched, the title's own upscaler's included.
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;

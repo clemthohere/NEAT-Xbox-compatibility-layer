@@ -899,6 +899,12 @@ fn wanted_scale() -> f64 {
     }
 }
 
+/// What decides the size the engine draws at: the scale asked for while DLSS answers (the bits of an `f32`), 0 while it does not. The engine asks
+/// for the size only where it makes its pictures anew, and is told to when this changes (`engine::reflections`).
+pub(crate) fn drawn() -> u32 {
+    if active() { (wanted_scale() as f32).to_bits() } else { 0 }
+}
+
 /// `scale`, or the largest one that keeps both sides of the render size within [`MAX_TILES`]: one scale for the two, so the
 /// picture keeps its shape (the old renderer's limit).
 fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
@@ -957,7 +963,8 @@ fn optimal_size(out: [u32; 2], quality: i32) -> Option<[u32; 2]> {
 /// The render size for an output of `out_width` x `out_height` at the mode the player chose: NGX's recommended sizes where they
 /// say what the mode says (within a fiftieth of its scale, and never past the output; native is exactly the output), else
 /// [`scaled_size`] of the mode's scale. Asked at the title's frame resets, through its render-size function
-/// (`engine::small::fsr_render_size`), so a change of mode takes effect at the next reset, as the title's own settings do.
+/// (`engine::small::fsr_render_size`), so a change of mode takes effect at a reset, as the title's own settings do; it asks
+/// for one ([`drawn`]).
 /// Where DLSS does not answer nothing here is called.
 pub(crate) fn render_size_for(out_width: i32, out_height: i32) -> (i32, i32) {
     if out_width <= 0 || out_height <= 0 {

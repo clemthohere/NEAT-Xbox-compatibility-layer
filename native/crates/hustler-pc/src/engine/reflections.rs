@@ -10,6 +10,9 @@
 //! by the request its own settings raise. That is raised on the thread that draws, as it begins a frame ([`begins`]): it looks for the request
 //! twice at the frame's end, and at the first time nobody builds the next frame yet.
 //!
+//! The size that is drawn itself, `upscaler_mode`, changes the same way: the engine asks for it only where it makes its pictures anew, and would go
+//! on at the old one. So that is asked for here, too ([`DRAWN`]).
+//!
 //! What goes with it: at full size there is nothing to enlarge ([`ENLARGE`]); the engine frees two lists twice that are one there
 //! ([`freeing`]); and a ray need not be looked for in the picture first, where only what is on the screen can be found ([`PICK`]).
 //!
@@ -19,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use larp_game::hooks::Hooks;
 use larp_loader::callhook::{Regs, hook_entry, swap_live};
 
-use crate::render::dlss::own_rays;
+use crate::render::dlss::{drawn, own_rays};
 
 const ROWS: usize = 0x06B4_D760;
 const ROW: usize = 0x100;
@@ -50,6 +53,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static ALL: AtomicBool = AtomicBool::new(true);
 /// The rows are at full size.
 static FULL: AtomicBool = AtomicBool::new(false);
+/// What the engine's pictures were made for ([`drawn`]).
+static DRAWN: AtomicU32 = AtomicU32::new(0);
 static FREED: AtomicU32 = AtomicU32::new(0);
 /// The engine's byte that asks for new pictures.
 static REQUEST: AtomicUsize = AtomicUsize::new(0);
@@ -106,14 +111,15 @@ unsafe fn size(base: usize, full: bool) {
     }
 }
 
-/// Whether the engine has to be asked for new pictures: its reflections are to have another size than those they were made for. Not before it has
-/// made any, and not while the card's memory is full of those it gave up.
+/// Whether the engine has to be asked for new pictures: they or its reflections are to have another size than those they were made for. Not before
+/// it has made any, and not while the card's memory is full of those it gave up.
 ///
 /// # Safety
 /// The engine's pointers are at `base` + [`LISTS`].
-unsafe fn asks(base: usize, wanted: bool, given_up: u64) -> bool {
+unsafe fn asks(base: usize, wanted: bool, drawn: u32, given_up: u64) -> bool {
+    let other = wanted != FULL.load(Relaxed) || drawn != DRAWN.load(Relaxed);
     // SAFETY: by contract; a pointer the engine sets where it makes the list.
-    wanted != FULL.load(Relaxed) && unsafe { ((base + LISTS[0].1) as *const u64).read_volatile() } != 0 && given_up < crate::settings::GIVEN_UP
+    other && unsafe { ((base + LISTS[0].1) as *const u64).read_volatile() } != 0 && given_up < crate::settings::GIVEN_UP
 }
 
 /// The thread that draws begins a frame.
@@ -121,7 +127,7 @@ extern "system" fn begins(token: u64) -> u64 {
     let base = BASE.load(Relaxed);
     // SAFETY: the engine's own data, looked at in `install`; the byte is one its settings set to 1.
     unsafe {
-        if base != 0 && asks(base, own_rays(), crate::render::pictures_given_up()) {
+        if base != 0 && asks(base, own_rays(), drawn(), crate::render::pictures_given_up()) {
             (REQUEST.load(Relaxed) as *mut u8).write_volatile(1);
         }
         // The engine's function, with its own argument.
@@ -137,6 +143,14 @@ extern "system" fn anew() {
     unsafe {
         if base != 0 {
             size(base, own_rays());
+            // (Before the engine asks for the size: a choice made in between is another change.)
+            let now = drawn();
+            if DRAWN.swap(now, Relaxed) != now {
+                match f32::from_bits(now) {
+                    0.0 => tracing::info!("the engine draws at the size of its own upscaler"),
+                    scale => tracing::info!("the engine draws at {scale} of each side of the picture"),
+                }
+            }
         }
         let original: extern "system" fn() = std::mem::transmute(ANEW.load(Relaxed));
         original();
@@ -244,6 +258,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         super::before(base, &token, begins as *const () as usize, &BEGINS, "where a frame is begun")?;
         size(base, own_rays());
     }
+    DRAWN.store(drawn(), Relaxed);
     BASE.store(base, Release);
     Ok(())
 }
@@ -334,18 +349,22 @@ mod tests {
             let list = |of: usize| (base + of) as *mut u64;
             size(base, true);
             // Before the engine has made anything there is nothing to ask for.
-            assert!(!asks(base, false, 0));
+            let as_drawn = DRAWN.load(Relaxed);
+            assert!(!asks(base, false, as_drawn, 0) && !asks(base, true, as_drawn + 1, 0));
             list(LISTS[0].0).write(5);
             list(LISTS[0].1).write(5);
-            assert!(!asks(base, true, 0));
-            assert!(asks(base, false, 0));
-            assert!(!asks(base, false, crate::settings::GIVEN_UP));
+            assert!(!asks(base, true, as_drawn, 0));
+            assert!(asks(base, false, as_drawn, 0));
+            assert!(!asks(base, false, as_drawn, crate::settings::GIVEN_UP));
+            // Another size to draw at is asked for by itself.
+            assert!(asks(base, true, as_drawn + 1, 0));
+            assert!(!asks(base, true, as_drawn + 1, crate::settings::GIVEN_UP));
             // Asking changes nothing: the frame that is recorded has its lists and its sizes.
             assert_eq!(list(LISTS[0].0).read(), 5);
             assert_eq!(((base + ROWS + HALVED) as *const [i32; 3]).read(), [0; 3]);
             size(base, false);
-            assert!(!asks(base, false, 0));
-            assert!(asks(base, true, 0));
+            assert!(!asks(base, false, as_drawn, 0));
+            assert!(asks(base, true, as_drawn, 0));
             assert_eq!((list(LISTS[0].0).read(), list(LISTS[0].1).read()), (0, 5));
             assert_eq!(((base + ROWS + HALVED) as *const [i32; 3]).read(), [1; 3]);
         }
