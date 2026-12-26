@@ -122,6 +122,7 @@ All NEAT A/B figures below were measured on one test PC: **Ryzen 9 8940HX (2 × 
 | High-speed drive: 95th / 99th frame time *(5 s window median)* | 50.5 / 62.5 ms | 48.8 / 59.4 ms | **−3% / −5%** |
 | Static scene: `larp-submit-ahead` deferred-list wait (`50a7f84`) | 32.7 fps (30.6 ms) | 34.5 fps (28.9 ms) | **+5.5%** *(+2% to +5.5% draw-adj.)* |
 | Direct GPU-upload heap (`LARP_HEAP_DIRECT`, quiet / busy street) | 13.3 / 17.3 ms submit | 10.3 / 10.8 ms submit | **−22% / −38%** submit CPU |
+| Heap pass (`LARP_PARALLEL_HEAP_PASS` + one shared held set, `ad8dea7`; one run, old and new pass alternating) | 1.49 ms / frame | 0.99 ms / frame | **−34%** *(median 1.37 to 0.81 ms)* |
 | RT geometric normal pool (`u254`, `9e5ee1a`) | 512 MiB (`36 B/tri`) | 64 MiB (`4 B/tri`) | **9× smaller** *(GPU-verified)* |
 | Offline pipeline verification (`prepare-pipelines`, 99,920 pipelines) | Recompile on boot | 99,920 / 99,920 matched | **0.9 min** initial / **6 s** warm |
 
