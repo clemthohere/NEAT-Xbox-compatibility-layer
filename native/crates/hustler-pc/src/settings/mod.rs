@@ -255,6 +255,7 @@ fn tell(o: &Opt) {
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        Target::RainFix => engine::rain::set(value.map(|v| v != 0.0)),
         Target::ExitGameMenu => engine::exit_game::set(value != Some(0.0)),
         Target::ReflectionRays => engine::reflections::ask(value),
         // (Beer RR composes at read time in `effective`; nothing's file value is rewritten for it.)

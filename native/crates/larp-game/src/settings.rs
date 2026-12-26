@@ -117,6 +117,8 @@ pub enum Target {
     /// The pause menu's Exit Game item shown, ending the title (built-in,
     /// from the Exit Game mod, skuza-oss/vodka#2857): 0 off, 1 on.
     ExitGameMenu,
+    /// Rain where the title's data says rain and none falls: 0 off, 1 on.
+    RainFix,
 }
 
 impl Target {
@@ -165,7 +167,7 @@ impl Target {
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
             Target::GraphicsPreset => Some("off"),
-            Target::ExitGameMenu => Some("on"),
+            Target::ExitGameMenu | Target::RainFix => Some("on"),
         }
     }
 
@@ -203,7 +205,8 @@ impl Target {
             | Target::PanelScale
             | Target::PanelSide
             | Target::GraphicsPreset
-            | Target::ExitGameMenu => false,
+            | Target::ExitGameMenu
+            | Target::RainFix => false,
         }
     }
 }
@@ -1193,6 +1196,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_EXIT_GAME"),
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain fix",
+        about: "Rain falls whenever the weather is a rainy one, with a sky that fits. Missions and cutscenes keep their own rain.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

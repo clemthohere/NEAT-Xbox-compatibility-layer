@@ -128,8 +128,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         occlusion::install(base);
         water_order::install(base, image_bytes(base));
     }
-    // (Weather is on by default unless `LARP_WEATHER_FIX=0`; rain only if asked for:
-    // `LARP_RAIN_FIX=1` or the setting.)
+    // (Both are on unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0` or the setting `rain_fix` say otherwise.)
     weather::install(base);
     rain::install(base, weather::installed());
     tracing::info!("the engine: every change is in place");
