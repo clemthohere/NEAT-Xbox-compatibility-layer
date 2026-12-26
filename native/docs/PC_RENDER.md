@@ -86,7 +86,9 @@ nothing by it. How long that is, the engine and the card say:
   thread's frame ends in `await_update`. The heaps turn as soon as the render thread has begun the frame before, so a tick can be over nearly a whole
   frame before the render thread takes it. By that time, less what the render thread stood for the tick, it could have begun later.
 * **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
-  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still.
+  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still. Lists on a
+  queue beside the graphics queue are followed too (`queued::sent_beside`): the frame is over with the last of them, and while the graphics queue waits
+  for one of those queues (`queued::waits_for`) the card counts as busy, not as standing for want of work.
 
 From that each frame's tick has a time of the day at which it was due for the render thread, and one for the card. The next tick's are forecast from
 the last twelve, a frame apart, and it is let go so much sooner than them that nobody stands for more than 0.4 ms a frame, going by how far off the
@@ -242,13 +244,40 @@ there before and back behind. The engine's formats 118, 119 and 120 are depth fo
 (The light classes depend on it: a program writes each block's class into a depth texture, and the lighting's draws test for "equal". Without the
 twin whole blocks of 128 pixels stayed dark.)
 
+What the engine's barriers say of such a texture is that shaders write it, not how much of it. Three programs do less than that (`layouts::known`; from Tequila):
+the one that lays out what the lights need writes both planes all over, the one that makes the depth as large as the screen writes all of the depth plane, and the
+one that sorts the materials' tiles writes some of the depth plane and nothing of the stencil. In front of the first two what was there is not copied to the twins (if
+the groups cover the texture), and for the third the stencil stays where it is; whatever comes next brings it over (`Tracker::does`, `Tracker::others`).
+`LARP_PC_RENDER_HAND_ALL=1`: everything is copied.
+
 ### What the processor reads
 
-The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles). It lays exactly those out in plain rows
-(word 11 of the description is `0x100`), one level and one slice; 68 at the beach. At the end of a frame in which the card wrote one, its rows
-are copied to where the title expects them, over the bus into its own memory (`Tex::in_place`, `Recorder::rows_in_place`): 9 MB and 0.38 ms a frame. Items
-of the engine's that read a level of any other texture are copied into a block of the title's when the engine asks (`copy_item`). The title reads
+The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles, the water's heights). Those it lays out in
+plain rows (word 11 of the description is `0x100`), one level and one slice; 68 at the beach. At the end of a frame in which the card wrote one, its rows
+are copied to where the title expects them, over the bus into its own memory (`Tex::in_place`, `Recorder::rows_in_place`): 9 MB and 0.38 ms a frame if all are.
+
+But plain rows do not say that the processor reads them. 6.25 of those MiB were the working textures of the water's simulation, which only the card uses. So a
+copy is made only if the title can have the address (`asked.rs`, `resources::Way`; from Tequila): it gave the memory itself, or it asked the texture's object
+where that lies (`0x58`), or it locked the texture (`0x40`). Where the engine takes the memory while it makes the object, the address is written down nowhere, and
+every way to it leads through our object. This is told behind the two calls of the engine's function for it (`0x193de10`), which are compared with the bytes
+expected; if they are others, every texture counts as known, and all are copied.
+
+* The mark lies in the object: it is there before the texture of ours is, and gone with the object, whoever has its place next.
+* The first 64 copies of a texture are made though nobody asked. Who has it made and looks some frames later finds what he always did.
+* What was left out is remembered. If somebody asks later, it is copied at the next frame's end (one more, if it was written on the compute queue).
+* What we ask ourselves to make a view (`resources::lies_at`) does not count.
+
+The log says of each such texture once how the title came by its address, or that it is left out from now on (`rows for the title's processor`),
+and the line `textures:` how many copies there were in a frame, and how many were left out. `LARP_PC_RENDER_ROWS_ALL=1`: all are copied.
+
+Items of the engine's that read a level of any other texture are copied into a block of the title's when the engine asks (`copy_item`). The title reads
 either a frame or more later, without a fence.
+
+Buffers it reads come in rings of three: the card writes one, the engine notes the frame (`+53f1950`), and looks into it some frames later. Where the
+title's own memory is shown to the card there is nothing to do. A buffer of such a ring that has memory of the card's instead is copied right behind
+the note, and its bytes go to the title's memory when the card is through with that list (`rings.rs`; the line of the buffers counts them). The bounds
+of the particles' emitters are the card's on purpose (`rings::alone`): programs write them with atomics, seven for each particle, and over the bus
+that took 660814153af43185 ten times as long (0.30 to 0.55 ms in a storm; 0.033 to 0.043 since).
 
 ## The files' textures
 
@@ -347,7 +376,7 @@ whatever the scratch place held last: the sky's light came out orange.)
 ## Barriers
 
 `layouts.rs`. Every texture is in the layout `COMMON` at both ends of every list of ours. In a list, three things leave it: what shaders write
-(the engine says so by its barriers and by first uses), targets while they are bound, and depth. A barrier of memory waits for everything before it.
+(the engine says so by its barriers and by first uses), targets while they are bound, and depth.
 A texture's change of layout names exactly what is done in the layout it is written in (`Layout::uses`): with "anything by anybody" on both
 sides such a change costs the card 2.6 us, with the use named 0.5 us (`barriers_cost.rs` measures it).
 
@@ -355,6 +384,20 @@ What single things cost an RTX card in a row of 400, by `tools/card-cost`: a cal
 is one for all memory or changes the layouts of 1 or of 32 textures, small or 3840x2160; the same in front of arguments of the card's 1.7 us; a
 draw and a dispatch by turns, with no barrier between them, 0.2 us. Without a barrier a dispatch takes 0.04 us, and arguments of the card's,
 another pipeline or another root signature add nothing to that. So the number of calls with a barrier is what counts, 800 to 1,200 in a frame.
+
+**Waits** (`waits.rs`). The engine writes down what waits for what as Direct3D does: stages before and after, and what they do to memory. That is given to the card
+as it is said, for all memory, for a buffer of the engine's is a piece of one of ours. Before that each of them was a wait for everything, and the card stood
+still between small dispatches that have nothing to do with each other (`LARP_PC_RENDER_EXACT_WAITS=0`: so still). These wait for everything and are waited for:
+
+* whatever the engine has words for that we do not know, or that Direct3D would refuse in a barrier for all memory;
+* the engine's compute queues;
+* every command of our own (`Tracker::emit`): what the engine said is not said of that;
+* the beginning and the end of a list, but the first is left out where the list before it on the queue ended with one. Where the engine only splits its list
+  textures stay where they are and the next one goes on from there (`Open::behind`, `Open::leads`): it has to run right behind it. If it never comes, a list of
+  ours takes the textures home (`Submission::end_split`). `LARP_PC_RENDER_LEAN_LISTS=0`: neither.
+
+The programs of the engine that read numbers of groups or indices as shaders do are in it (`Wait::of`). The rules and most of the code are Tequila's
+(github.com/recompdev/tequila, 7d5d33a6 and its fixes, GPL-3.0).
 
 ## The recorder
 
@@ -599,13 +642,20 @@ picture and say whether something is there. RTX cards from the 40 series on can 
   of it takes some fifty frames, a few structures at a time, and nothing waits for it.
 * **An instance gets the double only if its records are those it was made by** (`instances` compares a sum over the words that matter). With other
   materials, or a texture that came anew, it gets the plain one, and the double is made again.
-* **Without**: structures that are brought up to date each frame (their micromaps would have to be linked anew), the solid, water and panes, cards
-  before tier 1.2. The line `rays:` of the log ends with the counts.
+* **Leaves that move** (the engine brings their structure up to date in every frame) keep their places in the pictures, so their micromaps stay. Only
+  the double has to move: it is built out of the engine's own corners the next time these move, for some frames both are brought up to date, and from then on
+  the double alone, so the card has no more to do than before. The first one stands still then. So every instance gets the double, and one with
+  other materials has its micromaps switched off (`DISABLE_OMMS`). When the materials change, both move again until every list has the first one, and
+  the double goes. The engine's own memory and sizes are not touched: a double lies in memory of ours.
+* **Without**: the solid, water and panes, structures of more than 32 geometries or 100,000 triangles, a few triangles out of a long list of corners, cards
+  before tier 1.2. The line `structures:` of the log ends with the counts: first those since the start, with why some were left alone, then what there is
+  *now*, with why some go without. (The two do not add up: a structure the engine gave back is in the first only.)
 * **Every program that traces has to be told** when it is made (`TRACES_THEM`, a flag of the pipeline from Agility SDK 1.620 on, valid for programs of before shader
   model 6.9): one that is not may do anything where it meets a micromap. So these pipelines have other names among the kept ones, and are compiled
   once more. An older Direct3D refuses the flag, though it may speak of tier 1.2: with one, rays go without micromaps, and the log says so.
 
-`LARP_PC_RENDER_MICROMAPS=0` does without. The test on the card (`micromaps_tests.rs`) compares 4,096 rays in every frame from the first build to the double.
+`LARP_PC_RENDER_MICROMAPS=0` does without. The tests on the card (`micromaps_tests.rs`) compare 4,096 rays in every frame from the first build to the double,
+once with leaves that lie still and once with leaves that move in every frame.
 It needs the program's own Direct3D (`HUSTLER_D3D12`, [Checks](PC_SYSTEM.md#checks)).
 
 ### Leaves in mirrors
@@ -735,7 +785,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   of our textures it named, whole: `HTEX`, then width, height, depth, format, bytes of a row and rows as words, then the rows.
   Its buffers are there as they were right behind the call, in `<shot>-<program>-<entry>.buf`.
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
-  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), which way every triangle faces (`-corners.bin`) and
+  structure's line (`-structures.txt`; behind them a line for each with triangles that are not solid: whether it has micromaps or why not, and what its
+  materials say), what became of each since the start (`-past.txt`), which way every triangle faces (`-corners.bin`) and
   where each structure's are (`-places.bin`).
 * `LARP_D3D12_DRED=1`: when the card is lost, the host's failure line says which command of which of our lists it was at, by name (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
@@ -787,11 +838,16 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_WRITTEN=0` | the buffers of the rays' scene are copied whole, not only what the engine wrote of them (`written.rs`) |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
 | `LARP_PC_JOB_WORKERS=8x8` | how many workers the engine's two pools have, 8 and 5 of its own (`engine/jobs.rs`) |
-| `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>` | ways to spread the engine's threads over the processor, by turns: `usual`, `workers=8x8`, `chips=one`, `two`, `swapped`, `barriers=draws`, `dispatches`, `every` (each of these waits on the card for all before it); the log tells what the frames of each took (`engine/turns.rs`) |
+| `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>` | ways to spread the engine's threads over the processor, by turns: `usual`, `workers=8x8`, `chips=one`, `two`, `swapped`, `barriers=draws`, `dispatches`, `every` (each of these waits on the card for all before it), `old=waits`, `lists`, `depth`, `all` (as `LARP_PC_RENDER_EXACT_WAITS=0`, `LARP_PC_RENDER_LEAN_LISTS=0`, `LARP_PC_RENDER_HAND_ALL=1` for as long as the turn is); the log tells what the frames of each took (`engine/turns.rs`) |
 | `LARP_PC_JOB_TRACE=<file>[,<seconds>[,<frames>]]` | every job, wait and wake of the engine's threads for so many frames (40), so long (90) after the world was first drawn, in a file (`engine/job_trace.rs`; about 0.5 MB a frame) |
 | `LARP_PC_RENDER_TAPE=0`, `=2` | whoever records a job makes the driver's calls (and asks it for the size of each update of a structure); every list goes over a tape, for tests |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
+| `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |
+| `LARP_PC_RENDER_HAND_ALL=1` | a depth texture shaders write is copied to its twins whole each time, also in front of programs that write all of it ("Barriers") |
+| `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
+| `LARP_PC_RENDER_RINGS=0` | the bounds of the particles stay in the title's memory, across the bus |
+| `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LARP_PC_RENDER_LOOK=scene` | with a `shot`: which structures there are for rays, of how many triangles (`-structures.txt`), and the lists of what stands where (`-top-….bin`): some hundred KiB, where `rays` keeps all of their memory |

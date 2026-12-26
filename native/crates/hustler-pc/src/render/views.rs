@@ -1628,6 +1628,10 @@ impl Hears for Views {
         self.files.memory_written(address);
     }
 
+    fn asked(&self, object: usize) {
+        self.textures.asked(object);
+    }
+
     fn gone(&self, object: usize, address: u64, _: bool) {
         self.unborn().remove(&object);
         self.textures.let_go(object, address);

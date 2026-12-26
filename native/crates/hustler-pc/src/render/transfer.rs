@@ -13,6 +13,7 @@ use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
+use super::super::rings;
 use super::super::textures::{Rows, Shape, Tex};
 use super::*;
 
@@ -244,7 +245,7 @@ impl Recorder {
                 return;
             }
             self.mark(clock::CLEARS, || "clears".into());
-            self.tracker.emit(&list);
+            self.tracker.emit_said(&list);
             let value = |view: usize| {
                 let texture = get::<usize>(view + 8);
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
@@ -336,7 +337,7 @@ impl Recorder {
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_said(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
@@ -347,7 +348,7 @@ impl Recorder {
             (to, from, len) = (to + run, from + run, len - run);
         }
         // (What reads them waits for the copy.)
-        self.tracker.memory();
+        self.tracker.wait(Wait::COPIED);
         Ok(())
     }
 
@@ -373,7 +374,8 @@ impl Recorder {
         Ok(())
     }
 
-    /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through.
+    /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through. (Those of
+    /// which it does not know where they lie stay as they are: `Textures::choose`.)
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -381,11 +383,12 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
-        let written = self.r.textures.written();
+        self.r.textures.choose();
         // SAFETY: the caller's.
-        if written.is_empty() || !unsafe { self.begin() } {
+        if !self.r.textures.has_written() || !unsafe { self.begin() } {
             return;
         }
+        let written = self.r.textures.written();
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
@@ -393,20 +396,31 @@ impl Recorder {
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
-            self.put_in_place(&list, t);
+            self.worked |= self.put_in_place(&list, t);
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
-        self.worked = true;
     }
 
-    /// One of those, in a list that has it at home.
-    pub(super) fn put_in_place(&self, list: &List, t: &Tex) {
+    /// One of those, in a list that has it at home. Whether a copy was recorded.
+    pub(super) fn put_in_place(&self, list: &List, t: &Arc<Tex>) -> bool {
         // (One given up since it was written: nobody reads it there.)
-        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
-        if let Err(why) = self.rows_to(list, t, 0, p.rows, p.show(&self.r.space)) {
-            self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
+        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return false };
+        let shown = p.show(&self.r.space);
+        // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
+        // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
+        // written once would never get there.
+        if shown == Ok(false) && p.waits() {
+            self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
+            self.r.textures.wrote(vec![t.clone()]);
+            return false;
         }
+        if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
+            self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
+            return false;
+        }
+        self.r.textures.brought(t);
+        true
     }
 
     /// A level of a slice of a texture of ours for an item of the engine's, which its processor reads from: rows at its pitch.
@@ -473,6 +487,39 @@ impl Recorder {
         }
     }
 
+    /// The bytes of a buffer that has memory of the card's, for the engine's processor: they are in its memory once this list is through
+    /// ([`super::super::rings`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(crate) unsafe fn bytes_back(&mut self, object: usize, address: u64, len: u64) {
+        // SAFETY: the caller's; the place is ours until the list is through, and the bytes lie in one live buffer or the copy is left out.
+        unsafe {
+            if !self.begin() {
+                return;
+            }
+            self.barriers();
+            let r = self.shared();
+            let whole = r.space.run(address, len) >= len;
+            let Some((from, at)) = r.space.place_of_any(address).filter(|_| whole) else { return r.why("a ring's buffer in pieces") };
+            let number = self.open.as_ref().expect("a list is open").number;
+            let Some((to, place)) = rings::place(&r.device, number, object, address, len) else { return };
+            let list = self.list();
+            // (Programs or a copy wrote it. The engine does not say that a copy reads it: it knows of none.)
+            const WROTE: [u32; 2] = [
+                (D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0) as u32,
+                (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0) as u32,
+            ];
+            const READS: [u32; 2] = [D3D12_BARRIER_SYNC_COPY.0 as u32, D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32];
+            self.tracker.wait(Wait::of([WROTE[0], READS[0]], [WROTE[1], READS[1]]).unwrap_or(Wait::FULL));
+            self.tracker.emit_said(&list);
+            list.CopyBufferRegion(to, place, from, at, len);
+            self.worked = true;
+            self.tracker.wait(Wait::COPIED);
+            self.note(|| format!("{len:#x} bytes at {address:#x} come back for the processor"));
+        }
+    }
+
     /// The title address of a buffer object's bytes, and how many it has.
     unsafe fn buffer_of(&self, object: usize) -> Result<(u64, u64), String> {
         // SAFETY: the caller's.
@@ -507,7 +554,7 @@ impl Recorder {
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
             let list = self.list();
-            self.tracker.emit(&list);
+            self.tracker.emit_said(&list);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
@@ -515,7 +562,7 @@ impl Recorder {
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
-            self.tracker.memory();
+            self.tracker.wait(Wait::COPIED);
             Ok(())
         }
     }
@@ -743,7 +790,7 @@ impl Recorder {
             }
         }
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_said(&list);
         list
     }
 
@@ -760,7 +807,7 @@ impl Recorder {
             }
         }
         // (What reads it waits for the copy.)
-        self.tracker.memory();
+        self.tracker.wait(Wait::COPIED);
         self.worked = true;
     }
 

@@ -4,6 +4,10 @@
 //! Behind each call that gives the queue lists it signals a fence of this module's, and a thread writes down when it does. So for every submission
 //! there is the time it came and the time the card was through with the one before. One that waits for a word the processor writes (the data of its
 //! frame, [`super::turns`]) could not run before that was written: it counts as come then.
+//!
+//! The end of a frame may run on queues beside that one, while it begins the next frame. They are followed for two things. A frame is over when the
+//! last of its lists is, on whatever queue ([`sent_beside`]). And while the graphics queue waits for one of them ([`waits_for`]) it does not stand for
+//! want of work: the card was busy until that wait was over, and what came before then came early enough.
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -11,6 +15,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows::core::Interface;
 
 use super::submit::lock;
 use super::tickpace::{self, Sent};
@@ -25,6 +30,9 @@ pub(super) trait Hears {
     fn ran(&mut self, sent: Option<Sent>, came: Instant, done: Instant);
 }
 
+/// So many queues may run beside the engine's graphics queue.
+pub(super) const BESIDE: usize = 2;
+
 struct Submitted {
     n: u64,
     sent: Option<Sent>,
@@ -33,9 +41,20 @@ struct Submitted {
     could: Instant,
     /// Words of the processor's that are not written yet: where, and from what value on.
     needs: Vec<(u64, u64)>,
+    /// What queues beside this one have to be through with first: which, and with what.
+    behind: Vec<(usize, u64)>,
+    /// When the last of those was over.
+    free: Option<Instant>,
     /// All the queue got before it is known here.
     known: bool,
     said: bool,
+}
+
+/// What a queue beside the engine's got and is not through with, the oldest first: its number, its frame and when it came.
+#[derive(Default)]
+struct Beside {
+    all: VecDeque<(u64, Option<Sent>, Instant)>,
+    n: u64,
 }
 
 /// The submissions the card is not through with, the oldest first.
@@ -48,20 +67,32 @@ struct Line {
     words: HashMap<u64, u64>,
     /// What the next one waits for.
     needs: Vec<(u64, u64)>,
+    behind: Vec<(usize, u64)>,
     /// The queue got something that is not in here.
     missed: bool,
+    beside: [Beside; BESIDE],
 }
 
 impl Line {
     fn new() -> Line {
-        Line { all: VecDeque::new(), n: 0, through: None, words: HashMap::new(), needs: Vec::new(), missed: true }
+        Line {
+            all: VecDeque::new(),
+            n: 0,
+            through: None,
+            words: HashMap::new(),
+            needs: Vec::new(),
+            behind: Vec::new(),
+            missed: true,
+            beside: Default::default(),
+        }
     }
 
     /// The queue got something: the number it is to signal behind it.
     fn sent(&mut self, sent: Option<Sent>, now: Instant, to: &mut impl Hears) -> u64 {
         self.n += 1;
-        let (needs, known) = (std::mem::take(&mut self.needs), !std::mem::take(&mut self.missed));
-        self.all.push_back(Submitted { n: self.n, sent, came: now, could: now, needs, known, said: false });
+        let (needs, behind) = (std::mem::take(&mut self.needs), std::mem::take(&mut self.behind));
+        let known = !std::mem::take(&mut self.missed);
+        self.all.push_back(Submitted { n: self.n, sent, came: now, could: now, needs, behind, free: None, known, said: false });
         self.look(to);
         self.n
     }
@@ -70,6 +101,38 @@ impl Line {
     fn misses(&mut self) {
         self.missed = true;
         self.needs.clear();
+        self.behind.clear();
+    }
+
+    /// A queue beside it got something: the number that one is to signal behind it.
+    fn sent_beside(&mut self, which: usize, sent: Option<Sent>, now: Instant) -> u64 {
+        let b = &mut self.beside[which];
+        b.n += 1;
+        b.all.push_back((b.n, sent, now));
+        b.n
+    }
+
+    /// What it gets next waits until that queue beside it is through with all it has by now.
+    fn waits_for(&mut self, which: usize) {
+        if let Some(&(n, ..)) = self.beside[which].all.back() {
+            self.behind.push((which, n));
+        }
+    }
+
+    /// The card is through with all up to `n` on that queue beside.
+    fn done_beside(&mut self, which: usize, n: u64, now: Instant, to: &mut impl Hears) {
+        while let Some((_, sent, came)) = self.beside[which].all.pop_front_if(|b| b.0 <= n) {
+            to.ran(sent, came, now);
+        }
+        self.behind.retain(|&(of, until)| of != which || until > n);
+        for s in &mut self.all {
+            let before = s.behind.len();
+            s.behind.retain(|&(of, until)| of != which || until > n);
+            if s.behind.len() != before {
+                s.free = Some(now);
+            }
+        }
+        self.look(to);
     }
 
     /// What it gets next waits for a word.
@@ -107,9 +170,11 @@ impl Line {
 
     /// Says of the oldest what is known now.
     fn look(&mut self, to: &mut impl Hears) {
-        let Some(s) = self.all.front_mut().filter(|s| !s.said && s.needs.is_empty()) else { return };
+        let Some(s) = self.all.front_mut().filter(|s| !s.said && s.needs.is_empty() && s.behind.is_empty()) else { return };
         s.said = true;
-        to.left(s.sent, self.through.filter(|_| s.known).map(|through| since(s.could, through)));
+        // (An earlier time than any is None.)
+        let through = self.through.map(|through| Some(through).max(s.free).unwrap_or(through));
+        to.left(s.sent, through.filter(|_| s.known).map(|through| since(s.could, through)));
     }
 }
 
@@ -120,7 +185,9 @@ fn since(from: Instant, to: Instant) -> i64 {
 }
 
 struct Queued {
-    fence: ID3D12Fence,
+    device: ID3D12Device1,
+    /// Of the engine's graphics queue, and of those beside it.
+    fences: [ID3D12Fence; 1 + BESIDE],
     line: Mutex<Line>,
 }
 
@@ -132,8 +199,10 @@ pub(super) fn start(device: &ID3D12Device) -> Result<(), String> {
         return Ok(());
     }
     // SAFETY: a plain creation.
-    let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence behind our lists"))?;
-    let q = QUEUED.get_or_init(|| Queued { fence, line: Mutex::new(Line::new()) });
+    let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence behind our lists"));
+    let fences = [fence()?, fence()?, fence()?];
+    let device = device.cast().map_err(err("a device that waits for several fences"))?;
+    let q = QUEUED.get_or_init(|| Queued { device, fences, line: Mutex::new(Line::new()) });
     std::thread::Builder::new().name("pc-queued".into()).spawn(|| q.work()).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
 }
 
@@ -146,7 +215,25 @@ pub(super) fn sent(queue: &ID3D12CommandQueue) {
     }
     let n = line.sent(tickpace::sent(), Instant::now(), &mut tickpace::Clock);
     // SAFETY: a fence that lives for good. (Under the lock: the numbers rise. If it fails the device is gone, and the next call says it.)
-    let _ = unsafe { queue.Signal(&q.fence, n) };
+    let _ = unsafe { queue.Signal(&q.fences[0], n) };
+}
+
+/// A queue beside it, number `which` of [`BESIDE`], got lists.
+#[allow(dead_code)] // (Until the end of a frame has a queue of its own.)
+pub(super) fn sent_beside(which: usize, queue: &ID3D12CommandQueue) {
+    let Some(q) = QUEUED.get().filter(|_| tickpace::looks()) else { return };
+    let mut line = lock(&q.line);
+    let n = line.sent_beside(which, tickpace::sent_beside(), Instant::now());
+    // SAFETY: as above.
+    let _ = unsafe { queue.Signal(&q.fences[1 + which], n) };
+}
+
+/// What the graphics queue gets next waits until queue `which` beside it is through with all it has by now.
+#[allow(dead_code)] // (As above.)
+pub(super) fn waits_for(which: usize) {
+    if let Some(q) = QUEUED.get() {
+        lock(&q.line).waits_for(which);
+    }
 }
 
 /// What it gets next waits until the word there is at least `value`.
@@ -164,20 +251,33 @@ pub(super) fn told(address: u64, value: u64) {
 }
 
 impl Queued {
-    /// Follows the queue until the process ends, or the card is gone.
+    /// Follows the queues until the process ends, or the card is gone.
     fn work(&self) {
         // SAFETY: this thread's own. (It is to write down times, and does next to nothing.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        let mut done = 0;
-        // SAFETY: a fence of ours. (Without an event the call itself waits.)
-        while unsafe { self.fence.SetEventOnCompletion(done + 1, HANDLE::default()) }.is_ok() {
-            let now = Instant::now();
-            // SAFETY: a plain query.
-            done = unsafe { self.fence.GetCompletedValue() };
-            if done == u64::MAX {
+        let fences = self.fences.each_ref().map(|f| Some(f.clone()));
+        let mut done = [0; 1 + BESIDE];
+        loop {
+            let next = done.map(|n| n + 1);
+            // SAFETY: fences of ours, and as many values. (Without an event the call itself waits.)
+            let told = unsafe {
+                self.device.SetEventOnMultipleFenceCompletion(fences.as_ptr(), next.as_ptr(), next.len() as u32, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, HANDLE::default())
+            };
+            if told.is_err() {
                 return;
             }
-            lock(&self.line).done(done, now, &mut tickpace::Clock);
+            let now = Instant::now();
+            // (In this order: what the graphics queue is through with did not wait for more than the others are through with by now.)
+            // SAFETY: plain queries.
+            done = self.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+            if done.contains(&u64::MAX) {
+                return;
+            }
+            let mut line = lock(&self.line);
+            for (which, &n) in done[1..].iter().enumerate() {
+                line.done_beside(which, n, now, &mut tickpace::Clock);
+            }
+            line.done(done[0], now, &mut tickpace::Clock);
         }
     }
 }
@@ -259,6 +359,40 @@ mod tests {
         line.done(3, at(2_000), &mut said);
         line.done(4, at(2_100), &mut said);
         assert_eq!(said.left[2..], [(4, Some(500)), (5, Some(500))]);
+    }
+
+    /// The graphics queue stands while a queue beside it runs what it waits for: that is no want of work.
+    #[test]
+    fn one_that_waits_for_a_queue_beside_it_comes_early_enough() {
+        let (mut line, mut said, start) = (Line::new(), Said::default(), Instant::now());
+        let at = |us| start + Duration::from_micros(us);
+        line.sent(of(1), at(0), &mut said);
+        // Nothing went to a queue beside so far.
+        line.waits_for(0);
+        line.sent(of(1), at(10), &mut said);
+        line.done(1, at(1_000), &mut said);
+        assert_eq!(said.left, [(1, None), (1, Some(990))]);
+        assert_eq!([line.sent_beside(0, of(1), at(1_100)), line.sent_beside(0, of(1), at(1_200)), line.sent_beside(1, of(1), at(1_300))], [1, 2, 1]);
+        line.waits_for(0);
+        line.sent(of(2), at(1_500), &mut said);
+        line.sent(of(2), at(1_600), &mut said);
+        // It stood 3 ms for it, and got what waits 3.5 ms before that was over. The next one could run no earlier than this one.
+        line.done(2, at(2_000), &mut said);
+        line.done_beside(0, 1, at(4_000), &mut said);
+        assert_eq!(said.left.len(), 2);
+        line.done_beside(0, 2, at(5_000), &mut said);
+        assert_eq!(said.left[2..], [(2, Some(3_500))]);
+        line.done(3, at(6_000), &mut said);
+        assert_eq!(said.left[3..], [(2, Some(4_400))]);
+        // What it waits for is over before it comes: the card stood from then on, or from when it was through with the one before.
+        line.sent_beside(0, of(2), at(6_100));
+        line.waits_for(0);
+        line.done(4, at(6_200), &mut said);
+        line.done_beside(0, 3, at(6_300), &mut said);
+        line.sent(of(3), at(6_700), &mut said);
+        assert_eq!(said.left[4..], [(3, Some(-500))]);
+        line.done_beside(1, 1, at(7_000), &mut said);
+        assert_eq!(said.ran, [(1, 1_000), (1, 1_990), (1, 2_900), (1, 3_800), (2, 4_500), (2, 4_600), (2, 200), (1, 5_700)]);
     }
 
     #[test]

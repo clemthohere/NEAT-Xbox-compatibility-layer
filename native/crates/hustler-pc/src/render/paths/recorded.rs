@@ -143,8 +143,9 @@ impl Recorder {
         unsafe {
             let Some(roots) = self.tables_now(pipe) else { return false };
             self.world = world.va;
+            // (What the engine said waits says nothing of ours: they wait for everything, and what comes behind them does.)
+            self.tracker.memory();
             self.tracker.emit(list);
-            passes::seen(list);
             for &(program, [x, y, z]) in steps {
                 let Some(given) = own.given(program) else { return false };
                 self.mark(kind_of(program.name()), || format!("paths: {}", program.name()));
@@ -156,6 +157,7 @@ impl Recorder {
                 passes::seen(list);
             }
         }
+        self.tracker.memory();
         self.worked = true;
         true
     }

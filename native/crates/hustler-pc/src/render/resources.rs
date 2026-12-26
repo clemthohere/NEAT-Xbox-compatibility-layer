@@ -10,8 +10,8 @@
 //! place is another.
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize};
+use std::sync::atomic::Ordering::{AcqRel, Relaxed, SeqCst};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::objects::{DONE, Head, Method, RESOURCE, Table, none, object, one_of};
@@ -36,8 +36,31 @@ pub(crate) trait Hears: Send + Sync {
     fn made(&self, object: usize, address: u64, drawn: bool);
     /// The processor has written what it wanted into one that the card does not write.
     fn written(&self, object: usize, address: u64);
+    /// Somebody has the address of its memory now, and nobody had it before ([`Way`]).
+    fn asked(&self, object: usize);
     /// It goes: its memory is there until this returns.
     fn gone(&self, object: usize, address: u64, drawn: bool);
+}
+
+/// How the title came by the address where a texture's memory lies, if the card writes that texture: only then does its processor read what the
+/// card wrote (`asked.rs`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Way {
+    /// Not at all: the engine took the memory for it, did not write down where, and has not asked since.
+    NotSoFar,
+    /// Whoever had it made may know. (So it is with every object that nothing else is said of.)
+    Made,
+    /// It asked the object.
+    Address,
+    /// It locked the texture.
+    Lock,
+}
+
+impl Way {
+    fn of(n: u8) -> Way {
+        [Way::NotSoFar, Way::Made, Way::Address, Way::Lock][usize::from(n)]
+    }
 }
 
 /// The title's functions for memory of the graphics': bytes and what kind; what was given and its kind.
@@ -100,6 +123,9 @@ struct Resource {
     open: AtomicU32,
     /// Which one it is of those that have had this place. (Not 0: that is nobody.)
     turn: AtomicU16,
+    /// Whether anybody has the address, and how ([`Way`]); and the places in the engine's code that asked first, the nearest first.
+    asked: AtomicU8,
+    by: [AtomicU32; 3],
     hears: Option<Arc<dyn Hears>>,
 }
 
@@ -126,6 +152,25 @@ impl Resource {
     /// One with memory that the processor can write into, which the card does not write.
     fn filled(&self) -> bool {
         self.of.desc[0] != BUFFER && self.of.desc[12] & DRAWN == 0 && !super::files::is_handle(self.of.address)
+    }
+
+    /// The title gets its address now.
+    fn ask(&self, way: Way) {
+        let was = Way::of(self.asked.load(Relaxed));
+        // (Of the many that the card does not write, and that may be known from the start, nobody wants to hear how.)
+        let common = was == Way::Made && self.of.desc[12] & DRAWN == 0;
+        if was > Way::Made || common || self.of.desc[0] == BUFFER {
+            return;
+        }
+        if let Some(base) = super::hooks::base() {
+            for (by, at) in self.by.iter().zip(super::engine::callers(base)) {
+                by.store(at as u32, Relaxed);
+            }
+        }
+        // (In one order with what is said of a copy that was left out: `textures.rs`, `left_out`.)
+        if self.asked.fetch_max(way as u8, SeqCst) == Way::NotSoFar as u8 {
+            self.tell(|h, object| h.asked(object));
+        }
     }
 
     fn tell(&self, f: impl FnOnce(&dyn Hears, usize)) {
@@ -164,7 +209,8 @@ pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
         let place = place as *mut Resource;
         let before = (*(&raw const (*place).turn)).load(Relaxed);
         let turn = AtomicU16::new(before.checked_add(1).unwrap_or(1));
-        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, hears: hears.clone() });
+        let asked = AtomicU8::new(Way::Made as u8);
+        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, asked, by: Default::default(), hears: hears.clone() });
     }
     if let Some(hears) = hears {
         hears.made(place, address, drawn);
@@ -182,6 +228,20 @@ fn at<'a>(api: usize) -> Option<&'a Resource> {
 #[inline]
 pub(crate) fn what(api: usize) -> Option<What> {
     at(api).map(Resource::what)
+}
+
+/// Where the memory of the object at `api` begins, for our own functions in the engine's place that only make views of it: the title does not get
+/// to know it. `None`: it is no object of ours.
+pub(crate) fn lies_at(api: usize) -> Option<u64> {
+    at(api).map(|r| r.of.address)
+}
+
+/// The texture at `api` was made just now in memory of which nobody knows where it is: until somebody asks ([`Way::NotSoFar`]).
+pub(super) fn nobody_has(api: usize) {
+    if let Some(r) = at(api) {
+        // (Asked for already: that stays.)
+        let _ = r.asked.compare_exchange(Way::Made as u8, Way::NotSoFar as u8, SeqCst, SeqCst);
+    }
 }
 
 /// An object as a record names it: see the module.
@@ -203,6 +263,12 @@ impl Name {
     #[inline]
     pub(crate) fn what(self) -> Option<What> {
         at(self.object).filter(|r| r.turn.load(Relaxed) == self.turn).map(Resource::what)
+    }
+
+    /// How the title came by its address, and the places in the engine's code that asked. `None`: it is gone.
+    pub(crate) fn asked(self) -> Option<(Way, [u32; 3])> {
+        let r = at(self.object).filter(|r| r.turn.load(Relaxed) == self.turn)?;
+        Some((Way::of(r.asked.load(SeqCst)), r.by.each_ref().map(|by| by.load(Relaxed))))
     }
 }
 
@@ -235,6 +301,7 @@ extern "system" fn opened(this: &Resource, _part: u32, _reads: usize, out: *mut 
     if this.filled() {
         this.open.fetch_add(1, Relaxed);
     }
+    this.ask(Way::Lock);
     if !out.is_null() {
         // SAFETY: the engine's place for the address.
         unsafe { out.write(this.of.address) };
@@ -257,6 +324,7 @@ extern "system" fn description(this: &Resource, out: *mut [u32; 14]) {
 }
 
 extern "system" fn address(this: &Resource) -> u64 {
+    this.ask(Way::Address);
     this.of.address
 }
 
@@ -296,6 +364,9 @@ pub(super) mod tests {
         fn made(&self, object: usize, address: u64, drawn: bool) {
             assert!(what(object).is_some());
             self.0.lock().unwrap().push(format!("made {address:#x} {drawn}"));
+        }
+        fn asked(&self, object: usize) {
+            self.0.lock().unwrap().push(format!("asked {:?}", Name::of(object).asked().unwrap().0));
         }
         fn written(&self, _: usize, address: u64) {
             self.0.lock().unwrap().push(format!("written {address:#x}"));
@@ -377,6 +448,54 @@ pub(super) mod tests {
         assert_eq!((what(o), name.what()), (Some(What::Buffer { address: 0x9000, bytes: 64 }), None));
         assert_eq!(Name::of(o).what(), what(o));
         assert_ne!(Name::of(o), name);
+    }
+
+    /// Whether anybody has the address of its memory goes with the object, not with its place, and is known from the first time on.
+    #[test]
+    fn who_asks_for_the_address_is_known_until_the_object_is_gone() {
+        let heard = Arc::new(Heard::default());
+        let hears: Arc<dyn Hears> = heard.clone();
+        let said = || std::mem::take(&mut *heard.0.lock().unwrap());
+        let mut target = TEXTURE;
+        target[12] = 4;
+        let new = |desc| make(Of { desc, heap: [1; 5], flags: 0, address: 0x1000, _memory: None }, Some(&hears));
+        let way = |o| Name::of(o).asked().map(|(way, _)| way);
+        let lock = |o| {
+            let mut at = 0u64;
+            call!(o, 0x40, 0 => u32, 0 => usize, &raw mut at => *mut u64);
+            assert_eq!(at, 0x1000);
+        };
+        // Whoever had it made may have it, unless something else is said; then nobody hears of who asks besides.
+        let o = new(target);
+        assert_eq!(way(o), Some(Way::Made));
+        lock(o);
+        assert_eq!((way(o), said().len()), (Some(Way::Lock), 1));
+        // (Said too late: somebody has it.)
+        nobody_has(o);
+        assert_eq!((way(o), call!(o, 0x10)), (Some(Way::Lock), 0));
+        said();
+        for (desc, drawn) in [(target, true), (TEXTURE, false)] {
+            for by_lock in [false, true] {
+                let o = new(desc);
+                nobody_has(o);
+                let name = Name::of(o);
+                // (What we ask ourselves is not the title's.)
+                assert_eq!((lies_at(o), way(o)), (Some(0x1000), Some(Way::NotSoFar)));
+                said();
+                for _ in 0..2 {
+                    if by_lock { lock(o) } else { assert_eq!(call!(o, 0x58), 0x1000) }
+                }
+                let want = if by_lock { Way::Lock } else { Way::Address };
+                assert_eq!((way(o), said()), (Some(want), vec![format!("asked {want:?}")]), "{drawn}");
+                assert_eq!((call!(o, 0x10), name.asked()), (0, None));
+                // The next in its place is another.
+                another_at(o, 0x9000, 64);
+                assert_eq!((way(o), name.asked()), (Some(Way::Made), None));
+                said();
+            }
+        }
+        assert_eq!((lies_at(0), Name::default().asked()), (None, None));
+        nobody_has(0);
     }
 
     #[test]

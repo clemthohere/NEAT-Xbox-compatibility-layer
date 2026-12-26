@@ -38,6 +38,7 @@ struct Ran {
     /// The engine's list each ran in front of.
     tokens: Vec<usize>,
     wasted: usize,
+    refuse_next: bool,
 }
 
 struct AtOnce {
@@ -49,6 +50,9 @@ struct AtOnce {
 
 impl Lists for AtOnce {
     fn open(&self, compute: bool) -> Result<Open, String> {
+        if std::mem::take(&mut self.ran.lock().unwrap().refuse_next) {
+            return Err("no list this time".into());
+        }
         let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain creations.
         unsafe {
@@ -56,7 +60,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -556,6 +560,26 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         assert_eq!(d.results(want.len()), want);
         let tokens = d.ran.lock().unwrap().tokens.clone();
         assert!(tokens.len() > 2 && tokens.iter().all(|t| *t == tokens[0]), "{tokens:x?}");
+        // A split of its list too: the next one goes on from it, and what a split leaves behind has a list to end in.
+        let count = tokens.len();
+        let went = |d: &Desk| d.ran.lock().unwrap().tokens.len();
+        d.rec.split();
+        assert_eq!(went(&d), count, "nothing was open");
+        d.set(constants + 8, 80u32);
+        d.rec.dispatch([1, 1, 1], None);
+        d.rec.split();
+        assert_eq!(went(&d), count + 1);
+        d.rec.split();
+        d.rec.end();
+        assert_eq!(went(&d), count + 2, "everything goes home");
+        d.rec.end();
+        assert_eq!(went(&d), count + 2);
+        want[0] = 80;
+        assert_eq!(d.results(want.len()), want);
+        d.set(constants + 8, 78u32);
+        d.rec.dispatch([1, 1, 1], None);
+        want[0] = 78;
+        assert_eq!(d.results(want.len()), want);
     }
 
     // The number of groups by an address of the card's: none is a dispatch of nothing.
@@ -1200,6 +1224,91 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     d.quiet();
 }
 
+#[test]
+fn readbacks_that_share_memory_keep_the_order_of_split_lists() {
+    let Some(mut d) = Desk::new("readback-order", &[], &[]) else { return };
+    let place = d.m.take(4096) as u64;
+    let [a, b] = [(); 2].map(|()| {
+        let (texture, _, mut desc) = d.texture(28, TARGET, 1, false, place);
+        desc[11] = 0x100;
+        let object = api::plain(desc, place);
+        put(texture + 0x20, object);
+        let tex = d.r.textures.of(object, &desc).unwrap();
+        assert!(tex.in_place.is_some());
+        (d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0), tex.id)
+    });
+    let pixels = [0u32; 64];
+    let from = d.end(1, pixels.as_ptr() as usize, [0, 32], [0; 6], 0);
+    for (first, last) in [(a, b), (b, a)] {
+        d.copy(first.0, from);
+        d.rec.split();
+        d.copy(last.0, from);
+        d.rec.end();
+        assert_eq!(d.r.textures.written().iter().map(|t| t.id).collect::<Vec<_>>(), [first.1, last.1]);
+    }
+    d.quiet();
+}
+
+#[test]
+fn a_readback_survives_failure_to_open_its_list() {
+    let Some(mut d) = Desk::new("readback-retry", &[], &[]) else { return };
+    let (_, _, mut desc) = d.texture(28, TARGET, 1, false, 0);
+    desc[11] = 0x100;
+    let object = api::plain(desc, d.m.take(4096) as u64);
+    let tex = d.r.textures.of(object, &desc).unwrap();
+    assert!(tex.in_place.is_some());
+    d.rec.tracker.wrote(&tex);
+    d.ran.lock().unwrap().refuse_next = true;
+    // SAFETY: the context's thread. No recording can take place.
+    unsafe { d.rec.rows_in_place() };
+    assert_eq!(d.r.textures.written().iter().map(|t| t.id).collect::<Vec<_>>(), [tex.id]);
+}
+
+#[test]
+fn a_copy_into_a_texture_at_home_waits_for_its_readers() {
+    let Some(mut d) = Desk::new("copy-after-read", &[], &[]) else { return };
+    let (texture, object, desc) = d.texture(28, TARGET, 1, false, 0);
+    d.r.textures.of(object, &desc).unwrap();
+    let pixels = [0u32; 64];
+    let from = d.end(1, pixels.as_ptr() as usize, [0, 32], [0; 6], 0);
+    let to = d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0);
+    // SAFETY: the context's thread. Consume any initial wait as for the draw that reads the texture.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.tracker.emit_said(&d.rec.list());
+    let before = d.rec.tracker.counts.emitted;
+    d.rec.inbox.put([Said::Texture {
+        sync: [0x10, 0x200], access: [0x80, 0x400], layouts: [6, 8], object, sub: [u32::MAX, 0, 0, 0, 0, 0],
+    }]);
+    d.copy(to, from);
+    assert_eq!(d.rec.tracker.counts.emitted, before + 1, "the copy must wait even without a change of layout");
+    d.rec.end();
+    d.quiet();
+}
+
+#[test]
+fn texture_changes_between_split_lists_reach_the_next_command() {
+    let Some(mut d) = Desk::new("split", &[], &[]) else { return };
+    let (_, a, _) = d.texture(28, UNORDERED, 1, false, 0);
+    let (_, b, _) = d.texture(28, UNORDERED, 1, false, 0);
+    // SAFETY: the context's thread. As in hooks::before, drain the barriers after the split, before the next begin.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.first_use(a, [0xffff; 3], true);
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+        d.rec.split();
+        d.rec.inbox.put([
+            Said::Texture { sync: [0x80; 2], access: [0x10, 0x80], layouts: [3, 6], object: a, sub: [u32::MAX, 0, 0, 0, 0, 0] },
+            Said::First { object: b, range: [0xffff; 3], written: true },
+        ]);
+        d.rec.barriers();
+        assert!(d.rec.begin());
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+    }
+    assert_eq!(d.rec.tracker.counts.textures, if lean() { 2 } else { 1 }, "a goes home if carried, b to written");
+    d.rec.end();
+    d.quiet();
+}
+
 /// Frames of a loading screen go by while another thread fills a list: what that may read stays until the card is through with it.
 #[test]
 fn what_is_given_back_waits_for_lists_that_are_older() {
@@ -1352,6 +1461,139 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     d.rec.segment();
     d.quiet();
     drop(d);
+    // SAFETY: our own allocation, which nothing uses any more.
+    unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
+}
+
+/// What the card writes into plain rows goes to the title's memory only if somebody can have its address: a texture nobody asked for is left out
+/// after its first copies, and the frame's end has nothing to do for it. Who asks then finds it behind the next frame's end, on whatever queue it was written.
+#[test]
+fn rows_whose_address_nobody_has_stay_with_the_card() {
+    use super::super::resources::{Hears, Of, Way, make, nobody_has};
+    use windows::Win32::System::Memory::*;
+    /// (As many as `textures.rs` makes for one that nobody asks for.)
+    const UNASKED: u32 = 64;
+    let Some(mut d) = Desk::new("unasked", &[], &[]) else { return };
+    // SAFETY: memory of our own, given back below.
+    let own = unsafe { VirtualAlloc(None, 4 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    assert_ne!(own, 0);
+    let hears: Arc<dyn Hears> = d.r.views.clone();
+    // A texture at `place` in memory that the engine took itself; its first texel as the processor finds it.
+    let new = |d: &mut Desk, place: u64| {
+        let (texture, _, mut desc) = d.texture(28, UNORDERED, 1, false, place);
+        desc[11] = 0x100;
+        let object = make(Of { desc, heap: [1, 0, 0, 1, 1], flags: 0, address: place, _memory: None }, Some(&hears));
+        nobody_has(object);
+        put(texture + 0x20, object);
+        (texture, object)
+    };
+    // SAFETY: inside that memory.
+    let found = |place: u64| unsafe { (place as *const u32).read_volatile() };
+    let ask = |object: usize| -> u64 {
+        // SAFETY: an object of ours; its method for the address.
+        unsafe {
+            let address: extern "system" fn(usize) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(object) + 0x58));
+            address(object)
+        }
+    };
+    let release = |object: usize| {
+        // SAFETY: as above; nobody else has it.
+        unsafe {
+            let release: extern "system" fn(usize) -> u32 = std::mem::transmute(get::<usize>(get::<usize>(object) + 0x10));
+            assert_eq!(release(object), 0);
+        }
+    };
+    // One list that writes `n` everywhere, on the graphics queue or as one for the compute queue is closed.
+    let write = |d: &mut Desk, texture: usize, n: u32, compute: bool| {
+        let texels = [n; 64];
+        let (to, from) = (d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0), d.end(1, texels.as_ptr() as usize, [0, 32], [0; 6], 0));
+        d.copy(to, from);
+        d.rec.compute_queue = compute;
+        d.rec.end();
+        d.rec.compute_queue = false;
+    };
+    // The frame's end; whether a list was needed for it.
+    let frame = |d: &mut Desk| {
+        let before = d.ran.lock().unwrap().tokens.len();
+        // SAFETY: the context's thread.
+        unsafe { d.rec.rows_in_place() };
+        d.rec.end();
+        d.ran.lock().unwrap().tokens.len() != before
+    };
+    let counts = |d: &Desk| [&d.r.textures.counts.rows, &d.r.textures.counts.rows_left, &d.r.textures.counts.left_bytes].map(|n| n.load(Relaxed) as u32);
+
+    for (i, compute) in [false, true].into_iter().enumerate() {
+        let place = own + ((1 + i as u64) << 16);
+        let (texture, object) = new(&mut d, place);
+        let [rows, left, bytes] = counts(&d);
+        // (Whoever looks soon finds it, though he did not ask.)
+        for n in 1..=UNASKED {
+            write(&mut d, texture, n, compute);
+            assert_eq!((frame(&mut d), found(place)), (!compute, n));
+        }
+        assert_eq!(counts(&d), [rows + UNASKED, left, bytes]);
+        for n in 1..=3 {
+            write(&mut d, texture, 100 + n, compute);
+            assert!(!frame(&mut d), "nothing to copy, and a list for it");
+            assert_eq!((found(place), counts(&d)), (UNASKED, [rows + UNASKED, left + n, bytes + n * (7 * 256 + 256)]));
+        }
+        // Now somebody asks. Nobody writes it again.
+        assert_eq!(ask(object), place);
+        assert_eq!(found(place), UNASKED);
+        if compute {
+            // (What the other queue wrote is looked for one frame later.)
+            assert!(!frame(&mut d));
+        }
+        assert!(frame(&mut d));
+        assert_eq!((found(place), counts(&d)[0]), (103, rows + UNASKED + 1));
+        assert_eq!((ask(object), frame(&mut d), frame(&mut d)), (place, false, false), "once is enough");
+        // From now on as any other.
+        write(&mut d, texture, 200, compute);
+        assert_eq!((frame(&mut d), found(place)), (!compute, 200));
+        assert_eq!(counts(&d)[..2], [rows + UNASKED + 2, left + 3]);
+        release(object);
+    }
+
+    // Asked for while a list of the compute queue is about to write it again: that one brings it, and nothing older comes behind.
+    let place = own + (3 << 16);
+    let (texture, object) = new(&mut d, place);
+    for n in 0..=UNASKED {
+        write(&mut d, texture, n, true);
+    }
+    assert_eq!(found(place), UNASKED - 1);
+    ask(object);
+    write(&mut d, texture, 300, true);
+    let rows = counts(&d)[0];
+    assert_eq!((found(place), frame(&mut d), frame(&mut d), frame(&mut d), counts(&d)[0]), (300, false, false, false, rows));
+    release(object);
+
+    // Asked for before anything was drawn into it: the texture made later knows.
+    let place = own + (4 << 16);
+    let (texture, object) = new(&mut d, place);
+    ask(object);
+    for n in 0..=UNASKED {
+        write(&mut d, texture, n, false);
+        frame(&mut d);
+    }
+    assert_eq!((found(place), Name::of(object).asked().unwrap().0), (UNASKED, Way::Address));
+    release(object);
+
+    // Given up between the question and the copy: its memory may be somebody else's.
+    for compute in [false, true] {
+        let place = own + (if compute { 6 } else { 5 } << 16);
+        let (texture, object) = new(&mut d, place);
+        for n in 0..=UNASKED {
+            write(&mut d, texture, n, compute);
+            frame(&mut d);
+        }
+        ask(object);
+        release(object);
+        assert_eq!((frame(&mut d), frame(&mut d), frame(&mut d), found(place)), (false, false, false, UNASKED - 1));
+    }
+    println!("{}", d.r.textures.line());
+    d.rec.segment();
+    d.quiet();
+    drop((d, hears));
     // SAFETY: our own allocation, which nothing uses any more.
     unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
 }

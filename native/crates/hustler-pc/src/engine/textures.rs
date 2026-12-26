@@ -1101,7 +1101,16 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
 /// A texture's address: its resource object's GPU address (vt+0x58), or
 /// its memory field; a handle as it is. The title converted an address in
 /// its CPU window to the GPU window; the two are published at one base.
+/// For the views made here: the title does not get to know it (which its
+/// object would take it to, `render::resources::Way`).
 fn texture_address(texture: usize) -> u64 {
+    // SAFETY: the title's texture.
+    let resource = unsafe { get::<usize>(texture + 0x20) };
+    crate::render::resources::lies_at(resource).unwrap_or_else(|| asked_address(texture))
+}
+
+/// The same for the title, which has it from then on.
+fn asked_address(texture: usize) -> u64 {
     // SAFETY: the title's texture and, if it has one, its resource object.
     unsafe {
         let resource = get::<usize>(texture + 0x20);
@@ -1122,7 +1131,7 @@ fn texture_address(texture: usize) -> u64 {
 /// (`tex_ensure_d3d_resource_at_address`, which makes a resource object at
 /// it) and is given as it is.
 extern "system" fn gpu_address(texture: u64) -> u64 {
-    let address = texture_address(texture as usize);
+    let address = asked_address(texture as usize);
     if layer::is_handle(address) && !layer::is_loaded(address) {
         warn(Warn::AddressOfHandle, || {
             format!("tex_get_gpu_address asked of texture {texture:#x}, whose memory is a handle ({address:#x})")

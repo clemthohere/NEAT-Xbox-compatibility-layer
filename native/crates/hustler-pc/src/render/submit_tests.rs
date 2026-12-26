@@ -257,6 +257,59 @@ fn a_word_in_a_large_heap_is_looked_at_in_no_time() {
 }
 
 #[test]
+fn a_missing_tail_needs_a_wait_before_an_independent_list() {
+    use crate::render::layouts::{Range, Tracker};
+    use crate::render::textures::{DEPTH, Shape, Textures, UNORDERED};
+    let Some(b) = Bench::new() else { return };
+    let textures = Textures::new(&b.gpu.device).unwrap();
+    let shape = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 1, format: 53, samples: 1, flags: DEPTH | UNORDERED };
+    let tex = Arc::new(textures.make(shape).unwrap());
+    let mut first = b.s.open(false).unwrap();
+    let mut t = Tracker::default();
+    t.state(&tex, Range::whole(&tex), true, true);
+    t.emit(&first.list);
+    t.state(&tex, Range::whole(&tex), false, true);
+    // SAFETY: the handover back from the twin is still pending when this list closes.
+    unsafe { first.list.Close().unwrap() };
+    let Order::Run(mut last) = b.copy(false, 1, 2) else { unreachable!() };
+    first.name = 17;
+    first.leads = Some(t.split());
+    last.behind = first.name;
+    b.s.go(0, vec![Order::Run(first)]);
+    b.s.forgotten(vec![Order::Run(last)]);
+    let next = b.s.open(false).unwrap();
+    let mut other = Tracker::default();
+    other.state(&tex, Range::whole(&tex), true, true);
+    other.emit(&next.list);
+    other.leave();
+    other.emit(&next.list);
+    // SAFETY: the next list takes the texture from home again.
+    unsafe { next.list.Close().unwrap() };
+    b.s.go(0, vec![Order::Run(next)]);
+    assert_eq!(lock(&b.s.cards[0].going).group.len(), 3, "the missing end must run between the two");
+    let done = Arc::new(Word::default());
+    b.s.signal(0, &done, 1);
+    b.until("the batch", || done.now() == 1);
+    assert_eq!(lock(&b.s.free[0]).len(), 3);
+    b.quiet();
+}
+
+#[test]
+fn a_list_cannot_resume_a_split_that_was_thrown_away() {
+    let Some(b) = Bench::new() else { return };
+    let Order::Run(mut first) = b.copy(false, 0, 1) else { unreachable!() };
+    let Order::Run(mut next) = b.copy(false, 1, 2) else { unreachable!() };
+    first.name = 17;
+    first.leads = Some(Box::default());
+    next.behind = first.name;
+    b.s.forgotten(vec![Order::Run(first)]);
+    b.s.go(0, vec![Order::Run(next)]);
+    assert_eq!(b.s.counts.ran[0].load(Relaxed), 0, "the expected layouts were never established");
+    assert_eq!(b.s.counts.torn.load(Relaxed), 1);
+    assert_eq!(lock(&b.s.free[0]).len(), 2);
+}
+
+#[test]
 fn lists_are_used_again_when_their_batch_is_through() {
     let Some(b) = Bench::new() else { return };
     let done: Arc<Word> = Arc::default();

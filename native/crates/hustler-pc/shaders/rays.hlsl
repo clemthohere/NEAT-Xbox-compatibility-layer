@@ -29,7 +29,8 @@
 // there is one and the records of the instance's materials are those it was made by. An entry of `leaves`, of eight words: whose it is (the
 // structure's number in the list of places), what there is of it (0 nothing, 1 it waits for its materials, 2 its double), for which geometries,
 // the number made of their records, and the double's address. What was found goes to `seen`: whose entry it is, and the record of the instance's first
-// geometry and one more, with bit 31 where the double was taken.
+// geometry and one more, with bit 31 where the double was taken. A structure that moves has 3, or 4 when its micromaps are not right any more:
+// then only the double moves along, so every instance gets that, and those the micromaps are not for have them switched off.
 #define ROOT "RootConstants(num32BitConstants = 25, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2), SRV(t3), UAV(u2)"
 
 ByteAddressBuffer from : register(t0);
@@ -209,15 +210,17 @@ uint with_record(uint sum, uint n) {
     return sum;
 }
 
-// The double of structure `n`, whose place in the pool is `place`, for an instance with these words; else its own address.
-uint2 double_of(uint n, uint place, uint4 words) {
+// An instance's last four words, with the double of its structure `n`, whose place in the pool is `place`, if there is one for it.
+uint4 double_of(uint n, uint place, uint4 words) {
+    // (Flags of an instance: all of it is solid, and its micromaps are switched off.)
+    static const uint SOLID = 4 << 24, WITHOUT = 0x20 << 24;
     uint geometries = to.Load(place);
     uint leaf = to.Load(place + 4 * (geometries + 2) + 4 * to.Load(place + 4 + 4 * geometries));
-    if (leaf >= leaves_all) return words.zw;
+    if (leaf >= leaves_all) return words;
     uint4 entry = leaves.Load4(32 * leaf);
-    if (entry.x != n || entry.y == 0) return words.zw;
+    if (entry.x != n || entry.y == 0) return words;
     uint record = words.y & 0x3fff;
-    bool same = entry.y == 2;
+    bool same = entry.y == 2 || entry.y == 3;
     if (same) {
         uint sum = 0x9e3779b9;
         for (uint which = entry.z; which != 0; which &= which - 1) sum = with_record(sum, record + firstbitlow(which));
@@ -225,7 +228,11 @@ uint2 double_of(uint n, uint place, uint4 words) {
     }
     seen.Store2(8 * leaf, uint2(n, record + 1 | (same ? 0x80000000 : 0)));
     // (An instance that is to be solid as a whole stays so.)
-    return same && (words.y >> 24 & 4) == 0 ? leaves.Load2(32 * leaf + 16) : words.zw;
+    bool takes = same && (words.y & SOLID) == 0;
+    bool moves = entry.y >= 3;
+    if (takes || moves) words.zw = leaves.Load2(32 * leaf + 16);
+    if (moves && !takes) words.y |= WITHOUT;
+    return words;
 }
 
 [RootSignature(ROOT)]
@@ -246,7 +253,7 @@ void instances(uint3 id : SV_DispatchThreadID) {
     bool leafy = place < UNKEPT && (place & 1) != 0;
     if (leafy) place &= ~1u;
     if (place == NOBODY || !finite) d[3].zw = 0;
-    else if (leafy) d[3].zw = double_of(n, place, d[3]);
+    else if (leafy) d[3] = double_of(n, place, d[3]);
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
     if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
 }

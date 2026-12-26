@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use super::super::super::screen::{Asked, Screen};
-use super::super::super::{hooks, objects, objects::tests::call, on256, submit::Submission, written};
+use super::super::super::{asked, hooks, objects, objects::tests::call, on256, rings, submit::Submission, written};
 use super::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc};
 
@@ -272,7 +272,8 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
-    let all = [all, on256::places().into_iter().chain(written::places()).map(|(place, was)| (place, was, false)).collect()].concat();
+    let all = [all, vec![(rings::STAMPED, rings::ENTRY, true)]].concat();
+    let all = [all, on256::places().into_iter().chain(written::places()).chain(asked::places()).map(|(place, was)| (place, was, false)).collect()].concat();
     let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, ALLOCATOR]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
@@ -292,6 +293,9 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
         // Room for constants is asked for on multiples of 256, wherever a number says so.
         let asked: Vec<_> = on256::places().iter().map(|&(place, was)| (was.len(), get::<u32>(base + place + 2))).filter(|a| a.0 == 6).collect();
         assert_eq!(asked, [(6, 256); 17]);
+        // Two of the calls that make textures are watched.
+        let watched = asked::places().iter().filter(|&&(place, was)| std::slice::from_raw_parts((base + place) as *const u8, was.len()) != was).count();
+        assert_eq!(watched, 2);
     }
 
     // Two dispatches; the segment's end sends them, then the engine's own function runs with what it was called with.
@@ -487,8 +491,34 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(at_place!(UNLOCK, fn(usize) -> u64)(lock), 0x101);
     assert_eq!((calls()[0].0, on_card(&d)), (UNLOCK, 32));
     plain(RELEASE, buffer, 0);
+    // The bounds of the particles are the card's alone. Its processor has what the card wrote when the list behind the ring's note is through.
+    let ring = d.m.take(0x60);
+    put(ring + 8, buffer);
+    put(ring + 0x50, 0x8000_0001u32);
+    put(buffer + 8, 512u32);
+    put(buffer + 0xc, [28u16, 0x88, 2]);
+    plain(CREATE, buffer, 0);
+    // SAFETY: as above: the processor writes that memory in place.
+    unsafe { d.r.space.pointer(AT as u64).unwrap().cast::<u32>().write(33) };
+    let there = || unsafe { get::<u32>(AT) };
+    assert_eq!(at_place!(rings::STAMPED, fn(usize, usize) -> u64)(ring, ctx), 0x101);
+    at_place!(WAIT, fn(usize, u64, u64) -> u64)(b, 0x1234, 9);
+    assert_eq!(calls().iter().map(|c| (c.0, c.1[0], c.1[1])).collect::<Vec<_>>(), [(rings::STAMPED, ring as u64, ctx as u64), (WAIT, b as u64, 0x1234)]);
+    assert_eq!(there(), 32);
+    (0..1000).for_each(rings::landed);
+    assert_eq!(there(), 33);
+    // One that is gone before the list is through gets nothing.
+    // SAFETY: as above.
+    unsafe { d.r.space.pointer(AT as u64).unwrap().cast::<u32>().write(34) };
+    at_place!(rings::STAMPED, fn(usize, usize) -> u64)(ring, ctx);
+    at_place!(WAIT, fn(usize, u64, u64) -> u64)(b, 0x1234, 9);
+    calls();
+    plain(RELEASE, buffer, 0);
+    (0..1000).for_each(rings::landed);
+    assert_eq!(there(), 33);
     // A buffer of constants the engine takes memory for: ours takes it, on 256 bytes, and the bytes are in it before the engine's function.
     let made = |bind: u16, init: usize| {
+        put(buffer + 8, 16u32);
         put(buffer + 0xc, [48u16, bind]);
         put(buffer + 0x10, 0b1_0001u16);
         *ASKED.lock().unwrap() = [0; 4];

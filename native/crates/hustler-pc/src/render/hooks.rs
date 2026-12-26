@@ -479,6 +479,14 @@ fn title_camera(ask: &super::dlss::Ask) -> Option<[[[f32; 4]; 4]; 2]> {
     )
 }
 
+/// The card's work on a buffer that the engine's processor reads later is recorded, all of it ([`super::rings`]).
+pub(super) fn ring_written(ctx: usize, object: usize) {
+    if let Some((address, len)) = STATE.get().and_then(|s| s.buffers.on_card(object)) {
+        // SAFETY: a call of the engine's: its context, which this thread has.
+        with(ctx, false, "ring_written", |r| unsafe { r.bytes_back(object, address, len) });
+    }
+}
+
 /// Runs `f` for a hook that is not about a context.
 fn listening(what: &str, f: impl FnOnce(&State)) {
     if let Some(s) = STATE.get()
@@ -595,6 +603,8 @@ extern "system" fn async_flush(b: usize) {
 enum Goes {
     /// It is in the engine's list from here on, or the engine goes on with another: what is drawn later is in the next of ours.
     Behind,
+    /// The engine goes on with another list for the same segment, and nothing else comes between the two.
+    Splits,
     /// The segment ends.
     Ends,
 }
@@ -618,7 +628,7 @@ static PASSED: [Passed; 11] = {
     [
         p("a segment's end", G, false, Ends),
         p("a frame's last segment's end", 0, false, Ends),
-        p("a list's split", 0, false, Behind),
+        p("a list's split", 0, false, Splits),
         p("a write behind the work", G, false, Behind),
         p("a word's write behind the work", G, false, Behind),
         p("a wait", G, false, Behind),
@@ -637,7 +647,7 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
         noted(p, first, second, third);
     }
     with(first.wrapping_sub(p.back), p.compute, p.name, |r| {
-        r.end();
+        if p.goes == Goes::Splits { r.split() } else { r.end() }
         // SAFETY: a call of the engine's with a context this thread has.
         unsafe { r.barriers() };
         if p.goes == Goes::Ends {
@@ -1527,7 +1537,9 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         super::written::install(base)?;
+        super::rings::install(base)?;
         on256::install(base)?;
+        super::asked::install(base);
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())
