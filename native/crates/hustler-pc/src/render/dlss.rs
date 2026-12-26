@@ -826,11 +826,11 @@ pub(crate) extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -
             if count <= 0 || x.is_null() || y.is_null() {
                 return FFX_PARAMETER;
             }
-            let i = index.rem_euclid(count) + 1;
+            let shift = super::shifts::ask(index, count, |which| [halton(which + 1, 2) - 0.5, halton(which + 1, 3) - 0.5]);
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(shift[0]);
+                y.write(shift[1]);
             }
             FFX_OK
         }
@@ -1016,6 +1016,7 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             *j = 0.0;
         }
     });
+    super::shifts::came(jitter);
     let mut mv_scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     mv_scale.iter_mut().for_each(|s| {
         if !s.is_finite() || *s == 0.0 {
@@ -1486,7 +1487,8 @@ fn note(input: &Inputs, rr: bool) {
 /// What the last pictures were made from, in one line: a picture that stands still gets its detail only from many shifts of less than a pixel, one after
 /// the other, and from a history nobody throws away.
 pub(crate) fn lately() -> String {
-    said(&GIVEN.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect::<Vec<_>>())
+    let said = said(&GIVEN.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect::<Vec<_>>());
+    format!("{said}; {}", super::shifts::line())
 }
 
 fn said(given: &[Given]) -> String {
