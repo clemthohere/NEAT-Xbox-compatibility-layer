@@ -143,6 +143,11 @@ pub fn contact_sheet(path: &std::path::Path) {
     sheet::ask(path);
 }
 
+/// What the picture's detail comes from, for the log: the last pictures as DLSS got them, and how fine the textures are read.
+pub(crate) fn detail() -> String {
+    format!("{}; the engine's samplers by what is added to their level: {}", dlss::lately(), samplers::added())
+}
+
 /// How many of the engine's pipelines are asked for and not made yet.
 pub fn pipelines_waiting() -> u64 {
     hooks::pipelines_waiting()

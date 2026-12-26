@@ -1521,7 +1521,10 @@ impl Views {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
         match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+            Some(words) if slot < SAMPLERS => {
+                samplers::wrote(slot, words);
+                self.sampler(slot, words);
+            }
             _ => self.why("a sampler record that is none"),
         }
     }
