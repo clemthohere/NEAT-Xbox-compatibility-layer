@@ -1919,8 +1919,8 @@ void comp_main()
         float _4496 = mad(_128, _86, _85);
         float _4497 = asfloat(_4426);
         float _4498 = 2047.0f * _4497;
-        float _4504 = 3.0f * _4496;
-        uint _4515 = uint((_4496 == 0.0f) ? 0.0f : _4504);
+        // Counted whole: a float holds every whole number up to 2^24 only (`by_hash::WHOLE_PLACES`).
+        uint _4515 = 3u * uint(_4496);
         uint _4530 = min(asuint(asfloat(table_lists.Load<uint>((min((((_79 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
         heap_RWBuffer_float4(_4530)[min(_4515, 134217727u)] = asfloat(((uint((_4497 == 0.0f) ? 0.0f : _4498) << 16u) | (32767u & ((_4423 & 4294901760u) | ((((_4437 > 2139095040u) ? (((_4437 >> 13u) & 1023u) | 32256u) : ((_4437 < 947912704u) ? (_4460 + (((_4459 >> _4461) & 1u) & (uint((_4459 & ((1u << _4461) - 1u)) != 0u) | (_4460 & 1u)))) : ((_4437 == 2139095040u) ? 31744u : ((_4444 >= 31744u) ? 31744u : _4444)))) | ((_4431 >> 16u) & 32768u)) & 65535u)))) | 4160749568u).xxxx;
         heap_RWBuffer_float4(_4530)[min((1u + _4515), 134217727u)] = asfloat((_4424 & 1023u) | (_4425 << 17u)).xxxx;

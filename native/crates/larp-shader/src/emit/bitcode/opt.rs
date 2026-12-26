@@ -7124,6 +7124,49 @@ impl Module {
         Some(&self.insts[i as usize].op)
     }
 
+    /// The whole factor and the sum of `v` where it is `k * (w * float(y) + float(x))`, the
+    /// place of a pixel's record counted in floats (`by_hash::WHOLE_PLACES`).
+    pub(crate) fn float_place(&self, v: V) -> Option<(u32, V)> {
+        let bare = |mut v: V| {
+            while let Some(&Op::Cast(Cast::Bitcast, inner)) = self.op_of(v) {
+                v = inner;
+            }
+            v
+        };
+        let whole = |v: V| matches!(self.op_of(bare(v)), Some(&Op::Cast(Cast::UiToFp, _)));
+        let product = |v: V| {
+            let mut v = bare(v);
+            // The machine's legacy product is 0 where a factor is.
+            if let Some(&Op::Select(_, zero, m)) = self.op_of(v)
+                && self.float_k(zero) == Some(0.0)
+            {
+                v = bare(m);
+            }
+            match self.op_of(v) {
+                Some(&Op::Bin(Bin::Mul | Bin::ExactMul, a, b)) => Some((a, b)),
+                _ => None,
+            }
+        };
+        let (a, b) = product(v)?;
+        let (k, sum) = self.float_k(a).map(|k| (k, b)).or_else(|| self.float_k(b).map(|k| (k, a)))?;
+        let k = (k.fract() == 0.0 && (2.0..=64.0).contains(&k)).then_some(k as u32)?;
+        let place = match self.op_of(bare(sum))? {
+            &Op::Bin(Bin::Add | Bin::ExactAdd, a, b) => {
+                let row = |m: V| product(m).is_some_and(|(w, y)| whole(w) || whole(y));
+                (whole(b) && row(a)) || (whole(a) && row(b))
+            }
+            Op::Call(..) => {
+                let &[op, w, y, x] = self.call_args(bare(sum), "dx.op.tertiary.f32")? else {
+                    return None;
+                };
+                // FMad.
+                self.int_k(op)?.1 == 46 && whole(x) && (whole(w) || whole(y))
+            }
+            _ => false,
+        };
+        place.then_some((k, sum))
+    }
+
     /// The two host tables store dwords, which lowering may read as float
     /// bits. Check the component was enabled and is not the load status.
     fn host_table_dword(&self, mut v: V) -> Option<u8> {
@@ -22892,6 +22935,108 @@ mod pr3145_tests {
         let V::Inst(abs_uid) = abs_u else { unreachable!() };
         assert!(!facts.uni[deriv_uid as usize], "DerivFineX must not be marked wave-uniform");
         assert!(facts.uni[abs_uid as usize], "FAbs of uniform value must stay wave-uniform");
+    }
+}
+
+#[cfg(test)]
+mod float_place_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    /// A program with the grid's width, a row and a column, whole numbers all
+    /// three, and a float that never was one.
+    struct Kit {
+        s: Shader,
+        w: V,
+        y: V,
+        x: V,
+        loose: V,
+    }
+
+    fn kit() -> Kit {
+        let mut s = Shader::new(true);
+        let (entry, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let (zero, undef) = (s.m.i32(0), s.m.undef(i32t));
+        let mut input = |c: u8, name: &str, ty: Ty| {
+            let (col, id) = (s.m.i8(c), s.m.i32(0));
+            s.op(entry, name, Attr::ReadNone, ty, 4, &[id, zero, col, undef])
+        };
+        let [w, y, x] = [0, 1, 2].map(|c| input(c, "loadInput.i32", i32t));
+        let loose = input(3, "loadInput.f32", f32t);
+        Kit { s, w, y, x, loose }
+    }
+
+    impl Kit {
+        fn k(&mut self, x: f32) -> V {
+            self.s.m.f32(x.to_bits())
+        }
+
+        fn float(&mut self, v: V) -> V {
+            let (b, to) = (self.s.entry, self.s.t.f32);
+            self.s.m.cast(b, Cast::UiToFp, v, to)
+        }
+
+        fn bin(&mut self, op: Bin, a: V, b: V) -> V {
+            self.s.m.bin(self.s.entry, op, a, b)
+        }
+
+        /// The machine's legacy product: 0 where a factor is.
+        fn legacy(&mut self, a: V, b: V) -> V {
+            let zero = self.k(0.0);
+            let none = self.s.m.cmp(self.s.entry, pred::OEQ, a, zero);
+            let m = self.bin(Bin::Mul, a, b);
+            self.s.m.select(self.s.entry, none, zero, m)
+        }
+
+        /// The value read as an integer and back, as the registers hold it.
+        fn through_bits(&mut self, v: V) -> V {
+            let (b, i, f) = (self.s.entry, self.s.t.i32, self.s.t.f32);
+            let bits = self.s.m.cast(b, Cast::Bitcast, v, i);
+            self.s.m.cast(b, Cast::Bitcast, bits, f)
+        }
+    }
+
+    #[test]
+    fn a_pixels_place_counted_in_floats_is_known_in_the_titles_ways_of_writing_it() {
+        for (legacy, bits, swapped) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+            let mut t = kit();
+            let (w, y, x) = (t.w, t.y, t.x);
+            let [w, y, x] = [w, y, x].map(|v| t.float(v));
+            let row = if legacy { t.legacy(w, y) } else { t.bin(Bin::Mul, w, y) };
+            let row = if bits { t.through_bits(row) } else { row };
+            let sum = if swapped { t.bin(Bin::Add, x, row) } else { t.bin(Bin::Add, row, x) };
+            let three = t.k(3.0);
+            let place = if swapped { t.bin(Bin::ExactMul, sum, three) } else { t.bin(Bin::Mul, three, sum) };
+            let place = if bits { t.through_bits(place) } else { place };
+            assert_eq!(t.s.m.float_place(place), Some((3, sum)), "legacy={legacy} bits={bits} swapped={swapped}");
+        }
+    }
+
+    #[test]
+    fn a_product_that_is_no_pixels_place_stays_a_float() {
+        let mut t = kit();
+        let (w, y, x, loose) = (t.w, t.y, t.x, t.loose);
+        let [w, y, x] = [w, y, x].map(|v| t.float(v));
+        let row = t.bin(Bin::Mul, w, y);
+        let sum = t.bin(Bin::Add, row, x);
+        // A factor that is not whole, or none at all.
+        for k in [0.5, 1.0, 3.5, 65.0, -3.0, f32::NAN] {
+            let k3 = t.k(k);
+            let place = t.bin(Bin::Mul, k3, sum);
+            assert_eq!(t.s.m.float_place(place), None, "{k}");
+        }
+        let three = t.k(3.0);
+        // The sum of two numbers, a column that never was a whole number, a
+        // product of two that never were.
+        let flat = t.bin(Bin::Add, y, x);
+        let open = t.bin(Bin::Add, row, loose);
+        let area = t.bin(Bin::Mul, loose, loose);
+        let area = t.bin(Bin::Add, area, x);
+        for (what, sum) in [("flat", flat), ("open", open), ("area", area), ("row", row), ("x", x)] {
+            let place = t.bin(Bin::Mul, three, sum);
+            assert_eq!(t.s.m.float_place(place), None, "{what}");
+        }
+        assert_eq!(t.s.m.float_place(sum), None, "without its factor");
     }
 }
 
