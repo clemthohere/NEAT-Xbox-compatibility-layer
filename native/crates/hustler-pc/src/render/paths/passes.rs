@@ -199,7 +199,17 @@ impl Own {
                 });
             }
         });
-        let states = made.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err("a program nobody made".into()))).collect::<Result<_, _>>()?;
+        let (mut states, mut refused) = (Vec::with_capacity(made.len()), Vec::new());
+        for one in made {
+            match one.into_inner() {
+                Some(Ok(state)) => states.push(state),
+                Some(Err(why)) => refused.push(why),
+                None => refused.push("a program nobody made".into()),
+            }
+        }
+        if !refused.is_empty() {
+            return Err(format!("{} of {}: {}", refused.len(), Program::ALL.len(), refused.join("; ")));
+        }
         let sorted = Sorted::new(device, &root, size);
         tracing::info!(by_the_card = sorted.is_some(), "path tracing: how its hits are sorted");
         Ok(Own { root, kits, states, sorted })
@@ -545,8 +555,19 @@ mod tests {
     #[ignore = "takes the driver half a minute the first time"]
     fn the_card_takes_them_all() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut refused = Vec::new();
         for size in [Size::Usual, Size::Large] {
-            Own::new(&gpu.device, size).map(drop).unwrap();
+            match Own::new(&gpu.device, size) {
+                Ok(own) => {
+                    let sorts = super::super::sorted::sorts(&gpu.device);
+                    println!("{size:?}: all {} there; the card sorts: {sorts}, by programs of ours: {}", own.states.len(), own.sorted.is_some());
+                    if sorts && own.sorted.is_none() {
+                        refused.push(format!("{size:?}: the sorted ones: {}", Sorted::made(&gpu.device, &own.root, size).err().unwrap_or_default()));
+                    }
+                }
+                Err(why) => refused.push(format!("{size:?}: {why}")),
+            }
         }
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
     }
 }
