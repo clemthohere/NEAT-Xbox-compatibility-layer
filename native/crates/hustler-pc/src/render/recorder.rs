@@ -775,7 +775,8 @@ impl Recorder {
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
-            clock.mark(open, kind, name);
+            // SAFETY: as in [`Self::list`].
+            clock.mark(open, &unsafe { List::new(&open.list, self.tape) }, kind, name);
         }
     }
 
@@ -900,7 +901,7 @@ impl Recorder {
         r.views.settle();
         if self.worked {
             if let Some(clock) = clock::running() {
-                clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
+                clock.mark(&mut open, &list, clock::HOME, || "back to the layouts between lists".into());
             }
             self.tracker.emit(&list);
             if self.compute_queue {
@@ -914,7 +915,7 @@ impl Recorder {
                 unsafe { listing::left(self.number, &list, &r.device, self.tracker.seen()) };
             }
             if let Some(clock) = clock::running() {
-                clock.close(&mut open);
+                clock.close(&mut open, &list);
             }
             if let Some(tape) = tape {
                 self.tally.lists += 1;
@@ -1264,7 +1265,9 @@ impl Recorder {
             let by_program = clock::wanted() > 1;
             (self.targets_of, by_program.then_some(self.object)).hash(&mut kind);
             let (bound, program) = (&self.bound, &self.program);
-            clock.mark(open, kind.finish() | 1 << 63, || {
+            // SAFETY: as in [`Self::list`].
+            let list = unsafe { List::new(&open.list, self.tape) };
+            clock.mark(open, &list, kind.finish() | 1 << 63, || {
                 let to: Vec<String> = bound.iter().map(|b| b.says()).collect();
                 let names = program.as_ref().filter(|_| by_program).map(|(_, p)| p.names()).unwrap_or_default();
                 format!("draws {names} to [{}]", to.join(" "))

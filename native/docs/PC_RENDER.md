@@ -373,7 +373,7 @@ some ten nanoseconds each, and goes on. One of six threads (`pc-tape-0` to `5`) 
 * **What a call names** stays until the card is through with the list, and a list counts as begun until then. What the API reads only during the call goes on the tape
   as a copy. The descriptors of targets are read when the call is played: before a recorder writes over its oldest ones, all tapes play what they have.
 * **A new pipeline state is still set by one thread alone the first time**, now by the player.
-* While the calls themselves are looked at (the card's clock, the timing of the driver's calls, a frame that is written down, the crash record), no list goes over a tape.
+* While the calls themselves are looked at (the timing of the driver's calls, a frame that is written down, the crash record), no list goes over a tape.
 
 The line "recorded" in the log says how many lists were played, how often a job found no tape free, and how long a recorder waited for its player, for room on the
 tape, and a queue for a list.

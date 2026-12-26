@@ -13,8 +13,8 @@
 //! [`caught_up`].
 //!
 //! `LARP_PC_RENDER_TAPE=0`: whoever records a job makes the calls (and the driver is asked anew how big each structure for rays gets), as before there was
-//! this. `=2`: every list goes over a tape, however short its job, for tests. While something looks at the calls themselves ([`crash`], [`clock`],
-//! [`listing`], [`slow`]) no list does.
+//! this. `=2`: every list goes over a tape, however short its job, for tests. While something looks at the calls themselves ([`crash`], [`listing`],
+//! [`slow`]) no list does.
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -35,7 +35,7 @@ use windows::core::Interface;
 use super::recorder::Open;
 use super::slow::{self, On};
 use super::submit::lock;
-use super::{clock, crash, listing};
+use super::{crash, listing};
 use crate::engine::order;
 
 /// So many lists are played at the same time at the most. (Three or four jobs of a frame are long, and a job begins its next list while the last one is
@@ -428,7 +428,7 @@ pub(super) fn take(list: &Api) -> Option<&'static Tape> {
     if !on() || order::takes() < LONG && !ALWAYS.load(Relaxed) {
         return None;
     }
-    if listing::on() || crash::on() || clock::running().is_some() || slow::times_calls() {
+    if listing::on() || crash::on() || slow::times_calls() {
         return None;
     }
     let tape = {

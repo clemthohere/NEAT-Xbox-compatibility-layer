@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::recorder::Open;
+use super::tape::List;
 use crate::d3d::err;
 
 /// Timestamps of a list at most: what comes behind the last but one counts for the kind before.
@@ -83,19 +84,19 @@ impl Clock {
         }
     }
 
-    /// What is recorded from here on is work of this kind; `name` says what that is, the first time.
-    pub(crate) fn mark(&self, open: &mut Open, kind: u64, name: impl FnOnce() -> String) {
+    /// What is recorded from here on is work of this kind; `name` says what that is, the first time. (`list`: the open one's.)
+    pub(crate) fn mark(&self, open: &mut Open, list: &List, kind: u64, name: impl FnOnce() -> String) {
         if open.number >= LISTS || open.marks.len() >= MARKS - 1 || open.marks.last() == Some(&kind) {
             return;
         }
         // SAFETY: a list that is open; a place of its own in the heap.
-        unsafe { open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (open.number * MARKS + open.marks.len()) as u32) };
+        unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (open.number * MARKS + open.marks.len()) as u32) };
         open.marks.push(kind);
         lock(&self.names).entry(kind).or_insert_with(name);
     }
 
     /// The list is closed next.
-    pub(crate) fn close(&self, open: &mut Open) {
+    pub(crate) fn close(&self, open: &mut Open, list: &List) {
         if open.marks.is_empty() {
             return;
         }
@@ -103,8 +104,8 @@ impl Clock {
         let count = open.marks.len() as u32;
         // SAFETY: as above; the answers have a place for each.
         unsafe {
-            open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first + count);
-            open.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, count + 1, &self.answers, u64::from(first) * 8);
+            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first + count);
+            list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, count + 1, &self.answers, u64::from(first) * 8);
         }
     }
 
@@ -219,15 +220,16 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
+                let to_it = List::from(list);
                 let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() };
-                clock.mark(&mut open, 11, || "a large copy".into());
+                clock.mark(&mut open, &to_it, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
-                clock.mark(&mut open, 11, || unreachable!("it is the same kind"));
-                clock.mark(&mut open, 12, || "a small one".into());
+                clock.mark(&mut open, &to_it, 11, || unreachable!("it is the same kind"));
+                clock.mark(&mut open, &to_it, 12, || "a small one".into());
                 // SAFETY: as above.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, 256) };
-                clock.close(&mut open);
+                clock.close(&mut open, &to_it);
                 marks = open.marks;
             });
             assert_eq!(marks, [11, 12]);
