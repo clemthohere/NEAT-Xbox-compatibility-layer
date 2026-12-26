@@ -516,6 +516,15 @@ impl Pipelines {
     }
 
     /// How much of what was to be kept could not be written.
+    /// Every pipeline somebody may want was looked for ([`Self::missing`]): what is kept besides goes from the disk at the end.
+    pub(super) fn only_these(&self) {
+        /// Bytes that are worth it.
+        const WORTH: u64 = 64 << 20;
+        if let Some(compiled) = &self.shared.compiled {
+            compiled.only_asked(WORTH);
+        }
+    }
+
     pub(crate) fn not_kept(&self) -> u64 {
         self.shared.compiled.as_ref().map_or(0, Compiled::not_written)
     }
@@ -962,6 +971,7 @@ impl Recipe {
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
     fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
+        compiled.ask(name);
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
             (true, true) => Missing::Nothing,

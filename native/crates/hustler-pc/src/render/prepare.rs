@@ -39,7 +39,7 @@ use super::finished::Finished;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
 use super::start::{Places, folder, kept, known};
-use super::{card, created, driver, trial};
+use super::{card, created, driver, raw_shadows, trial};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, roomy};
 
@@ -464,6 +464,7 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
         return over;
     }
+    let drawn = [drawn, raw_shadows::pipelines(&pipelines)].concat();
     work(pipelines, &known(places), drawn, threads, ByGame::handed())
 }
 
@@ -531,6 +532,10 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
         Ok(what) => lock(&missing).push((i, what)),
         Err(why) => lock(&failed).push(why),
     });
+    // (With other programs in the place of some, those that stay away are wanted still.)
+    if looked && lock(&failed).is_empty() && std::env::var_os("LARP_PC_RENDER_SWAP").is_none() {
+        pipelines.only_these();
+    }
     let mut missing = missing.into_inner().unwrap_or_else(PoisonError::into_inner);
     missing.sort_unstable_by_key(|(i, _)| *i);
     let there = wanted.len() - missing.len() - lock(&failed).len();

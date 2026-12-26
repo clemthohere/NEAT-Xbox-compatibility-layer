@@ -191,6 +191,11 @@ pub(crate) struct Raw {
     left_out: AtomicU64,
 }
 
+/// The raw versions' pipelines, to be compiled before play: no list of the engine's has them.
+pub(super) fn pipelines(of: &Pipelines) -> Vec<(Pipeline, bool)> {
+    PROGRAMS.iter().filter(|p| p.2.raw() && of.has_raw(p.0)).map(|p| (described(p.0), true)).collect()
+}
+
 fn described(hash: u64) -> Pipeline {
     Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None }
 }

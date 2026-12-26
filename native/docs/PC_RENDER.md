@@ -449,6 +449,9 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   * With less than a minute of one thread's work missing there is no window, unless it takes longer than six seconds. What this PC's own list has (below)
     is compiled beside the game, a few after each run.
   * The window stays until the game's own is in front: otherwise Windows gives the foreground to another program, and the game begins behind that one.
+  * The raw versions of the shadows' programs, which no list of the engine's has, are compiled with the rest.
+  * After a change of the pack nearly every pipeline is another one. Once all that is wanted is known, what is kept besides gives its room back
+    (`compiled.rs`, `sweep`): Windows takes it out of the middle of `pipelines.bin`, which then has holes, so next to nothing is written.
   * `LARP_PC_RENDER_COMPILE=<threads>` (1: all of the processor's but two) starts a process that only does this and ends, by hand as well.
     `LARP_PC_RENDER_PREPARE=0`: the start does not look.
 
