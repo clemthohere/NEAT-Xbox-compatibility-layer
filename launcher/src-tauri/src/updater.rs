@@ -446,7 +446,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses" | "shader-replace", Some(_)) => Some(clean),
+        ("scripts" | "licenses" | "shader-replace" | "native", Some(_)) => Some(clean),
         _ => None,
     }
 }
@@ -969,6 +969,10 @@ mod tests {
         assert!(!release_asset("other/neat", "v1.2.3", ASSET_NAME, url));
         assert!(!release_asset("example/neat", "v1.2.4", ASSET_NAME, url));
         assert!(!release_asset("example/neat", "v1.2.3", CHECKSUMS_NAME, url));
+        for name in ["native/hustler.exe", "native/shader-replace/raw/0123456789abcdef.compute.dxil"] {
+            assert_eq!(allowed_release_entry(name).as_deref(), Some(Path::new(name)));
+        }
+        assert!(allowed_release_entry("native").is_none());
         assert!(allowed_release_entry("vodka.exe").is_none());
         assert!(allowed_release_entry("larp.exe").is_none());
         assert!(allowed_release_entry("whiskey.exe").is_none());

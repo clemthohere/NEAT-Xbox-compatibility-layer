@@ -133,8 +133,9 @@ impl Default for LaunchOptions {
             close_on_launch: true,
             stream_budget: None,
             card_budget: None,
-            ultimate_edition: true,
-            vice_city_pack: true,
+            // (What the player bought: theirs to tick.)
+            ultimate_edition: false,
+            vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
@@ -634,8 +635,7 @@ mod tests {
         let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
         assert_eq!(config.launch.console, "series-x");
         assert!(config.launch.close_on_launch);
-        assert!(config.launch.ultimate_edition);
-        assert!(config.launch.vice_city_pack);
+        assert!(!config.launch.ultimate_edition && !config.launch.vice_city_pack, "an add-on is owned only when the player ticks it");
         assert_eq!(config.launch.subrender_workers, 0);
         assert!(config.launch.async_compute);
         assert!(config.launch.weather_fix);

@@ -4,6 +4,7 @@ mod bindings;
 mod cache;
 mod config;
 mod hardware;
+mod native;
 mod pcsetup;
 mod process;
 mod runtimes;

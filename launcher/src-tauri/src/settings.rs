@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 #[allow(dead_code)]
-#[path = "../../../crates/larp-game/src/settings.rs"]
+#[path = "../../../native/crates/larp-game/src/settings.rs"]
 mod title;
 pub use title::{Page, SETTINGS};
 
@@ -69,10 +69,28 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
 ];
 
 pub fn default_values() -> Values {
-    DEFAULT_SETTINGS
+    default_values_for(&crate::hardware::detect().gpu.unwrap_or_default())
+}
+
+fn default_values_for(gpu: &str) -> Values {
+    let mut values: Values = DEFAULT_SETTINGS
         .iter()
         .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-        .collect()
+        .collect();
+    if dlss_frame_generation(gpu) {
+        values.insert("frame_generator".into(), "dlss".into());
+    }
+    values
+}
+
+/// RTX 40 and 50 cards make frames with DLSS; the others get them from XeSS.
+fn dlss_frame_generation(gpu: &str) -> bool {
+    let name = gpu.to_ascii_lowercase();
+    // (A Quadro RTX 4000 is a card of the RTX 20 time.)
+    !name.contains("quadro") && name.split_once("rtx").is_some_and(|(_, model)| {
+        let model: Vec<u8> = model.trim_start().bytes().take(4).collect();
+        matches!(model[..], [b'4' | b'5', b'0', b'0'..=b'9', b'0'])
+    })
 }
 
 #[derive(Serialize)]
@@ -114,8 +132,14 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.split([';', '#']).next()?.trim()))
 }
 
+/// The launcher calls the profile-dependent upscaler default Auto.
+fn is_default_value(def: &title::Setting, value: &str) -> bool {
+    value.eq_ignore_ascii_case(DEFAULT)
+        || (def.target == title::Target::UpscalerScale && value.eq_ignore_ascii_case("auto"))
+}
+
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
-    if def.is_default_value(value) {
+    if is_default_value(def, value) {
         return Some(DEFAULT);
     }
     def.choices
@@ -444,7 +468,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             }
         } else if def.at_launch()
             || explicit_defaults.contains(key)
-            || def.is_default_value(value)
+            || is_default_value(def, value)
         {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
@@ -620,18 +644,35 @@ mod tests {
     }
 
     #[test]
-    fn frame_warp_and_neural_scale_round_trip_in_picture_settings() {
-        let warp = "frame_warp";
+    fn new_players_get_the_frame_generator_of_their_card() {
+        for (gpu, want) in [
+            ("NVIDIA GeForce RTX 5080 Laptop GPU", "dlss"),
+            ("NVIDIA GeForce RTX 4060 Ti", "dlss"),
+            ("NVIDIA GeForce RTX 3080", "xess"),
+            ("NVIDIA RTX 4000 SFF Ada Generation", "dlss"),
+            ("NVIDIA RTX A4000", "xess"),
+            ("Quadro RTX 4000", "xess"),
+            ("", "xess"),
+        ] {
+            assert_eq!(default_values_for(gpu)["frame_generator"], want, "{gpu}");
+        }
+    }
+
+    #[test]
+    fn what_the_native_program_offers_round_trips_in_picture_settings() {
+        let raw = "rr_raw";
         let scale = "neural_rendering_scale";
-        let def = definitions().into_iter().find(|d| d.key == warp).unwrap();
-        assert_eq!(def.default_detail, Some("off"));
+        let def = definitions().into_iter().find(|d| d.key == raw).unwrap();
+        assert_eq!(def.default_detail, Some("on"));
         assert_eq!(def.choices, ["off", "on"]);
-        assert_eq!(parse("neural_rendering_scale = 0.25")[scale], "25%");
-        let changes = Values::from([(warp.into(), "on".into()), (scale.into(), "25%".into())]);
+        let factors = definitions().into_iter().find(|d| d.key == "frame_generation").unwrap().choices;
+        assert_eq!(factors, ["off", "2x", "3x", "4x", "5x", "6x", "auto"]);
+        assert_eq!(parse("neural_rendering_scale = 0.75")[scale], "75%");
+        let changes = Values::from([(raw.into(), "off".into()), (scale.into(), "75%".into())]);
         let text = rewrite("", &changes).unwrap();
         assert!(text.starts_with("[picture]"));
         assert_eq!(parse(&text), changes);
-        for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
+        for (key, invalid) in [(raw, "boost"), (scale, "20%")] {
             assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
         }
     }
