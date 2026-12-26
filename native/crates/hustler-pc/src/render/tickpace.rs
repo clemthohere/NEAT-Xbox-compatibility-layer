@@ -252,8 +252,9 @@ struct State {
     /// How long the engine's frames stood for the card so far, on whichever threads, and until when that is counted.
     blocked: i64,
     blocked_until: i64,
-    /// The frame the card ran last: its number, when its tick began and when the card was through with what it has run of it.
-    ran: Option<[i64; 3]>,
+    /// The two frames the card ran last: their number, when their tick began and when the card was through with what it has run of them. (Two: the end of
+    /// one may run beside the start of the next.)
+    ran: VecDeque<[i64; 3]>,
     sums: Sums,
 }
 
@@ -278,7 +279,7 @@ impl State {
             number: 0,
             blocked: 0,
             blocked_until: 0,
-            ran: None,
+            ran: VecDeque::new(),
             sums: Sums {
                 frames: 0,
                 waited: 0,
@@ -403,14 +404,16 @@ impl State {
 
     /// The card is through with a submission of frame `number`, whose tick began at `began`.
     fn ran(&mut self, number: u64, began: i64, done: i64) {
-        match &mut self.ran {
-            Some([last, _, through]) if *last == number as i64 => *through = done,
-            // (The one before is over with that: the card runs them in their order.)
-            last => {
-                if let Some([_, began, through]) = last.replace([number as i64, began, done]) {
-                    self.sums.aged += 1;
-                    self.sums.age += through - began;
-                }
+        let number = number as i64;
+        if let Some([.., through]) = self.ran.iter_mut().find(|r| r[0] == number) {
+            *through = done.max(*through);
+        } else if self.ran.back().is_none_or(|last| last[0] < number) {
+            self.ran.push_back([number, began, done]);
+            if self.ran.len() > 2
+                && let Some([_, began, through]) = self.ran.pop_front()
+            {
+                self.sums.aged += 1;
+                self.sums.age += through - began;
             }
         }
     }
@@ -502,6 +505,13 @@ pub(super) fn sent() -> Option<Sent> {
     let f = s.submitted()?;
     f.open += 1;
     Some(Sent { frame: f.number, began: f.tick.began, blocked: blocked - f.blocked })
+}
+
+/// A queue beside it got something to run: for [`Clock::ran`] alone.
+pub(super) fn sent_beside() -> Option<Sent> {
+    let mut s = state();
+    let f = s.submitted()?;
+    Some(Sent { frame: f.number, began: f.tick.began, blocked: 0 })
 }
 
 /// Tells this module what [`super::queued`] saw.
@@ -874,11 +884,19 @@ mod tests {
     #[test]
     fn a_frames_age_ends_with_the_last_the_card_ran_of_it() {
         let mut s = State::new();
-        for (number, began, done) in [(1, 1_000, 20_000), (1, 1_000, 41_000), (2, 30_000, 60_000), (3, 60_000, 95_000), (3, 60_000, 99_000)] {
+        // The end of the second runs beside the start of the third.
+        let ran = [(1, 1_000, 20_000), (1, 1_000, 41_000), (2, 30_000, 60_000), (3, 60_000, 65_000), (2, 30_000, 70_000), (3, 60_000, 95_000)];
+        for (number, began, done) in ran {
             s.ran(number, began, done);
         }
-        // (Nobody knows yet whether the third is over.)
-        assert_eq!((s.sums.aged, s.sums.age), (2, 40_000 + 30_000));
+        // (Nobody knows yet whether the second and the third are over.)
+        assert_eq!((s.sums.aged, s.sums.age), (1, 40_000));
+        s.ran(4, 90_000, 99_000);
+        assert_eq!((s.sums.aged, s.sums.age), (2, 40_000 + 40_000));
+        // One that comes when nobody waits for it any more counts for nothing.
+        s.ran(2, 30_000, 99_000);
+        s.ran(5, 95_000, 120_000);
+        assert_eq!((s.sums.aged, s.sums.age), (3, 40_000 + 40_000 + 35_000));
     }
 
     #[test]
