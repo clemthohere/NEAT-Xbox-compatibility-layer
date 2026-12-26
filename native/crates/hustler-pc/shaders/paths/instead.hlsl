@@ -454,7 +454,7 @@ void fogLight(uint3 id : SV_DispatchThreadID)
     float2 u = float2(seed & 65535u, seed >> 16) / 65536.0;
     int2 column = clamp(int2(floor(uv * float2(deep.xy) - 0.5 + u)), 0, int2(deep.xy) - 1);
     int2 cell = clamp(int2(floor(uv * float2(FOG_X, FOG_Y) - 0.5 + u.yx)), 0, int2(FOG_X, FOG_Y) - 1);
-    float3 sum = 0, part = 0, before = 1.0;
+    float3 sum = 0, part = 0, before = 1.0, light = 0;
     [loop] for (uint k = 0u; k <= FOG_Z; k++)
     {
         // The first step is all the air before the first cell.
@@ -464,8 +464,10 @@ void fogLight(uint3 id : SV_DispatchThreadID)
         float3 t = lerp(letThrough.Load(int4(column, clamp(s, 0, int(deep.z) - 1), 0)).rgb, letThrough.Load(int4(column, clamp(s + 1, 0, int(deep.z) - 1), 0)).rgb, w - floor(w));
         if (!all(isfinite(t))) break;
         t = min(t, before);
-        float4 light = unpackHalf4(world.Load2(fogCell(uint3(cell, k > 0u ? k - 1u : 0u), side)));
-        float3 add = all(isfinite(light)) ? light.rgb * (before - t) : 0.0;
+        // (a cell that nothing is known of is as light as the one before it)
+        float4 its = unpackHalf4(world.Load2(fogCell(uint3(cell, k > 0u ? k - 1u : 0u), side)));
+        if (its.w > 0.0 && all(isfinite(its))) light = its.rgb;
+        float3 add = light * (before - t);
         sum += add;
         if (split && z <= close) part += add;
         before = t;

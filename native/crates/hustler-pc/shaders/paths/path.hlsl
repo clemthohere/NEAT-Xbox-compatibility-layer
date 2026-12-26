@@ -1075,12 +1075,38 @@ void fog(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     gSeed = hash32(id.x + (id.y << 8) + (id.z << 16) + 0x6f670000u) ^ hash32(gTick >> 10u);
     gDimension = 0u;
     float2 u = rnd2(), way = rnd2();
-    uint2 pixel = min(uint2((float2(id.xy) + u) / grid * float2(gFull)), gFull - 1u);
-    float near = fogDepth(float(id.z)), z = fogDepth(float(id.z) + rnd()), ground = depthAt(int2(pixel));
+    uint2 pixel = 0u;
+    float near = fogDepth(float(id.z)), z = fogDepth(float(id.z) + rnd()), ground = 0.0;
+    bool seen = false;
+    // Whether anything of the cell is seen, by one of five pixels in it.
+    [loop] for (uint j = 0u; j < 5u && !seen; j++)
+    {
+        pixel = min(uint2((float2(id.xy) + frac(u + float(j) * float2(0.7548777, 0.5698403))) / grid * float2(gFull)), gFull - 1u);
+        ground = depthAt(int2(pixel));
+        seen = ground <= 0.0 || near < 1.25 * ground;
+    }
     float4 now = past;
-    // Well behind what is seen no light is asked for. Each cell has its turn
-    // every other frame, unless it is new.
-    if ((ground <= 0.0 || near < 1.25 * ground) && (past.w < 2.0 || ((id.x ^ id.y ^ id.z ^ gTick) & 1u)))
+    if (!seen)
+    {
+        // Well behind what is seen no light is asked for, and what was known there is soon
+        // forgotten: kept, the day's light stood as a glow around whoever hid it, all night.
+        // The pixels beside take a part of such a cell: it gets the light of the cells around.
+        now.w *= 0.8;
+        if (now.w < 1.0)
+        {
+            float4 around = 0.0;
+            [loop] for (uint m = 0u; m < 9u && old.exposure > 0.0; m++)
+            {
+                int2 q = int2(id.xy) + int2(m % 3u, m / 3u) - 1;
+                if (m == 4u || any(q < 0) || any(q >= int2(FOG_X, FOG_Y))) continue;
+                float4 v = unpackHalf4(world.Load2(fogCell(uint3(q, id.z), side ^ 1u)));
+                if (v.w >= 1.0 && all(isfinite(v))) around += float4(v.rgb, 1.0);
+            }
+            now = around.w > 0.0 ? float4(around.rgb / around.w * (gCam.exposure / old.exposure), 0.5) : 0.0;
+        }
+    }
+    // Each other cell has its turn every other frame, unless it is new.
+    else if (past.w < 2.0 || ((id.x ^ id.y ^ id.z ^ gTick) & 1u))
     {
         if (ground > 0.0) z = min(z, 0.97 * ground);
         float up = 1.0 - 2.0 * way.x, r = sqrt(max(1.0 - up * up, 0.0)), phi = 6.28318530718 * way.y, first;
