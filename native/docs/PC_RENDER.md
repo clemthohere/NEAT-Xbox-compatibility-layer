@@ -82,9 +82,11 @@ engine's settings end at 60 a second: what is as short as that is as short as th
 `reflex.rs`, `tickpace.rs`, `queued.rs`. With the `reflex` setting on, each game tick waits before it reads the pads, for as long as the frame loses
 nothing by it. How long that is, the engine and the card say:
 
-* **The threads.** The update thread's tick ends where it needs the render thread (`sync_render`), and has it as the frame heaps turn; the render
-  thread's frame ends in `await_update`. The heaps turn as soon as the render thread has begun the frame before, so a tick can be over nearly a whole
-  frame before the render thread takes it. By that time, less what the render thread stood for the tick, it could have begun later.
+* **The threads.** The update thread's tick ends in `sync_render`: its first step lets the render thread into the frame, then it waits until that one
+  is through with the frame before, and the frame heaps turn. The render thread's frame ends in `await_update`, where it waits to be let in. So the
+  render thread takes the tick that came to `sync_render` last, whether the heaps have turned by then or not. By the time that tick lay there, less
+  what the render thread stood for it, it could have begun later. (Once it was put down to the tick whose heaps had turned, often the one
+  before: ticks were let go a frame too late, by turns, and in heavy streets one frame in five took twice as long.)
 * **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
   through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still. Lists on a
   queue beside the graphics queue are followed too (`queued::sent_beside`): the frame is over with the last of them, and while the graphics queue waits
