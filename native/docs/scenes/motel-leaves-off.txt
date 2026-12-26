@@ -1,0 +1,10 @@
+# Run 2 of motel-leaves.txt: its first part alone, with LARP_PC_RENDER_MICROMAPS=0.
+go motel -5362.524 3485.619 66.743 -
+clock 17:00
+weather sunny
+empty on
+player hide
+freeze on
+ready 60
+wait 35
+shot asis
