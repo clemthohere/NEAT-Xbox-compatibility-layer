@@ -343,6 +343,12 @@ threads had though nobody had given it back.) It is for the mistakes that need t
 When the program crashes, the report shows the words the registers point at (addresses in the program by their place, which names an object's class),
 and with this trap whose the memory is.
 
+## Who has our own memory
+
+`LARP_PC_OWN_HEAP=1` (`system/own_heap.rs`) has our library's allocator write down every block from 4 KiB on with who took it, and count the smaller ones by
+size. Once a minute the log then has the lines `our own heap:`: how much is out, how much the heap has from Windows for that (what lies between the two is
+memory given back and not returned), and the 24 who have most, with the most each had. It costs some speed: not for runs whose frames are counted.
+
 ## What the launcher reads
 
 When a session has ended, the player's launcher goes through its log and shows which version ran, as which console, how fast it was, where it was held up

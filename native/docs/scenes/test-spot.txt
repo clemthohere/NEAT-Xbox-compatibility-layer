@@ -8,7 +8,7 @@
 #                               pictures from a camera of the scene's own there (degrees; heading 0 is north, 90 west; field of view 50)
 #                               until the next `go` or `camera off`: the same view in every run, for comparing two builds
 #   clock H:MM                  the world clock
-#   weather NAME                a weather by the title's name, like am_sunny
+#   weather NAME                a weather by the title's name, like sunny (not am_sunny)
 #   wait SECONDS                nothing for that long
 #   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
 #   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
@@ -35,7 +35,7 @@
 # only the `go` line, or with LARP_SCENE_END=stay after the route) and replace the three numbers.
 go testspot -652.87 -182.82 2.39 -
 clock 12:00
-weather am_sunny
+weather sunny
 empty on
 player hide
 freeze on

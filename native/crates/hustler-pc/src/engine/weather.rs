@@ -40,6 +40,13 @@ struct At {
 
 static AT: OnceLock<At> = OnceLock::new();
 
+/// A scene has set the weather: nobody forgot it, and it stays.
+static OF_A_SCENE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn keep_for_a_scene(on: bool) {
+    OF_A_SCENE.store(on, Ordering::Relaxed);
+}
+
 pub(super) fn installed() -> bool {
     AT.get().is_some()
 }
@@ -1165,7 +1172,7 @@ extern "system" fn hook_update_dynamic() {
             let has_lock = force_type >= 0 || frozen != 0;
             let in_freeroam =
                 on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
-            if has_lock && in_freeroam {
+            if has_lock && in_freeroam && !OF_A_SCENE.load(Ordering::Relaxed) {
                 if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
                     wd.tracked_lock_type = force_type;
                     wd.tracked_frozen = frozen;

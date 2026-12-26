@@ -366,6 +366,7 @@ impl Scene {
         let end = held.map_or_else(|why| Some(End::Lost(why)), |()| self.step(frame, world));
         if end.is_some() {
             self.hold.release(world);
+            crate::engine::weather::keep_for_a_scene(false);
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
             self.doing = Doing::Done;
@@ -435,6 +436,7 @@ impl Scene {
                             tracing::info!("scene: clock set to {h:02}:{m:02}, reads {nh:02}:{nm:02}, {}", stamp(frame));
                         }
                         Step::Weather(name) => {
+                            crate::engine::weather::keep_for_a_scene(true);
                             world.set_weather(joaat(&name));
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
                         }
