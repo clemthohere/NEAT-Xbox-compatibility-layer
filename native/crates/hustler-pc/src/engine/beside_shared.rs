@@ -13,7 +13,7 @@
 //! beside the drawing is answered ([`asks`]), or, where a pass knows that without asking, when it begins ([`LAST_PLACES`]).
 //!
 //! The first job of a frame that is not done must never wait for later ones, for those may wait for it ([`super::order`]). So the contexts go out in the
-//! order in which the jobs were taken ([`Pool::lines_up`]), and a job is taken ahead of its turn only if that leaves one ([`allows`]).
+//! order in which the jobs were taken ([`Pool::lines_up`]), and whoever has one out of that order leaves the last for those in it ([`Pool::spares`]).
 //!
 //! `LARP_PC_BESIDE_SHARED=1` turns it on. It is of use with more than five recording threads only; with five every thread has its own.
 use std::cell::Cell;
@@ -72,9 +72,13 @@ const LAST_PLACES: [(usize, &[u8], Begins); 3] = [
     (0x4E6_B090, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], helper_of),
 ];
 
-/// How many compute contexts there is room for beside the render thread's context and those of `threads` recording threads.
+/// How many compute contexts there is room for beside the render thread's context and those of `threads` recording threads. (A single one cannot be
+/// shared: it would always be the last.)
 fn contexts_for(threads: usize) -> usize {
-    PLACES.saturating_sub(1 + threads).min(threads)
+    match PLACES.saturating_sub(1 + threads).min(threads) {
+        1 => 0,
+        n => n,
+    }
 }
 
 /// What is known of a kind of job.
@@ -165,13 +169,30 @@ impl Pool {
     }
 
     /// A job that needs a context was taken: its number in the line. (Whoever takes one has the ring of the jobs locked, so the numbers go up with them.)
-    fn lines_up(&self) -> u64 {
-        self.left.fetch_sub(1, Relaxed);
-        self.lined.fetch_add(1, Relaxed)
+    /// None if it is taken ahead of its turn and no context can be spared for that.
+    fn lines_up(&self, ahead: bool) -> Option<u64> {
+        if !ahead {
+            self.left.fetch_sub(1, Relaxed);
+        } else if !self.spares() {
+            return None;
+        }
+        Some(self.lined.fetch_add(1, Relaxed))
     }
 
-    /// The context for a job that lined up.
-    fn wait(&self, number: u64) -> usize {
+    /// Puts one aside for a job out of the order, unless it is the last: an earlier job may need that, and this one may have to wait for the earlier.
+    fn spares(&self) -> bool {
+        let mut left = self.left.load(Relaxed);
+        while left > 1 {
+            match self.left.compare_exchange_weak(left, left - 1, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
+    /// The context for a job that lined up, and how long that took (microseconds).
+    fn wait(&self, number: u64) -> (usize, u32) {
         let began = Instant::now();
         let mut free = self.free();
         let context = loop {
@@ -189,30 +210,19 @@ impl Pool {
         if more {
             self.came.notify_all();
         }
-        self.stood(began);
-        context
+        (context, self.stood(began))
     }
 
-    /// One for a job that did not line up. It leaves the last one there is: an earlier job may be in the line, and this one may have to wait for that.
+    /// One for a job that did not line up.
     fn at_once(&self, patience: Duration) -> Option<usize> {
         let began = Instant::now();
-        let last = usize::from(self.made.load(Relaxed) > 1);
-        let (mut free, _) = self
-            .came
-            .wait_timeout_while(self.free(), patience, |f| f.contexts.len() <= last)
-            .unwrap_or_else(PoisonError::into_inner);
-        let context = if free.contexts.len() > last { free.contexts.pop() } else { None };
+        let (mut free, gone) = self.came.wait_timeout_while(self.free(), patience, |_| !self.spares()).unwrap_or_else(PoisonError::into_inner);
+        // (One that was put aside is there: `left` goes up after a context came back.)
+        let context = if gone.timed_out() { None } else { free.contexts.pop() };
         drop(free);
         self.stood(began);
-        match context {
-            Some(_) => {
-                self.left.fetch_sub(1, Relaxed);
-                self.late.fetch_add(1, Relaxed);
-            }
-            None => {
-                self.refused.fetch_add(1, Relaxed);
-            }
-        }
+        let which = if context.is_some() { &self.late } else { &self.refused };
+        which.fetch_add(1, Relaxed);
         context
     }
 
@@ -222,10 +232,11 @@ impl Pool {
         self.came.notify_all();
     }
 
-    fn stood(&self, since: Instant) {
+    fn stood(&self, since: Instant) -> u32 {
         let us = since.elapsed().as_micros() as u64;
         self.waited.fetch_add(us, Relaxed);
         self.longest.fetch_max(us, Relaxed);
+        us.min(u32::MAX.into()) as u32
     }
 
     fn line(&self, name: impl Fn(usize) -> String) -> Option<String> {
@@ -278,6 +289,8 @@ struct Job {
     /// It asked for one. And there was none to be had.
     asked: bool,
     refused: bool,
+    /// How long it waited for its context before it began, in microseconds.
+    stood: u32,
 }
 
 thread_local! {
@@ -295,19 +308,25 @@ fn function(rva: usize) -> usize {
     base() + rva
 }
 
-/// Whether a job of this kind may be taken ahead of its turn: if it needs a context, there has to be one left for a job that keeps the order.
-pub(super) fn allows(kind: usize) -> bool {
-    !POOL.needs(kind) || POOL.left.load(Relaxed) >= 2
-}
-
 /// Whether a job of this kind would have to wait for a context now.
 pub(super) fn waits(kind: usize) -> bool {
     POOL.needs(kind) && POOL.left.load(Relaxed) <= 0
 }
 
-/// The calling thread, which has the ring locked, takes a job of this kind out of it.
-pub(super) fn taken(kind: usize) {
-    NUMBER.set(Some(POOL.needs(kind).then(|| POOL.lines_up())));
+/// The calling thread, which has the ring locked, takes a job of this kind out of it, ahead of its turn or not. Whether it may: not ahead if there is no
+/// context to spare for it.
+pub(super) fn takes(kind: usize, ahead: bool) -> bool {
+    let number = POOL.needs(kind).then(|| POOL.lines_up(ahead));
+    if number == Some(None) {
+        return false;
+    }
+    NUMBER.set(Some(number.flatten()));
+    true
+}
+
+/// How long the calling thread's job waited for a context before it began, in microseconds.
+pub(super) fn stood() -> u32 {
+    JOB.get().map_or(0, |j| j.stood)
 }
 
 /// How the contexts were used since the last time, for the log.
@@ -347,9 +366,9 @@ extern "system" fn records(job: usize, graphics: usize, own: usize) {
     }
     // SAFETY: a job of the engine's, which has its kind's number there.
     let kind = unsafe { get::<u32>(job + KIND_AT) } as usize;
-    let number = NUMBER.take().unwrap_or_else(|| POOL.needs(kind).then(|| POOL.lines_up()));
-    let context = number.map_or(0, |n| POOL.wait(n));
-    JOB.set(Some(Job { at: job, kind, context, late: false, ended: false, asked: false, refused: false }));
+    let number = NUMBER.take().unwrap_or_else(|| POOL.needs(kind).then(|| POOL.lines_up(false)).flatten());
+    let (context, stood) = number.map_or((0, 0), |n| POOL.wait(n));
+    JOB.set(Some(Job { at: job, kind, context, late: false, ended: false, asked: false, refused: false, stood }));
     engines(context);
     ends();
     let Some(done) = JOB.take() else { return };
@@ -490,6 +509,7 @@ mod tests {
     #[test]
     fn every_context_has_a_place() {
         assert_eq!([5, 6, 7, 8, 11, 12].map(contexts_for), [5, 5, 4, 3, 0, 0]);
+        assert_eq!([9, 10].map(contexts_for), [2, 0]);
         assert!((5..12).all(|threads| 1 + threads + contexts_for(threads) <= PLACES));
     }
 
@@ -516,7 +536,7 @@ mod tests {
         pool.has(0x100);
         pool.has(0x200);
         assert!(pool.needs(1));
-        let numbers: Vec<_> = (0..3).map(|_| pool.lines_up()).collect();
+        let numbers: Vec<_> = (0..3).map(|_| pool.lines_up(false).unwrap()).collect();
         assert_eq!(pool.left.load(Relaxed), -1);
         let got = Mutex::new(Vec::new());
         std::thread::scope(|s| {
@@ -524,7 +544,7 @@ mod tests {
             for &n in numbers.iter().rev() {
                 let (pool, got) = (&pool, &got);
                 s.spawn(move || {
-                    let context = pool.wait(n);
+                    let (context, _) = pool.wait(n);
                     got.lock().unwrap().push(n);
                     std::thread::sleep(Duration::from_millis(5));
                     pool.gives_back(context);
@@ -539,21 +559,22 @@ mod tests {
     }
 
     #[test]
-    fn who_did_not_line_up_does_not_wait_for_ever() {
+    fn the_last_one_is_for_the_order() {
         let pool = Pool::new();
         pool.has(0x100);
-        assert_eq!(pool.at_once(Duration::ZERO), Some(0x100));
-        assert_eq!(pool.at_once(Duration::from_millis(1)), None);
-        pool.gives_back(0x100);
-        assert_eq!((pool.left.load(Relaxed), pool.refused.load(Relaxed)), (1, 1));
-        let number = pool.lines_up();
-        assert_eq!(pool.wait(number), 0x100);
-        pool.gives_back(0x100);
-        // Of two the last one stays, for one that lines up.
+        assert_eq!((pool.at_once(Duration::from_millis(1)), pool.lines_up(true)), (None, None));
         pool.has(0x200);
-        assert!(pool.at_once(Duration::ZERO).is_some());
-        assert_eq!(pool.at_once(Duration::from_millis(1)), None);
-        let number = pool.lines_up();
-        assert_ne!(pool.wait(number), 0);
+        pool.has(0x300);
+        // One late and one ahead of its turn, and that is all; whoever lines up in the order has the last.
+        let late = pool.at_once(Duration::ZERO).unwrap();
+        let ahead = pool.lines_up(true).unwrap();
+        assert_eq!((pool.at_once(Duration::from_millis(1)), pool.lines_up(true)), (None, None));
+        let in_order = pool.lines_up(false).unwrap();
+        let mut all = [late, pool.wait(ahead).0, pool.wait(in_order).0];
+        all.sort();
+        assert_eq!(all, [0x100, 0x200, 0x300]);
+        assert_eq!((pool.left.load(Relaxed), pool.late.load(Relaxed), pool.refused.load(Relaxed)), (0, 1, 2));
+        all.iter().for_each(|&context| pool.gives_back(context));
+        assert_eq!(pool.left.load(Relaxed), 3);
     }
 }

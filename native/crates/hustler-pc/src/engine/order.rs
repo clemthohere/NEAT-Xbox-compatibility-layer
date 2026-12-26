@@ -269,25 +269,24 @@ impl State {
                 return None;
             }
             let threads = (self.threads as *const u32).read_volatile();
-            let mut chosen = 0;
+            let ahead = |k: &usize| beside_shared::takes(kind(job(*k)), true);
+            let mut chosen = None;
             if self.on && self.ahead.load(Relaxed) < threads / 2 {
-                chosen = choice(&waits[..n], threads);
-                if chosen > 0 && !beside_shared::allows(kind(job(chosen))) {
-                    chosen = 0;
-                }
+                chosen = Some(choice(&waits[..n], threads)).filter(|&k| k > 0).filter(ahead);
                 // (A thread that had to stand for a context takes the next one that needs none.)
-                if chosen == 0 && beside_shared::waits(kind(job(0))) {
-                    chosen = (1..n).find(|&k| waits[k].ready && !beside_shared::waits(kind(job(k)))).unwrap_or(0);
+                if chosen.is_none() && beside_shared::waits(kind(job(0))) {
+                    chosen = (1..n).filter(|&k| waits[k].ready).find(ahead);
                 }
             }
-            if chosen > 0 {
-                put_first(slots, r.len, read, chosen);
+            if let Some(k) = chosen {
+                put_first(slots, r.len, read, k);
                 self.ahead.fetch_add(1, Relaxed);
+            } else {
+                beside_shared::takes(kind(job(0)), false);
             }
             let kind = kind(job(0));
-            beside_shared::taken(kind);
             self.kinds.get(kind)?.taken.store(now, Relaxed);
-            Some(Took { kind, ahead: chosen > 0 })
+            Some(Took { kind, ahead: chosen.is_some() })
         }
     }
 
@@ -295,7 +294,9 @@ impl State {
     fn record<T>(&self, took: Took, f: impl FnOnce() -> T) -> T {
         let kind = &self.kinds[took.kind];
         let began = self.now();
-        kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
+        // (What it waited for a context says nothing about when it can begin.)
+        let taken = kind.taken.load(Relaxed) + beside_shared::stood();
+        kind.ready.store(ready_at(kind.ready.load(Relaxed), taken, began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
         let own = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { None };
         TAKES.set(kind.takes.load(Relaxed));
