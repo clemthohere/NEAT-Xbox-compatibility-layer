@@ -419,7 +419,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   | started again without the driver's own file (`NVIDIA\DXCache`) | 0.9 s | 1.4 s |
   | started again without Windows' folder | 27.3 s | 158 s |
   | started again without blobs | 118.5 s | 1.3 s |
-* **`ahead.rs`: what was drawn with** is written down in `drawn.bin` when a draw first wants it, and every two minutes which of them were drawn with
+* **`ahead.rs`: what was drawn with** is written down in `drawn.bin` when a draw first wants it, and every half minute which of them were drawn with
   since. The next start makes them, three quarters of what may stay (below), behind what draws wait for: what was drawn with last first, because that is
   where the player goes on.
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
