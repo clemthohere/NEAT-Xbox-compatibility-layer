@@ -209,11 +209,14 @@ impl Own {
 }
 
 fn state(device: &ID3D12Device, root: &ID3D12RootSignature, program: Program, size: Size) -> Result<ID3D12PipelineState, String> {
+    /// `D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS`: the structures may have opacity micromaps.
+    const MICROMAPS: D3D12_PIPELINE_STATE_FLAGS = D3D12_PIPELINE_STATE_FLAGS(0x80);
     let code = program.code(size);
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: the same pointer without another count of it, for the time of the call.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+        Flags: if program.kit().is_none() { MICROMAPS } else { D3D12_PIPELINE_STATE_FLAG_NONE },
         ..Default::default()
     };
     // SAFETY: a description on our stack; the code is the program's own.

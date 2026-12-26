@@ -55,7 +55,10 @@ impl Recorder {
                 Role::LampShadows => _ = self.beside_theirs(list, pipe, &world, own, &[(NightInputs, ONCE)]),
                 Role::SunFirst if paths::running() => self.done.sunlit = self.beside_theirs(list, pipe, &world, own, &[(SunInputs, ONCE)]),
                 Role::GatherA | Role::GatherB if !std::mem::replace(&mut self.done.gathered, true) => {
-                    let Some(scenes) = self.scenes() else { return };
+                    let Some(scenes) = self.scenes() else {
+                        paths::rests();
+                        return;
+                    };
                     if !paths::begins() {
                         return;
                     }
@@ -67,6 +70,8 @@ impl Recorder {
                     };
                     if self.beside_theirs(list, pipe, &world, own, &steps) {
                         self.traced(list, &world, own, &scenes, picture, Frame::Light);
+                    } else {
+                        paths::rests();
                     }
                 }
                 Role::Glass if paths::running() => {
