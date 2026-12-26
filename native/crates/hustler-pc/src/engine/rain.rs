@@ -12,7 +12,8 @@
 //! of rain and thunderstorm cover six tenths of the sky, and through the gaps
 //! the full sun shone on the wet street, with sharp shadows. So these types
 //! get a copy of the data with the clouds of the type that closes the sky best,
-//! and where even those are thin or have a gap, more clouds are laid over it.
+//! and where even those are thin or have a gap, there is more of them. The drops
+//! are larger, or hardly one would be seen.
 //!
 //! F10 publishes a choice. Only the weather thread touches title memory.
 
@@ -209,21 +210,56 @@ const CLOUD_GROUP: usize = 0x0AB4_95F0;
 /// density in the middle of the world and nothing 20 km from there. With less
 /// than no density it lays them on.
 const TAKES_AWAY: f32 = 3.0;
-/// Twice what closes the middle: closed to 10 km from there.
-const LAYS_ON: f32 = -0.02;
-/// How far the sky is closed: 1 in rain, less while the weather changes (the
-/// bits of a float).
-static CLOSED: AtomicU32 = AtomicU32::new(0);
+/// Three tenths of a cover in the middle, for the gaps. Enough to close the sky
+/// by itself (-0.02) made it an even grey.
+const LAYS_ON: f32 = -0.003;
+/// The engine's numbers for the two kinds of rain clouds that say how much of
+/// them there is where the cover is thin (-0.5 and -0.3), and what they are in
+/// rain: thin clouds are closed ones then, and keep their shapes. Unlike the
+/// timecycle's nobody writes them anew.
+const THIN: [(usize, f32); 2] = [(0x0849_AE10, -0.1), (0x0849_AEC0, 0.1)];
+/// How many times as wide and long as its kind has it a drop is that falls.
+const DROP: usize = 0x0AB4_A02C;
+/// The least of both in rain, and as much more as the rain is heavy. The engine's drops
+/// are 3 to 4 mm wide, less than a pixel from 4 m on, and nothing that makes a
+/// larger picture of a smaller one keeps those. It has no more drops in a
+/// downpour than in a shower, either: there are never more than 16384.
+const LARGER: [f32; 2] = [1.3, 0.8];
 
+/// How far the sky is closed, 1 in rain, less while the weather changes; and how
+/// heavy the rain is (the bits of floats).
+static CLOSED: AtomicU32 = AtomicU32::new(0);
+static HEAVY: AtomicU32 = AtomicU32::new(0);
+/// What the engine has for [`THIN`], while it rains.
+static OWN: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+
+/// What the rain does to the sky and the drops of a frame.
+///
 /// # Safety
 /// The program is mapped at `base`, and its timecycle's numbers belong to the
 /// calling thread.
-pub(super) unsafe fn close_the_sky(base: usize) {
-    let closed = f32::from_bits(CLOSED.load(Ordering::Relaxed));
-    let group = (base + CLOUD_GROUP) as *mut [f32; 2];
-    // SAFETY: by contract. A weather that has a group there keeps it.
+pub(super) unsafe fn rains(base: usize) {
+    let [closed, heavy] = [&CLOSED, &HEAVY].map(|n| f32::from_bits(n.load(Ordering::Relaxed)));
+    let thin = THIN.map(|(at, _)| (base + at) as *mut f32);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: by contract. The clouds' numbers are each written at once, for the
+    // thread that copies them for the card.
     unsafe {
-        if closed > 0.0 && group.read_volatile()[0] < 0.0 {
+        if closed <= 0.0 {
+            if let Some(own) = own.take() {
+                (0..2).for_each(|i| thin[i].write_volatile(own[i]));
+            }
+            return;
+        }
+        let own = own.get_or_insert_with(|| thin.map(|n| n.read_volatile()));
+        for i in 0..2 {
+            thin[i].write_volatile(own[i] + (THIN[i].1 - own[i]).max(0.0) * closed);
+            let size = ((base + DROP) as *mut f32).add(i);
+            size.write_volatile(size.read_volatile().max(1.0 + (LARGER[i] + heavy - 1.0) * closed));
+        }
+        // A weather that has a group of clouds there keeps it.
+        let group = (base + CLOUD_GROUP) as *mut [f32; 2];
+        if group.read_volatile()[0] < 0.0 {
             group.write_volatile([TAKES_AWAY, LAYS_ON * closed]);
         }
     }
@@ -1056,6 +1092,7 @@ pub(crate) unsafe fn tick() {
     if !enabled {
         super::wet_ground::share([0.0; 2]);
     } else if let Some(how) = state.how {
+        HEAVY.store(how.heavy.to_bits(), Ordering::Relaxed);
         super::wet_ground::share(how.ground);
         if super::weather::of_a_scene() {
             // SAFETY: as above.
@@ -1213,7 +1250,7 @@ pub(super) fn install(base: usize, weather_hooked: bool) {
     }
     // SAFETY: as above.
     if let Err(e) = unsafe { super::wet_ground::install(base) } {
-        tracing::warn!("{e}: the ground can turn dry where a setting changes");
+        tracing::warn!("{e}: the ground can turn dry where a setting changes, or the puddles come late");
     }
     tracing::info!(enabled = asked().unwrap_or(default_on), "the engine: its rain is watched over");
 }
@@ -1762,21 +1799,29 @@ mod tests {
             state.update(Some(types), Some(blend), &world.fx);
             assert_eq!(state.closed, closed, "{blend:?}");
         }
-        // The group is taken only where the timecycle has none, and not at all without rain.
-        let mut group = [-1.0f32, 1.0];
-        let base = (group.as_mut_ptr() as usize).wrapping_sub(CLOUD_GROUP);
-        // SAFETY: the two numbers above stand in for the program's.
-        let frame = |closed: f32, index: f32| unsafe {
-            let at = (base.wrapping_add(CLOUD_GROUP)) as *mut [f32; 2];
-            at.write([index, 1.0]);
+    }
+
+    #[test]
+    fn a_frame_gets_the_sky_and_the_drops_of_the_rain_and_then_its_own() {
+        let first = THIN[0].0;
+        let mut numbers = vec![0f32; (DROP + 8 - first) / 4];
+        let base = (numbers.as_mut_ptr() as usize).wrapping_sub(first);
+        let places = [THIN[0].0, THIN[1].0, CLOUD_GROUP, CLOUD_GROUP + 4, DROP, DROP + 4].map(|rva| (rva - first) / 4);
+        (numbers[places[0]], numbers[places[1]]) = (-0.5, -0.3);
+        // The timecycle works its own out every frame, the other two stay.
+        let mut frame = |closed: f32, group: f32| {
+            places[2..].iter().zip([group, 1.0, 1.0, 1.0]).for_each(|(at, own)| numbers[*at] = own);
             CLOSED.store(closed.to_bits(), Ordering::Relaxed);
-            close_the_sky(base);
-            at.read()
+            HEAVY.store(0.5f32.to_bits(), Ordering::Relaxed);
+            // SAFETY: the numbers above stand in for the program's.
+            unsafe { rains(base) };
+            places.map(|at| numbers[at])
         };
-        assert_eq!(frame(0.0, -1.0), [-1.0, 1.0]);
-        assert_eq!(frame(0.5, -1.0), [TAKES_AWAY, LAYS_ON / 2.0]);
-        assert_eq!(frame(1.0, 2.0), [2.0, 1.0]);
-        frame(0.0, -1.0);
+        let near = |is: [f32; 6], wanted: [f32; 6]| assert!(is.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6), "{is:?}, not {wanted:?}");
+        near(frame(0.0, -1.0), [-0.5, -0.3, -1.0, 1.0, 1.0, 1.0]);
+        near(frame(0.5, -1.0), [-0.3, -0.1, TAKES_AWAY, LAYS_ON / 2.0, 1.4, 1.15]);
+        near(frame(1.0, 2.0), [-0.1, 0.1, 2.0, 1.0, 1.8, 1.3]);
+        near(frame(0.0, -1.0), [-0.5, -0.3, -1.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]
