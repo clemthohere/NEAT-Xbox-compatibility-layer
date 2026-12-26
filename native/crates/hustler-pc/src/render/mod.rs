@@ -71,6 +71,7 @@ pub(crate) mod mapper;
 mod met;
 mod micromaps;
 mod micromaps_bake;
+mod mirror_leaves;
 pub(crate) mod ngx;
 mod objects;
 mod on256;

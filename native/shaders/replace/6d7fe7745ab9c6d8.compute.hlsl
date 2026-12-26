@@ -202,6 +202,8 @@ ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescripto
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
+#include "mirror_leaves.hlsli"
+
 cbuffer _65_67 : register(b0, space0)
 {
     float4 _67_m0[5] : packoffset(c0);
@@ -482,9 +484,11 @@ void comp_main()
                 float _827 = _623 * _825;
                 float _829 = _826 * clamp(_827, 0.0f, 1.0f);
                 float _830 = _829 + _824;
-                uint _832 = uint(ceil(_830));
+                // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
+                mirror_leaves_ray(_67_m0[0u].xy, _191, _623);
+                uint _832 = mirror_leaves_holes(uint(ceil(_830)));
                 uint _857;
-                if ((1u == (1u & (_266 >> 27u))) ? (!(0u != _832)) : true)
+                if (!mirror_leaves_on && ((1u == (1u & (_266 >> 27u))) ? (!(0u != _832)) : true))
                 {
                     _857 = 0u;
                 }
@@ -5670,7 +5674,7 @@ void comp_main()
                                                                     float _3776 = _3692 + _3692;
                                                                     float _3779 = (-1.0f) + log2(min(_3766, _3768));
                                                                     float _3780 = (-5.0f) + _3779;
-                                                                    float _3783 = 7.0f + log2(_3776);
+                                                                    float _3783 = 7.0f + log2(mirror_leaves_width(_2988, _3776));
                                                                     float _3789 = max(0.0f, _3780);
                                                                     float _3794 = max(0.0f, _3783);
                                                                     float4 _3809 = heap_tex2d(NonUniformResourceIndex((min((_3694 >> 5u), 606782u)))).SampleLevel(_70, float2(_3688, _3690), min(_3794, _3789));
@@ -7351,7 +7355,7 @@ void comp_main()
                                                                         float _8069 = _7988 + _7988;
                                                                         float _8072 = (-1.0f) + log2(min(_8061, _8059));
                                                                         float _8073 = (-5.0f) + _8072;
-                                                                        float _8075 = 7.0f + log2(_8069);
+                                                                        float _8075 = 7.0f + log2(mirror_leaves_width(_7292, _8069));
                                                                         float _8080 = max(0.0f, _8073);
                                                                         float _8085 = max(0.0f, _8075);
                                                                         float4 _8099 = heap_tex2d(NonUniformResourceIndex((min((_7989 >> 5u), 606782u)))).SampleLevel(_70, float2(_7983, _7986), min(_8085, _8080));
@@ -8129,7 +8133,7 @@ void comp_main()
                                                                                     float _11100 = _11018 + _11018;
                                                                                     float _11103 = (-1.0f) + log2(min(_11092, _11090));
                                                                                     float _11104 = (-5.0f) + _11103;
-                                                                                    float _11106 = 7.0f + log2(_11100);
+                                                                                    float _11106 = 7.0f + log2(mirror_leaves_width(_10327, _11100));
                                                                                     float _11111 = max(0.0f, _11104);
                                                                                     float _11116 = max(0.0f, _11106);
                                                                                     float4 _11130 = heap_tex2d(NonUniformResourceIndex((min((_11020 >> 5u), 606782u)))).SampleLevel(_70, float2(_11014, _11016), min(_11116, _11111));

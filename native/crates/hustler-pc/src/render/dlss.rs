@@ -1064,6 +1064,7 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     };
     let was_active = active();
     super::paths::upscaled(render, upscale);
+    super::mirror_leaves::finished(upscale[1], ask.fov);
     RR_WATCHING.store(rr_wanted() && was_active && !RR_BROKEN.load(Relaxed), Relaxed);
     // (Reflections traced at the drawn size while the raw route is on, the engine's own sizes otherwise:
     // asked for afresh here, as the old PC renderer asks at its frame reset.)
