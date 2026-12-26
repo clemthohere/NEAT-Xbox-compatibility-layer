@@ -20,6 +20,7 @@ pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+pub(crate) mod ray_scene;
 mod record_room;
 mod record_sets;
 pub(crate) mod reflections;
@@ -104,6 +105,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         reflections::install(base)?;
         jobs::install(base)?;
         order::install(base, hooks)?;
+        ray_scene::install(base)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
