@@ -14,6 +14,11 @@
 //!    the place of the first, as long as the instance's records are those it was made by.
 //!
 //! So nothing waits for a micromap, and the engine never sees one. Whatever does not fit goes the old way: rays hit the same either way.
+//!
+//! Leaves that move (the engine brings their structure up to date, frame after frame) keep their places in the pictures. So their micromaps
+//! stay, and only the double has to move along ([`Link`]): it is built the next time the engine moves the structure, out of the same corners. From
+//! then on it is brought up to date in the first one's place, and the card has no more to do than before. The first one stands still then, so every
+//! instance gets the double; one with other records has its micromaps switched off.
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
@@ -26,7 +31,7 @@ use windows::core::{Interface, s, w};
 use super::field::{ALIGN, FRAMES, Field};
 use super::mapper::Mapper;
 use super::micromaps_bake::{self as bake, Baked, MASK_WORDS, Mask, Material, RECORD};
-use super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, FAST_TRACE, Geometry, Inputs};
+use super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, FAST_BUILD, FAST_TRACE, Geometry, Inputs};
 use super::space::Space;
 use super::views::{Mapped, Views};
 use crate::d3d::err;
@@ -35,10 +40,13 @@ use crate::d3d::err;
 const ENTRIES: u32 = 8192;
 const ENTRY: u32 = 8;
 const SEEN: u64 = ENTRIES as u64 * 8;
-/// What there is of a structure: nothing, it waits for an instance to say its materials, its double.
+/// What there is of a structure: nothing, it waits for an instance to say its materials, its double; the double of one that moves, and the
+/// same with micromaps that are not right any more.
 const NOTHING: u32 = 0;
 const WAITS: u32 = 1;
 const DOUBLE: u32 = 2;
+const MOVES: u32 = 3;
+const MOVES_WITHOUT: u32 = 4;
 
 /// Addresses for kept geometry, and how much of it there is at the most.
 const SPAN: u64 = 1 << 30;
@@ -148,6 +156,30 @@ struct Ready {
     nothing: f64,
 }
 
+/// The double of a structure that moves.
+pub(super) struct Link {
+    /// The geometries with micromaps, and where it is said for each of them what each triangle has.
+    which: u32,
+    of_triangle: Vec<u64>,
+    to: u64,
+    array: u64,
+    flags: u32,
+    /// What its build needs to work in, and what bringing it up to date does.
+    notes: [u64; 2],
+    /// Its memory, and that of the micromaps; and what each triangle has, which lies with the kept geometry.
+    pieces: [Piece; 2],
+    lists: Piece,
+}
+
+/// What there is to do for a [`Link`] when the engine moves its structure.
+pub(super) struct Moved {
+    pub(super) link: Arc<Link>,
+    /// It is built, not brought up to date.
+    pub(super) whole: bool,
+    /// The first one is of no use any more.
+    pub(super) alone: bool,
+}
+
 /// For the thread.
 struct Work {
     entry: u32,
@@ -169,9 +201,34 @@ enum Step {
     Builds { since: u64, array: Piece, double: Piece, size: u64 },
     Shrinks { since: u64, array: Piece, double: Piece, small: Piece },
     There { array: Piece, double: Piece },
-    /// It has no holes, or none that are worth it.
-    Without,
+    /// One that moves. Its micromaps are made since that frame: its double is built the next time it moves.
+    Linked { since: u64, link: Arc<Link> },
+    /// Both move, since that frame, until no list is left that does not have the double.
+    Follows { since: u64, link: Arc<Link> },
+    /// Instances get the double, and only that moves.
+    Moves { link: Arc<Link> },
+    /// Its micromaps are not right any more, and instances have them switched off. Both move, since that frame (if it moved since), until no
+    /// list is left without the first one.
+    Leaves { since: Option<u64>, link: Arc<Link> },
+    Without(Why),
 }
+
+/// Why a structure has no micromaps.
+#[derive(Clone, Copy)]
+enum Why {
+    /// Its materials have no picture that says where holes are, or none that a micromap can say.
+    Material,
+    /// They did not say what they are for a long time.
+    Unsaid,
+    /// It has no holes, or none that are worth it.
+    Holes,
+    /// They changed too often.
+    Changes,
+    Failed,
+}
+const WHYS: usize = 5;
+/// Words of a record for people: what it is, how it is tested, its texture, how its places are moved, and the least alpha.
+const SAID: [usize; 8] = [0, 1, 13, 17, 18, 19, 20, 21];
 
 /// A structure with triangles that are not solid.
 struct Leaf {
@@ -180,6 +237,12 @@ struct Leaf {
     number: u32,
     geometries: Vec<Geometry>,
     moved: Vec<Option<[f32; 12]>>,
+    /// The engine brings it up to date: nothing of its geometry is kept. The flags it is built with.
+    moves: bool,
+    flags: u32,
+    /// An instance of it was seen; and what its materials said last: the geometry, and the words of its record that decide ([`SAID`]).
+    seen: bool,
+    said: Vec<(usize, [u32; SAID.len()])>,
     /// Its geometry: the whole piece, and in it the numbers and the corners of each.
     kept: Option<Piece>,
     places: Vec<[u64; 2]>,
@@ -269,10 +332,12 @@ struct Books {
 #[derive(Default)]
 struct Counts {
     wanted: AtomicU64,
-    no_room: AtomicU64,
-    /// Structures that are brought up to date time and again and have leaves, with their triangles: they get no double.
+    /// Those of them that move, and how often only a double was brought up to date.
     moving: AtomicU64,
-    moving_triangles: AtomicU64,
+    moved: AtomicU64,
+    /// Those that were left alone: of too many geometries (or not only of triangles), of too many triangles, of a few triangles out of a long list
+    /// of corners, and without memory.
+    left_alone: [AtomicU64; 4],
     baked: AtomicU64,
     again: AtomicU64,
     failed: AtomicU64,
@@ -335,6 +400,15 @@ pub(super) struct Double {
     pub(super) notes: [u64; 2],
     pub(super) size_back: u64,
 }
+/// Micromaps to build for a structure that moves, and the lists of what each triangle has: from where in their memory, to where, and how much.
+pub(super) struct Linking {
+    ready: Ready,
+    array: u64,
+    pub(super) notes: u64,
+    pub(super) from: u64,
+    pub(super) to: u64,
+    pub(super) bytes: u64,
+}
 
 /// What a frame's list has to do for them.
 #[derive(Default)]
@@ -342,6 +416,7 @@ pub(super) struct Todo {
     pub(super) holes: Vec<Holes>,
     pub(super) places: Vec<Places>,
     pub(super) doubles: Vec<Double>,
+    pub(super) links: Vec<Linking>,
     /// From where, to where.
     pub(super) smaller: Vec<(u64, u64)>,
     /// Where what was seen goes.
@@ -428,6 +503,35 @@ impl Ready {
             each: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: self.memory.va + self.each, StrideInBytes: 8 },
         }
     }
+
+    /// Records the build of the micromaps to `array`. (What comes behind waits for it.) `notes`: where the card may work.
+    ///
+    /// # Safety
+    /// A list that may build; memory of the size that was asked for.
+    unsafe fn build(&self, list: &ID3D12GraphicsCommandList7, array: u64, notes: u64) {
+        if self.kinds.is_empty() {
+            return;
+        }
+        let of = self.array();
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: array,
+            Inputs: array_inputs(&of),
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: notes,
+        };
+        // SAFETY: the caller's; descriptions that live for the call.
+        unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+    }
+
+    /// Where it is said what each triangle has.
+    fn lists(&self) -> Vec<u64> {
+        self.of_triangle.iter().map(|at| self.memory.va + at).collect()
+    }
+    /// The part of the memory with these lists: from where, and how much.
+    fn part(&self) -> (u64, u64) {
+        let from = self.of_triangle.first().map_or(self.memory.bytes, |&at| at);
+        (from, self.memory.bytes - from)
+    }
 }
 
 /// The API's description of a build of micromaps. (`of` has to live as long as it is used.)
@@ -443,23 +547,24 @@ fn array_inputs(of: &ArrayDesc) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
 }
 
 const FLAGS: u32 = FAST_TRACE | ALLOW_COMPACTION;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS`, for the double of a structure that moves.
+const ALLOW_WITHOUT: u32 = 0x80;
 
-/// Descriptions of geometries kept at `kept`: `moved` are the addresses of what they are moved by, `array` that of the micromaps.
-fn descriptions(geometries: &[Geometry], places: &[[u64; 2]], kept: u64, which: u32, ready: &Ready, array: u64, moved: &[u64]) -> Descriptions {
-    let mut all: Vec<_> = geometries
-        .iter()
-        .zip(places)
-        .zip(moved)
-        .map(|((g, &[numbers, corners]), &moved)| g.for_card([moved, if g.counts().0 != 0 { kept + numbers } else { 0 }, kept + corners]))
-        .collect();
+/// Geometries kept at `kept`: `moved` are the addresses of what they are moved by.
+fn of_kept(geometries: &[Geometry], places: &[[u64; 2]], kept: u64, moved: &[u64]) -> Vec<D3D12_RAYTRACING_GEOMETRY_DESC> {
+    let one = |((g, &[numbers, corners]), &moved): ((&Geometry, &[u64; 2]), &u64)| g.for_card([moved, if g.counts().0 != 0 { kept + numbers } else { 0 }, kept + corners]);
+    geometries.iter().zip(places).zip(moved).map(one).collect()
+}
+
+/// Geometries with the micromaps at `array`: those in `which`, and where it is said for each of them what each triangle has.
+fn descriptions(mut all: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>, which: u32, of_triangle: &[u64], array: u64) -> Descriptions {
     let with: Vec<usize> = (0..all.len()).filter(|i| which >> i & 1 != 0).collect();
     // SAFETY: only geometries of triangles are kept.
     let triangles: Vec<_> = with.iter().map(|&i| unsafe { all[i].Anonymous.Triangles }).collect();
-    let linkages: Vec<_> = ready
-        .of_triangle
+    let linkages: Vec<_> = of_triangle
         .iter()
-        .map(|at| Linkage {
-            of_triangle: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: ready.memory.va + at, StrideInBytes: 4 },
+        .map(|&at| Linkage {
+            of_triangle: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: at, StrideInBytes: 4 },
             format: DXGI_FORMAT_R32_UINT,
             first: 0,
             array,
@@ -473,28 +578,54 @@ fn descriptions(geometries: &[Geometry], places: &[[u64; 2]], kept: u64, which: 
     Descriptions { _triangles: triangles, _linkages: linkages, all }
 }
 
-impl Double {
-    pub(super) fn descriptions(&self, kept: u64, moved: &[u64]) -> Descriptions {
-        descriptions(&self.geometries, &self.places, kept, self.which, &self.ready, self.array, moved)
-    }
-
-    /// Records the build of its micromaps. (What comes behind waits for it.) `notes`: where the card may work.
+impl Linking {
+    /// See [`Ready::build`].
     ///
     /// # Safety
-    /// A list that may build; memory of the size that was asked for.
-    pub(super) unsafe fn build_micromaps(&self, list: &ID3D12GraphicsCommandList7, notes: u64) {
-        if self.ready.kinds.is_empty() {
-            return;
-        }
-        let of = self.ready.array();
+    /// As there.
+    pub(super) unsafe fn build(&self, list: &ID3D12GraphicsCommandList7, notes: u64) {
+        // SAFETY: the caller's.
+        unsafe { self.ready.build(list, self.array, notes) };
+    }
+
+    /// What it is built from, for as long as lists read it.
+    pub(super) fn memory(&self) -> &ID3D12Resource {
+        &self.ready.memory.resource
+    }
+}
+
+impl Link {
+    /// The flags it is built with.
+    pub(super) fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// Records that it is built (`whole`) or brought up to date, out of the geometries the first one is of. `flags`: for that; `notes`: where
+    /// the card may work.
+    ///
+    /// # Safety
+    /// As [`Ready::build`].
+    pub(super) unsafe fn build(&self, list: &ID3D12GraphicsCommandList7, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], whole: bool, flags: u32, notes: u64) {
+        let of = descriptions(geometries.to_vec(), self.which, &self.of_triangle, self.array);
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-            DestAccelerationStructureData: self.array,
-            Inputs: array_inputs(&of),
-            SourceAccelerationStructureData: 0,
+            DestAccelerationStructureData: self.to,
+            Inputs: rays::inputs(BOTTOM, flags, of.all.len() as u32, 0, &of.all),
+            SourceAccelerationStructureData: if whole { 0 } else { self.to },
             ScratchAccelerationStructureData: notes,
         };
         // SAFETY: the caller's; descriptions that live for the call.
         unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+    }
+}
+
+impl Double {
+    /// Records the build of its micromaps.
+    ///
+    /// # Safety
+    /// As [`Ready::build`].
+    pub(super) unsafe fn build_micromaps(&self, list: &ID3D12GraphicsCommandList7, notes: u64) {
+        // SAFETY: the caller's.
+        unsafe { self.ready.build(list, self.array, notes) };
     }
 
     /// Records the build of the double itself. `size`: where its smaller size goes.
@@ -502,7 +633,7 @@ impl Double {
     /// # Safety
     /// As [`Self::build_micromaps`].
     pub(super) unsafe fn build(&self, list: &ID3D12GraphicsCommandList7, kept: u64, moved: &[u64], notes: u64, size: u64) {
-        let of = self.descriptions(kept, moved);
+        let of = descriptions(of_kept(&self.geometries, &self.places, kept, moved), self.which, &self.ready.lists(), self.array);
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: self.double,
             Inputs: rays::inputs(BOTTOM, FLAGS, of.all.len() as u32, 0, &of.all),
@@ -531,6 +662,14 @@ impl Leaf {
     fn triangles(&self, which: u32) -> u32 {
         self.geometries.iter().enumerate().filter(|(i, _)| which >> i & 1 != 0).map(|(_, g)| g.triangles()).sum()
     }
+    /// What was seen of it in a list of instances: that it got its double, or did not for its records.
+    fn counts(&mut self, seen: Option<bool>, got: &mut u64, others: &mut u64) {
+        match seen {
+            None => {}
+            Some(true) => (*got, self.strange) = (*got + 1, 0),
+            Some(false) => (*others, self.strange) = (*others + 1, self.strange + 1),
+        }
+    }
     /// The slots show what they did.
     fn same(&self, views: &Views) -> bool {
         self.slots.iter().all(|&(slot, turn)| views.times(slot) == turn)
@@ -555,6 +694,14 @@ impl Books {
             self.kept -= bytes;
             kept.leave(at, bytes, now);
         }
+    }
+
+    /// The double of one that moves is of no use any more. (Its memory goes when no list has it.)
+    fn unlink(&mut self, kept: &Field, link: &Link, now: u64) -> Vec<Piece> {
+        let (at, bytes) = link.lists;
+        self.kept -= bytes;
+        kept.leave(at, bytes, now);
+        link.pieces.to_vec()
     }
 
     fn piece(&mut self, structures: &Field, bytes: u64) -> Option<Piece> {
@@ -678,22 +825,26 @@ impl Micromaps {
         if !geometries.iter().any(Leaf::asks) {
             return None;
         }
-        // (One that moves is asked for its materials all the same, to know how many leaves go without.)
         let moves = of.flags & ALLOW_UPDATE != 0;
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let sizes: Vec<_> = geometries.iter().map(Self::sizes).collect();
         let bytes: u64 = sizes.iter().flatten().sum();
-        // (Geometry with a few triangles out of a long list of corners is left alone.)
-        if geometries.len() > GEOMETRIES || !geometries.iter().all(Geometry::of_triangles) || triangles > TRIANGLES || bytes > 96 * u64::from(triangles) + (64 << 10) {
-            self.counts.no_room.fetch_add(1, Relaxed);
+        // (Of one that moves only the triangles' numbers are kept, later.)
+        let bytes = if moves { 0 } else { bytes };
+        let too_much = [
+            geometries.len() > GEOMETRIES || !geometries.iter().all(Geometry::of_triangles),
+            triangles > TRIANGLES,
+            bytes > 96 * u64::from(triangles) + (64 << 10),
+        ];
+        if let Some(what) = too_much.iter().position(|&t| t) {
+            self.counts.left_alone[what].fetch_add(1, Relaxed);
             return None;
         }
         let mut b = self.books();
-        let bytes = if moves { 0 } else { bytes };
         let there = b.kept + bytes <= KEPT && !b.free.is_empty() && !b.over;
         let piece = if moves { there.then_some(0) } else { there.then(|| self.kept.take(bytes).ok()).flatten() };
         let Some(at) = piece else {
-            self.counts.no_room.fetch_add(1, Relaxed);
+            self.counts.left_alone[3].fetch_add(1, Relaxed);
             return None;
         };
         let entry = b.free.pop().expect("just seen");
@@ -712,6 +863,10 @@ impl Micromaps {
             number: rays::NOWHERE,
             geometries: geometries.to_vec(),
             moved,
+            moves,
+            flags: of.wanted(),
+            seen: false,
+            said: Vec::new(),
             kept: (!moves).then_some((at, bytes)),
             places: places.clone(),
             which: 0,
@@ -726,7 +881,50 @@ impl Micromaps {
         };
         b.leaves[entry as usize] = Some(leaf);
         self.counts.wanted.fetch_add(1, Relaxed);
+        self.counts.moving.fetch_add(moves.into(), Relaxed);
         Some(Wanted { entry, places: if moves { Vec::new() } else { places } })
+    }
+
+    /// A structure that moves is built anew in its place, out of the same buffers: its entry stays.
+    pub(super) fn stays(&self, entry: u32, geometries: &[Geometry]) -> bool {
+        let b = self.books();
+        let same = |leaf: &Leaf| leaf.geometries.iter().zip(geometries).all(|(a, b)| a.numbers_at() == b.numbers_at());
+        b.leaves[entry as usize].as_ref().is_some_and(|leaf| leaf.moves && leaf.geometries.len() == geometries.len() && same(leaf))
+    }
+
+    /// The most the double of an entry needs to work in when its structure moves.
+    pub(super) fn notes(&self, entry: u32) -> u64 {
+        match self.books().leaves[entry as usize].as_ref().map(|l| &l.step) {
+            Some(Step::Linked { link, .. } | Step::Follows { link, .. } | Step::Moves { link } | Step::Leaves { link, .. }) => link.notes[0].max(link.notes[1]),
+            _ => 0,
+        }
+    }
+
+    /// The structure of an entry is built (`whole`) or brought up to date by the list that is recorded now: what that has to do for its double.
+    pub(super) fn moves(&self, entry: u32, whole: bool, now: u64) -> Option<Moved> {
+        let mut b = self.books();
+        let over = b.over;
+        let leaf = b.leaves[entry as usize].as_mut()?;
+        let moved = |link: &Arc<Link>, whole, alone| Some(Moved { link: link.clone(), whole, alone });
+        match &mut leaf.step {
+            Step::Linked { since, link } if *since + FRAMES <= now && !over => {
+                let link = link.clone();
+                let moved = moved(&link, true, false);
+                leaf.step = Step::Follows { since: now, link };
+                moved
+            }
+            Step::Follows { link, .. } => moved(link, whole, false),
+            Step::Moves { link } => {
+                let alone = !whole && !over;
+                self.counts.moved.fetch_add(alone.into(), Relaxed);
+                moved(link, whole, alone)
+            }
+            Step::Leaves { since, link } => {
+                since.get_or_insert(now);
+                moved(link, whole, false)
+            }
+            _ => None,
+        }
     }
 
     /// The structure of an entry is this one from here on, by its number in the list of places. (Built there, or made smaller.)
@@ -738,7 +936,9 @@ impl Micromaps {
             self.write(entry, 0, number);
             let is = match leaf.step {
                 Step::There { .. } => DOUBLE,
-                Step::Without => NOTHING,
+                Step::Moves { .. } => MOVES,
+                Step::Leaves { .. } => MOVES_WITHOUT,
+                Step::Without(_) => NOTHING,
                 _ => WAITS,
             };
             self.write(entry, 1, if over { NOTHING } else { is });
@@ -749,15 +949,18 @@ impl Micromaps {
     pub(super) fn without(&self, entry: u32) {
         self.write(entry, 1, NOTHING);
         if let Some(leaf) = &mut self.books().leaves[entry as usize] {
-            leaf.step = Step::Without;
+            leaf.step = Step::Without(Why::Failed);
         }
     }
 
     /// The structure of an entry is given back, or another is built in its place: no list from here on has it.
     pub(super) fn gone(&self, entry: u32, structures: &Field, now: u64) {
-        self.write(entry, 1, NOTHING);
         let mut b = self.books();
         let Some(mut leaf) = b.leaves[entry as usize].take() else { return };
+        // (Lists that are on their way have the double of one that moves: the first one stood still. They are through when the entry is free.)
+        if !matches!(leaf.step, Step::Moves { .. } | Step::Leaves { .. }) {
+            self.write(entry, 1, NOTHING);
+        }
         b.let_go(&self.kept, &mut leaf, now);
         let pieces = match leaf.step {
             Step::Looks { back, .. } => {
@@ -770,6 +973,7 @@ impl Micromaps {
             }
             Step::Shrinks { array, double, small, .. } => vec![array, double, small],
             Step::There { array, double } => vec![array, double],
+            Step::Linked { link, .. } | Step::Follows { link, .. } | Step::Moves { link } | Step::Leaves { link, .. } => b.unlink(&self.kept, &link, now),
             _ => vec![],
         };
         b.pieces(structures, &pieces, now);
@@ -788,6 +992,7 @@ impl Micromaps {
         b.back().frame(now);
         while b.leaving.front().is_some_and(|(since, _)| since + FRAMES <= now) {
             let (_, entry) = b.leaving.pop_front().expect("just seen");
+            self.write(entry, 1, NOTHING);
             b.free.push(entry);
         }
         let mut todo = Todo { seen: now % (FRAMES + 1) * SEEN, ..Default::default() };
@@ -805,12 +1010,12 @@ impl Micromaps {
             let Some(leaf) = b.leaves[entry as usize].as_mut().filter(|l| l.id == id && matches!(l.step, Step::Baking)) else { continue };
             leaf.step = match made {
                 Ok(Some(ready)) => Step::Baked(ready),
-                Ok(None) => Step::Without,
+                Ok(None) => Step::Without(Why::Holes),
                 Err(why) => {
                     if self.counts.failed.fetch_add(1, Relaxed) < 3 {
                         tracing::warn!(why, "PC renderer: a structure goes without micromaps");
                     }
-                    Step::Without
+                    Step::Without(Why::Failed)
                 }
             };
         }
@@ -820,6 +1025,9 @@ impl Micromaps {
         for (entry, leaf) in all.iter_mut().enumerate().filter_map(|(i, l)| Some((i as u32, l.as_mut()?))) {
             let seen = seen[entry as usize];
             let came = (seen[0] == leaf.number && seen[1] != 0).then_some((seen[1] & 0x7fff_ffff).wrapping_sub(1));
+            leaf.seen |= came.is_some();
+            // (Each has its turn: the slots lie far apart in memory.)
+            let turn = entry % 16 == (now % 16) as u32;
             if !leaf.old.is_empty() {
                 leaf.old.retain(|(since, pieces)| {
                     let still = since + LISTED > steps;
@@ -859,9 +1067,13 @@ impl Micromaps {
                         leaf.step = Step::Baked(ready);
                     } else {
                         built += triangles;
-                        match self.double(&mut *b, leaf, ready, structures, now) {
-                            Some(double) => todo.doubles.push(double),
-                            None => leaf.step = Step::Without,
+                        let made = if leaf.moves {
+                            self.link(&mut *b, leaf, ready, structures, now).map(|link| todo.links.push(link))
+                        } else {
+                            self.double(&mut *b, leaf, ready, structures, now).map(|double| todo.doubles.push(double))
+                        };
+                        if made.is_none() {
+                            leaf.step = Step::Without(Why::Failed);
                         }
                     }
                 }
@@ -881,39 +1093,48 @@ impl Micromaps {
                 Step::Shrinks { since, array, double, small } if since + FRAMES <= now => {
                     b.pieces(structures, &[double], now);
                     leaf.step = Step::There { array, double: small };
-                    let at = structures.va + small.0;
-                    [(2, leaf.which), (3, leaf.sum), (4, at as u32), (5, (at >> 32) as u32)].iter().for_each(|&(word, value)| self.write(entry, word, value));
-                    // (Memory the card reads at any time: the word that says it is there goes last.)
-                    std::sync::atomic::fence(SeqCst);
-                    self.write(entry, 1, DOUBLE);
-                    leaf.strange = 0;
+                    self.shows(entry, leaf, structures.va + small.0, DOUBLE);
                     if b.kept > KEPT_LONG {
                         b.let_go(&self.kept, leaf, now);
                     }
                 }
                 Step::There { array, double } => {
-                    match seen[1] >> 31 {
-                        _ if came.is_none() => {}
-                        1 => (got, leaf.strange) = (got + 1, 0),
-                        _ => (others, leaf.strange) = (others + 1, leaf.strange + 1),
-                    }
-                    // (Each has its turn: the slots lie far apart in memory.)
-                    let changed = entry % 16 == (now % 16) as u32 && !leaf.same(views);
-                    if !changed && (leaf.strange < STRANGE || leaf.kept.is_none() || leaf.again >= AGAIN) {
+                    leaf.counts(came.map(|_| seen[1] >> 31 != 0), &mut got, &mut others);
+                    if !(turn && !leaf.same(views)) && (leaf.strange < STRANGE || leaf.kept.is_none() || leaf.again >= AGAIN) {
                         leaf.step = Step::There { array, double };
                     } else {
                         self.write(entry, 1, WAITS);
-                        self.counts.again.fetch_add(1, Relaxed);
-                        leaf.old.push((steps, vec![array, double]));
-                        (leaf.again, leaf.strange, leaf.tries, leaf.not_before) = (leaf.again + 1, 0, 0, now + 2 * FRAMES);
-                        if leaf.kept.is_none() || leaf.again > AGAIN {
-                            leaf.step = Step::Without;
+                        self.anew(leaf, vec![array, double], steps, now);
+                        if leaf.kept.is_none() {
+                            leaf.step = Step::Without(Why::Changes);
                         }
                     }
                 }
+                Step::Linked { link, .. } if turn && !leaf.same(views) => {
+                    let pieces = b.unlink(&self.kept, &link, now);
+                    self.anew(leaf, pieces, steps, now);
+                }
+                Step::Follows { since, link } if since + FRAMES <= now => {
+                    self.shows(entry, leaf, link.to, MOVES);
+                    leaf.step = Step::Moves { link };
+                }
+                Step::Moves { link } => {
+                    leaf.counts(came.map(|_| seen[1] >> 31 != 0), &mut got, &mut others);
+                    if !(turn && !leaf.same(views)) && (leaf.strange < STRANGE || leaf.again >= AGAIN) {
+                        leaf.step = Step::Moves { link };
+                    } else {
+                        self.write(entry, 1, MOVES_WITHOUT);
+                        leaf.step = Step::Leaves { since: None, link };
+                    }
+                }
+                Step::Leaves { since: Some(since), link } if since + FRAMES <= now => {
+                    self.write(entry, 1, WAITS);
+                    let pieces = b.unlink(&self.kept, &link, now);
+                    self.anew(leaf, pieces, steps, now);
+                }
                 other => leaf.step = other,
             }
-            if matches!(leaf.step, Step::Without) && (leaf.kept.is_some() || came.is_some()) {
+            if matches!(leaf.step, Step::Without(_)) && (leaf.kept.is_some() || came.is_some()) {
                 self.write(entry, 1, NOTHING);
                 b.let_go(&self.kept, leaf, now);
             }
@@ -922,6 +1143,23 @@ impl Micromaps {
         self.counts.got.store(got, Relaxed);
         self.counts.others.store(others, Relaxed);
         Some(todo)
+    }
+
+    /// From here on instances get a double.
+    fn shows(&self, entry: u32, leaf: &mut Leaf, double: u64, how: u32) {
+        [(2, leaf.which), (3, leaf.sum), (4, double as u32), (5, (double >> 32) as u32)].iter().for_each(|&(word, value)| self.write(entry, word, value));
+        // (Memory the card reads at any time: the word that says it is there goes last.)
+        std::sync::atomic::fence(SeqCst);
+        self.write(entry, 1, how);
+        leaf.strange = 0;
+    }
+
+    /// A structure's materials changed: it is asked for them again, and its double's memory goes when no list has it any more.
+    fn anew(&self, leaf: &mut Leaf, pieces: Vec<Piece>, steps: u64, now: u64) {
+        self.counts.again.fetch_add(1, Relaxed);
+        leaf.old.push((steps, pieces));
+        (leaf.again, leaf.strange, leaf.tries, leaf.not_before) = (leaf.again + 1, 0, 0, now + 2 * FRAMES);
+        leaf.step = if leaf.again > AGAIN { Step::Without(Why::Changes) } else { Step::Waits };
     }
 
     /// Instances said which records a structure goes with: what the card is to look at of them.
@@ -939,11 +1177,12 @@ impl Micromaps {
                 materials.push((i, m));
             }
         }
+        leaf.said = leaf.geometries.iter().enumerate().filter(|(_, g)| Leaf::asks(g)).map(|(i, _)| (i, SAID.map(|word| all[i][word]))).collect();
         let later = |leaf: &mut Leaf, unsaid: bool| {
             leaf.tries += 1;
             leaf.not_before = now + (30 << leaf.tries);
             if leaf.tries > TRIES || !unsaid {
-                leaf.step = Step::Without;
+                leaf.step = Step::Without(if unsaid { Why::Unsaid } else { Why::Material });
             }
         };
         if materials.is_empty() {
@@ -965,12 +1204,6 @@ impl Micromaps {
         }
         let which = with.iter().fold(0, |all, (i, ..)| all | 1 << i);
         let triangles = leaf.triangles(which);
-        if leaf.kept.is_none() {
-            self.counts.moving.fetch_add(1, Relaxed);
-            self.counts.moving_triangles.fetch_add(triangles.into(), Relaxed);
-            leaf.step = Step::Without;
-            return;
-        }
         if *looked != 0 && *looked + triangles > LOOKED {
             return;
         }
@@ -987,28 +1220,71 @@ impl Micromaps {
         leaf.step = Step::Looks { since: now, back, masks: with.into_iter().map(|(.., mask)| mask).collect() };
     }
 
+    /// What a leaf's micromaps take, and its double with these flags: bytes, and for a build's notes and an update's.
+    fn sizes_with(&self, leaf: &Leaf, ready: &Ready, structures: &Field, flags: u32) -> ([u64; 3], [u64; 3]) {
+        let array_desc = ready.array();
+        let array = if ready.kinds.is_empty() { [0; 3] } else { rays::ask(&self.device, &array_inputs(&array_desc)) };
+        // (The builder looks whether what a geometry is of, and is moved by, is there, not where it is.)
+        let moved: Vec<u64> = leaf.moved.iter().map(|m| if m.is_some() { ALIGN } else { 0 }).collect();
+        let of = descriptions(of_kept(&leaf.geometries, &leaf.places, self.kept.va, &moved), leaf.which, &ready.lists(), structures.va);
+        (array, rays::ask(&self.device, &rays::inputs(BOTTOM, flags, of.all.len() as u32, 0, &of.all)))
+    }
+
+    /// Counts what the thread made.
+    fn made(&self, leaf: &Leaf, ready: &Ready) {
+        self.counts.baked.fetch_add(1, Relaxed);
+        self.counts.triangles.fetch_add(leaf.triangles(leaf.which).into(), Relaxed);
+        self.counts.nothing.fetch_add((1000.0 * ready.nothing) as u64, Relaxed);
+    }
+
+    /// The build of the micromaps of a structure that moves, with memory for them and for its double. `None`: there is none.
+    fn link(&self, b: &mut Books, leaf: &mut Leaf, ready: Ready, structures: &Field, now: u64) -> Option<Linking> {
+        // (Built once and gone through in every frame: to be traced fast. Never made smaller: it would be built for that.)
+        let flags = leaf.flags & !(ALLOW_COMPACTION | FAST_BUILD) | FAST_TRACE | ALLOW_UPDATE | ALLOW_WITHOUT;
+        let ([array_bytes, array_notes, _], [bytes, whole, again]) = self.sizes_with(leaf, &ready, structures, flags);
+        let (from, length) = ready.part();
+        let length = length.next_multiple_of(ALIGN);
+        let lists = if b.kept + length <= KEPT { self.kept.take(length).ok() } else { None };
+        let array = lists.and_then(|_| b.piece(structures, array_bytes));
+        let double = array.and_then(|_| b.piece(structures, bytes));
+        let (Some(lists), Some(array), Some(double)) = (lists, array, double) else {
+            lists.inspect(|&at| self.kept.leave(at, length, now));
+            b.pieces(structures, &array.into_iter().collect::<Vec<_>>(), now);
+            self.counts.left_alone[3].fetch_add(1, Relaxed);
+            return None;
+        };
+        b.kept += length;
+        self.made(leaf, &ready);
+        let its = |piece: Piece| if piece.1 != 0 { structures.va + piece.0 } else { 0 };
+        let link = Link {
+            which: leaf.which,
+            of_triangle: ready.of_triangle.iter().map(|at| self.kept.va + lists + (at - from)).collect(),
+            to: its(double),
+            array: its(array),
+            flags,
+            notes: [whole, again],
+            pieces: [array, double],
+            lists: (lists, length),
+        };
+        leaf.step = Step::Linked { since: now, link: Arc::new(link) };
+        Some(Linking { from, to: lists, bytes: ready.memory.bytes - from, array: its(array), notes: array_notes, ready })
+    }
+
     /// The build of a structure's double, with memory for it. `None`: there is none.
     fn double(&self, b: &mut Books, leaf: &mut Leaf, ready: Ready, structures: &Field, now: u64) -> Option<Double> {
         let (kept, _) = leaf.kept?;
         debug_assert!(leaf.places.iter().flatten().all(|at| *at >= kept));
-        let array_desc = ready.array();
-        let [array_bytes, array_notes, _] = if ready.kinds.is_empty() { [0; 3] } else { rays::ask(&self.device, &array_inputs(&array_desc)) };
-        // (The builder looks whether what a geometry is moved by is there, not where it is.)
-        let moved: Vec<u64> = leaf.moved.iter().map(|m| if m.is_some() { ALIGN } else { 0 }).collect();
-        let of = descriptions(&leaf.geometries, &leaf.places, self.kept.va, leaf.which, &ready, structures.va, &moved);
-        let [bytes, notes, _] = rays::ask(&self.device, &rays::inputs(BOTTOM, FLAGS, of.all.len() as u32, 0, &of.all));
+        let ([array_bytes, array_notes, _], [bytes, notes, _]) = self.sizes_with(leaf, &ready, structures, FLAGS);
         let size = b.back().take(8)?;
         let array = b.piece(structures, array_bytes);
         let double = array.and_then(|_| b.piece(structures, bytes));
         let (Some(array), Some(double)) = (array, double) else {
             b.back().free(size, now);
             b.pieces(structures, &array.into_iter().collect::<Vec<_>>(), now);
-            self.counts.no_room.fetch_add(1, Relaxed);
+            self.counts.left_alone[3].fetch_add(1, Relaxed);
             return None;
         };
-        self.counts.baked.fetch_add(1, Relaxed);
-        self.counts.triangles.fetch_add(leaf.triangles(leaf.which).into(), Relaxed);
-        self.counts.nothing.fetch_add((1000.0 * ready.nothing) as u64, Relaxed);
+        self.made(leaf, &ready);
         leaf.step = Step::Builds { since: now, array, double, size };
         Some(Double {
             ready,
@@ -1034,33 +1310,83 @@ impl Micromaps {
         self.books().back().buffer.clone()
     }
 
+    /// Every structure with triangles that are not solid in a line: its address, what became of it, and for each geometry that asks how many triangles
+    /// it has and what its material said ([`SAID`]). `from`: where the structures' memory begins.
+    pub(super) fn text(&self, from: u64) -> String {
+        let b = self.books();
+        let mut text = String::new();
+        for leaf in b.leaves.iter().flatten() {
+            let is = match leaf.step {
+                Step::Waits if leaf.seen => "waits for its materials",
+                Step::Waits => "waits for an instance",
+                Step::There { .. } | Step::Moves { .. } => "has micromaps",
+                Step::Linked { .. } => "has them when it moves",
+                Step::Without(Why::Material) => "without: its materials",
+                Step::Without(Why::Unsaid) => "without: they said nothing",
+                Step::Without(Why::Holes) => "without: too few holes",
+                Step::Without(Why::Changes) => "without: they keep changing",
+                Step::Without(Why::Failed) => "without: failed",
+                _ => "in the making",
+            };
+            let its = |(i, words): &(usize, [u32; SAID.len()])| {
+                let [kind, tests, texture, fit @ .., least] = *words;
+                let with = if leaf.which >> i & 1 != 0 { " with" } else { "" };
+                format!("; {i}{with}: {} triangles, {kind:x} {tests:x} {texture:x} {:?} {}", leaf.geometries[*i].triangles(), fit.map(f32::from_bits), f32::from_bits(least))
+            };
+            let said: String = leaf.said.iter().map(its).collect();
+            let at = if leaf.number == rays::NOWHERE { 0 } else { from + ALIGN * u64::from(leaf.number) };
+            text.push_str(&format!("leaves of {at:#x}{} {is}{said}\n", if leaf.moves { " that move" } else { "" }));
+        }
+        text
+    }
+
     /// The counters in one line.
     pub(super) fn line(&self) -> String {
         let (c, b) = (&self.counts, self.books());
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let mut steps = [0u32; 4];
+        // (Those that wait, are being made, have theirs, go without, wait for the wind; of the first those no list has, of the third those that move.)
+        let (mut steps, mut whys, mut unseen, mut moving, mut triangles) = ([0u32; 5], [0u32; WHYS], 0, 0, 0u64);
         for leaf in b.leaves.iter().flatten() {
             steps[match leaf.step {
-                Step::Waits => 0,
-                Step::There { .. } => 2,
-                Step::Without => 3,
+                Step::Waits => {
+                    unseen += u32::from(!leaf.seen);
+                    0
+                }
+                Step::There { .. } | Step::Moves { .. } => {
+                    moving += u32::from(leaf.moves);
+                    triangles += u64::from(leaf.triangles(leaf.which));
+                    2
+                }
+                Step::Without(why) => {
+                    whys[why as usize] += 1;
+                    3
+                }
+                Step::Linked { since, .. } if since + FRAMES <= b.frame => 4,
                 _ => 1,
             }] += 1;
         }
+        let [material, unsaid, holes, changes, failed] = whys;
+        let left_alone = c.left_alone.each_ref().map(n);
         let baked = n(&c.baked);
         format!(
-            "; micromaps: {} structures with triangles that are not solid ({} with leaves that move, of {} triangles, go without; {} had no room), now {} wait for their materials, {} in the making, {} with micromaps, {} without holes; in the last lists {} got theirs, {} had other \
-             materials; {baked} made ({} triangles, {:.1} % of their pictures nothing), {} made again, {} failed; {} MiB of them, {} MiB of geometry kept, {} textures looked at",
+            "; micromaps: since the start {} structures with triangles that are not solid ({} of them move), and {} left alone ({} of too many geometries, {} of too many triangles, {} of a few out of a long list of corners, {} without memory); \
+             now {} wait for their materials ({unseen} in no list of instances yet), {} in the making, {} until they move, {} with micromaps ({moving} of them move; {triangles} triangles), {} without ({material} of materials without a picture of holes, {unsaid} that never said theirs, \
+             {holes} with too few holes, {changes} whose materials keep changing, {failed} failed); in the last lists {} got theirs, {} had other materials; doubles moved {} times in the place of the first; {baked} made ({} triangles, {:.1} % of their pictures nothing), {} made again, {} failed; {} MiB of them, {} MiB of geometry kept, {} textures looked at",
             n(&c.wanted),
             n(&c.moving),
-            n(&c.moving_triangles),
-            n(&c.no_room),
+            left_alone.iter().sum::<u64>(),
+            left_alone[0],
+            left_alone[1],
+            left_alone[2],
+            left_alone[3],
             steps[0],
             steps[1],
+            steps[4],
             steps[2],
             steps[3],
             n(&c.got),
             n(&c.others),
+            n(&c.moved),
             n(&c.triangles),
             n(&c.nothing) as f64 / 10.0 / baked.max(1) as f64,
             n(&c.again),
