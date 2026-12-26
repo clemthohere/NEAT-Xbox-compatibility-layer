@@ -33,6 +33,9 @@
 //      no overlapping writes from any non-zero workgroup).
 //   5. Preserves `MAX_ELEMENT` (134,217,727) clamping and uses `view_heap_layout.hlsli` (NULL_SLOT)
 //      for 1M and 2M descriptor-heap builds.
+//   6. Each thread reads 8 elements at a time. The one group is alone on the card, and with one read
+//      in flight a thread all its waves stood waiting for reads (41 us of a native 4K frame on an
+//      RTX 4080). Which of the elements of one bucket comes first was open before as well.
 
 #include "view_heap_layout.hlsli"
 
@@ -44,6 +47,8 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer table_lists : register(t252, space1);
 
 static const uint MAX_ELEMENT = 134217727u;
+static const uint THREADS = 256u;
+static const uint BATCH = 8u;
 
 groupshared uint hist[256];
 groupshared uint block_sum[16];
@@ -72,18 +77,27 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         return;
 
     // Hoist input & output buffer handles once outside both inner loops.
-    Buffer<float4>   bufIn  = ResourceDescriptorHeap[table_slot(table0, 0u)];
-    RWBuffer<float4> bufOut = ResourceDescriptorHeap[table_slot(table0, 32u)];
+    // Table entries +0 and +32 occupy consecutive dwords in t252.
+    uint2 slots = min(table_lists.Load2((table0 >> 5u) << 2u), NULL_SLOT);
+    Buffer<float4>   bufIn  = ResourceDescriptorHeap[slots.x];
+    RWBuffer<float4> bufOut = ResourceDescriptorHeap[slots.y];
 
     // Step 1: Clear 256-bucket TGSM histogram.
     hist[tid] = 0u;
     GroupMemoryBarrierWithGroupSync(); // Barrier #1 (TGSM)
 
     // Step 2: Build 8-bit MSB histogram across strided elements (`group == 0`, so `idx0 == tid`).
-    for (uint i = tid; i < count; i += 256u)
+    for (uint i = tid; i < count; i += THREADS * BATCH)
     {
-        uint val = asuint(bufIn[min(i, MAX_ELEMENT)].x);
-        InterlockedAdd(hist[val >> 24u], 1u);
+        uint val[BATCH];
+        uint k;
+        [unroll]
+        for (k = 0u; k < BATCH; ++k)
+            val[k] = asuint(bufIn[min(min(i + THREADS * k, count - 1u), MAX_ELEMENT)].x);
+        [unroll]
+        for (k = 0u; k < BATCH; ++k)
+            if (i + THREADS * k < count)
+                InterlockedAdd(hist[val[k] >> 24u], 1u);
     }
     GroupMemoryBarrierWithGroupSync(); // Barrier #2 (TGSM)
 
@@ -112,14 +126,24 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync(); // Barrier #4 (TGSM)
 
     // Step 4: Scatter elements into sorted 8-bit MSB buckets.
-    for (uint i = tid; i < count; i += 256u)
+    for (uint i = tid; i < count; i += THREADS * BATCH)
     {
-        float vf = bufIn[min(i, MAX_ELEMENT)].x;
-        uint key = asuint(vf) >> 24u;
-        uint pos;
-        InterlockedAdd(hist[key], 1u, pos);
-        // Matches the translation's single-component .x load and 4-channel broadcast
-        // write (all four channels set to vf, write mask 15) on the typed RWBuffer<float4>.
-        bufOut[min(pos, MAX_ELEMENT)] = float4(vf, vf, vf, vf);
+        float vf[BATCH];
+        uint k;
+        [unroll]
+        for (k = 0u; k < BATCH; ++k)
+            vf[k] = bufIn[min(min(i + THREADS * k, count - 1u), MAX_ELEMENT)].x;
+        [unroll]
+        for (k = 0u; k < BATCH; ++k)
+        {
+            if (i + THREADS * k < count)
+            {
+                uint pos;
+                InterlockedAdd(hist[asuint(vf[k]) >> 24u], 1u, pos);
+                // Matches the translation's single-component .x load and 4-channel broadcast
+                // write (all four channels set to vf, write mask 15) on the typed RWBuffer<float4>.
+                bufOut[min(pos, MAX_ELEMENT)] = vf[k].xxxx;
+            }
+        }
     }
 }
