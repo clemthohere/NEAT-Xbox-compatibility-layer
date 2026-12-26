@@ -2,12 +2,14 @@
 //! which says why).
 //!
 //! The title lets a ray of its reflections through one hole in the leaves, or a few, takes the next leaf whole, and reads the pictures as
-//! coarse as suits a console's screen: trees in a window are made of whole cards, others in mirrors of clumps. Two words of ours in the place of two of the engine's, which
-//! these programs do not read, have them look at every leaf, as fine as the finished picture shows it.
+//! coarse as suits a console's screen: trees in a window are made of whole cards, others in mirrors of clumps. Two words of ours in the place of
+//! two of the engine's, which these programs do not read, have them look at every leaf, as fine as the finished picture shows it.
 //!
-//! `LARP_MIRROR_LEAVES=0`: as the title has it. `test<sum>`, there or as `set mirror_leaves test<sum>` in a scene: ways to find out what a mirror
-//! shows, which the shaders' header names.
-use std::sync::Once;
+//! `LARP_MIRROR_LEAVES=0`: as the title has it.
+//!
+//! And for a test ([`narrower`]): the pictures on the things in a mirror so many levels finer. The programs that shade what the rays hit take the
+//! level by how wide a ray is there, which they have from constants of theirs: these are given to them once more with a narrower ray.
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// The programs that trace the reflections (`RaytraceVBuffer_ShaderBinning` in its six forms), by hash.
@@ -32,11 +34,13 @@ pub(crate) fn traces(hash: u64) -> bool {
     PROGRAMS.binary_search(&hash).is_ok()
 }
 
-/// What the lowest bits of that word can ask for in a test: any sum below this.
-const TESTS: u32 = 64;
+/// So many levels finer at the most.
+const FINEST: u32 = 4;
 
-/// The first of the words.
-static WORD: AtomicU32 = AtomicU32::new(ON);
+/// How many levels finer a scene wants the pictures in mirrors. 0 in play.
+static FINER: AtomicU32 = AtomicU32::new(0);
+/// How wide the engine has a ray get with its way (of solid things, water, glass), `f32`s' bits, by the last program that traced some.
+static WIDTHS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// The angle of a pixel of the finished picture, an `f32`'s bits. 0: not known.
 static PIXEL: AtomicU32 = AtomicU32::new(0);
@@ -47,40 +51,44 @@ pub(crate) fn words(hash: u64) -> Option<[(u32, u32); 2]> {
     if !traces(hash) {
         return None;
     }
-    Some(match word() {
-        0 => [(0, 0), (1, 0)],
-        word => [(0, word), (1, if super::rrhit::raw() { PIXEL.load(Relaxed) } else { 0 })],
-    })
-}
-
-/// The first word: from the environment at first, then as a scene wants it.
-fn word() -> u32 {
-    static ASKED: Once = Once::new();
-    ASKED.call_once(|| {
-        if let Some(word) = std::env::var("LARP_MIRROR_LEAVES").ok().and_then(|v| said(&v)) {
-            WORD.store(word, Relaxed);
-        }
-    });
-    WORD.load(Relaxed)
-}
-
-/// The word a value stands for: `0`, `1` or `test<sum>`.
-pub(crate) fn said(value: &str) -> Option<u32> {
-    match value.trim() {
-        "0" => Some(0),
-        "1" => Some(ON),
-        value => value.strip_prefix("test")?.parse().ok().filter(|sum| *sum < TESTS).map(|sum: u32| ON ^ sum),
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    if !*WANTED.get_or_init(|| std::env::var("LARP_MIRROR_LEAVES").map_or(true, |v| v.trim() != "0")) {
+        return Some([(0, 0), (1, 0)]);
     }
+    Some([(0, ON), (1, if super::rrhit::raw() { PIXEL.load(Relaxed) } else { 0 })])
 }
 
-/// A scene's `set mirror_leaves`.
+/// Whether a scene wants finer pictures than the title in mirrors.
+#[inline]
+pub(crate) fn finer() -> bool {
+    FINER.load(Relaxed) != 0
+}
+
+/// A scene's `set mirror_levels`: so many.
+pub(crate) fn levels(value: &str) -> Result<u32, String> {
+    value.trim().parse().ok().filter(|n| *n <= FINEST).ok_or_else(|| format!("it is a number up to {FINEST}"))
+}
+
 pub(crate) fn try_out(value: &str) -> Result<(), String> {
-    let wanted = said(value).ok_or("it is 0, 1 or test<sum>")?;
-    let before = word();
-    WORD.store(wanted, Relaxed);
-    tracing::info!("mirrors: leaves by {wanted:#x} instead of {before:#x} ({value})");
+    let levels = levels(value)?;
+    FINER.store(levels, Relaxed);
+    tracing::info!("mirrors: pictures {levels} levels finer than the title's");
     Ok(())
 }
+
+/// The widths of the program that traces now.
+pub(crate) fn as_wide_as(widths: [f32; 3]) {
+    widths.iter().zip(&WIDTHS).for_each(|(width, to)| to.store(width.to_bits(), Relaxed));
+}
+
+/// A number of a program's constants, at [`WIDTH_AT`]: ours for it, if it is a width of the rays in mirrors.
+pub(crate) fn narrower(number: f32) -> Option<f32> {
+    let is = number > 0.0 && WIDTHS.iter().any(|width| width.load(Relaxed) == number.to_bits());
+    is.then(|| number / (1u32 << FINER.load(Relaxed).min(FINEST)) as f32)
+}
+
+/// Where the programs that shade have it, in bytes.
+pub(crate) const WIDTH_AT: usize = 0x10;
 
 /// A finished picture is `height` pixels high and shows `angle` (radians) from its lower to its upper edge.
 pub(crate) fn finished(height: u32, angle: f32) {
@@ -116,9 +124,12 @@ mod tests {
     }
 
     #[test]
-    fn a_value_is_a_word() {
-        assert_eq!(["0", "1", "test0", "test8", "test63"].map(said), [Some(0), Some(ON), Some(ON), Some(ON ^ 8), Some(ON ^ 63)]);
-        assert_eq!(["", "test", "test64", "test-1", "on"].map(said), [None; 5]);
+    fn only_a_width_gets_narrower() {
+        as_wide_as([0.0006, 0.0, 0.0012]);
+        FINER.store(levels("2").unwrap(), Relaxed);
+        assert_eq!([0.0006, 0.0, 0.0012, 0.0024].map(narrower), [Some(0.0006 / 4.0), None, Some(0.0003), None]);
+        FINER.store(0, Relaxed);
+        assert!(["", "5", "-1", "on"].iter().all(|value| levels(value).is_err()));
     }
 
     #[test]

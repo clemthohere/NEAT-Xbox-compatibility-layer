@@ -734,9 +734,13 @@ edges. In glass it saves more: one hole is all a ray gets, so what stands behind
 its fourth level. Here the six programs that trace the reflections go through 24 holes, for solid things, water and glass alike, and take a leaf from its
 material's own least alpha on. While Ray Reconstruction makes the picture a ray is no wider at a leaf than a pixel of the finished picture
 (`shaders/replace/mirror_leaves.hlsli`). Two words of ours say so, in the place of two of the engine's that the programs do not read (`mirror_leaves.rs`).
-`LARP_MIRROR_LEAVES=0`: as the title has it. To find out what a mirror shows, `set mirror_leaves test<sum>` in a scene (or that value in the
-variable) leaves out the rays of solid things (1), water (2) or glass (4), has all take the card of a simplified tree in the place of its solid twin (8), tests
-leaves without a least alpha of their own (16), or asks solid triangles too (32); `docs/scenes/window.txt` takes a picture with each.
+`LARP_MIRROR_LEAVES=0`: as the title has it.
+
+A tree some 60 m away and more is none of this: the engine has a simplified one in the rays' scene then, twice, as a card for the sun's rays (mask 0x20) and as a
+solid body of 576 triangles without a picture of its own (0x40), and mirrors show that body. (A window at the motel, which the pass for water draws, `w6=1` in
+the list: without 0x40 the whole tree is gone.) And the programs that shade what a ray hits read its pictures at the level
+`7 + log2(2 * way * width)`, whatever a texture's size: for 128 texels a metre and a ray twice as wide as a pixel that is drawn. `set mirror_levels <n>` in a
+scene gives them a ray `2^n` times narrower, to compare. `docs/scenes/window.txt` tries both.
 
 ### Shadows for Ray Reconstruction
 
