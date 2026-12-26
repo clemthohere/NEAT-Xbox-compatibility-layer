@@ -3,7 +3,6 @@ empty on
 go motel -5362.524 3485.619 66.743 -
 clock 17:00
 weather sunny
-player hide
 freeze on
 ready 60
 wait 35

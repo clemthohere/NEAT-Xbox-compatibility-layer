@@ -14,7 +14,7 @@
 #   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
 #   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run; it waits for a save
 #                               the title is writing
-#   player hide|show            hides the player, whose idle pose differs run to run
+#   player hide|show            hides the player, whose idle pose differs run to run. With a `camera` at eye height it looks like first person to whoever watches
 #   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, f9,
 #                               f10): for the panels over the picture, which alone hear of it while a scene runs
 #   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
