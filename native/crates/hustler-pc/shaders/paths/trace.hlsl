@@ -270,9 +270,9 @@ struct Hit
 // The structures may have opacity micromaps. (Programs before shader model 6.9 are told so beside
 // them, by a flag of their pipelines.)
 #if __SHADER_TARGET_MINOR >= 9
-#define RAYS(flags) RayQuery<flags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS>
+#define QUERY(flags) RayQuery<flags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS>
 #else
-#define RAYS(flags) RayQuery<flags>
+#define QUERY(flags) RayQuery<flags>
 #endif
 #define WALK(q, limit) \
     { uint n = 0; while (q.Proceed()) { \
@@ -286,7 +286,7 @@ Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax)
 {
     Hit h = (Hit)0;
     RayDesc r = { o, tmin, d, tmax };
-    RAYS(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) q;
+    QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) q;
     if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
     else q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
     WALK(q, 96u)
@@ -395,7 +395,7 @@ bool inShell(bool front, float t, uint record) { return !front && t < SHELL && (
 bool clear1(uint which, float3 o, float3 d, float tmax)
 {
     RayDesc r = { o, min(gSkip, 0.5 * tmax), d, tmax };
-    RAYS(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) q;
+    QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) q;
     // The ground of the rays' scene is rougher than the picture's and here and
     // there above it: from below it does not count, as for the sun.
     if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
@@ -998,7 +998,7 @@ static bool gInside;  // whether that is the inside of a shell around where the 
 float block(uint which, uint mask, float3 o, float3 d, float tmin, float tmax, uint flags = RAY_FLAG_NONE)
 {
     RayDesc r = { o, tmin, d, tmax };
-    RAYS(RAY_FLAG_NONE) q;
+    QUERY(RAY_FLAG_NONE) q;
     if (which) q.TraceRayInline(scene1, flags, mask, r);
     else q.TraceRayInline(scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask, r);
     uint n = 0;
@@ -1108,7 +1108,7 @@ Outer outside(float3 p, float3 n, float3 back, float z)
 float leaves_(float3 o, float3 d, float tmin, float tmax)
 {
     RayDesc r = { o, tmin, d, tmax };
-    RAYS(RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE) q;
+    QUERY(RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE) q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1.0;
@@ -1137,7 +1137,7 @@ float3 startOf(Outer o, float3 p, float3 n, float3 back, float z)
 float building(float3 o, float3 d, float tmin, float tmax)
 {
     RayDesc r = { o, tmin, d, tmax };
-    RAYS(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) q;
+    QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 0xA0u, r);
     uint n = 0;
     while (q.Proceed())
