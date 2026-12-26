@@ -249,6 +249,8 @@ float hintedChance(uint hinted, float3 d, float3 n, float else_) { return hinted
 // not come out even is shared between the pixels, others in each frame: rounded
 // down, a profile that asks for two or four ways had one everywhere. "aim" and
 // "settle" ask for the same pixel in the same frame and get the same answer.
+// None: with less room than one way for each, some do without in this frame, others in
+// the next, and not always those whose turn comes last.
 uint waysAsked(Pixel s) { return min(samples * (s.person && s.z < 14.0 ? 2u : 1u), 4u); }
 // How many rays all the picture gets: what there is room for. The larger build has
 // room for more, but no pixel gets more there than the most thorough profile has
@@ -265,7 +267,7 @@ uint waysOf(Pixel s, uint2 at)
     if (all_ == 0u) return 1u;
     if (all_ <= rayShare() / 32u * 31u) return n;
     float turn = frac(52.9829189 * frac(dot(float2(at), float2(0.06711056, 0.00583715))) + float(gTick & 1023u) * 0.61803399);
-    return clamp(uint(float(n) * 0.92 * float(rayShare()) / float(all_) + turn), 1u, n);
+    return clamp(uint(float(n) * 0.92 * float(rayShare()) / float(all_) + turn), 0u, n);
 }
 #define NO_ROOM 0xff000000u // in place of where a pixel's rays are and how many
 // (The sun's pass came before the frame was counted.)
@@ -337,6 +339,7 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
     uint2 mine[9];
     uint2 done = 0u; // what plants of the picture alone gave, for the last ray that met some
     uint2 dones[4] = { done, done, done, done };
+    bool without = false;
     if (known)
     {
         Place o = place(id.xy, index, g, z);
@@ -352,7 +355,7 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
             gSeed = hash32(index + 0x2f6b2c1du) ^ hash32(gTick >> 10u); gDimension = 0u;
             rest = recallPath(s, way, far, face, had, stands, age);
         }
-        uint ways = waysOf(s, id.xy), count = 2u * ways, hinted = 0u;
+        uint given = waysOf(s, id.xy), ways = max(given, 1u), count = 2u * ways, hinted = 0u;
         float all_ = 0.0, rows[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
         uint which = hash32(index ^ gTick * 0x9e3779b9u) >> 31;
         if (!hintFits(which, its, itsNormal, z)) which = hintFits(which ^ 1u, its, itsNormal, z) ? which ^ 1u : 2u;
@@ -421,18 +424,27 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
             }
             if (go) mine[n++] = uint2(index | kind << 23 | (k >> 1) << 25 | seen, packNormal(d));
         }
-        if (n) InterlockedAdd(gsWant, n, at);
         InterlockedAdd(gsAsked, (2u * n * waysAsked(s) + ways) / (2u * ways));
+        without = !given;
+        if (without) n = 0u;
+        if (n) InterlockedAdd(gsWant, n, at);
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane == 0u) { uint from = 0u; if (gsWant) world.InterlockedAdd(OFF_RAYS, gsWant, from); gsFrom = cellRays() + from; if (gsAsked) world.InterlockedAdd(OFF_RAYS + 24u, gsAsked, from); }
     GroupMemoryBarrierWithGroupSync();
-    if (!known) return;
     // No room for more: this pixel does without in this frame. "settle" has to know
-    // it from one whose rays found nothing, or it learns that it is dark there.
-    if (gsFrom + gsWant > RAYS) { world.Store(OFF_THRU + index * 4u, NO_ROOM); return; }
+    // it from one whose rays found nothing, or it learns that it is dark there. What is
+    // left at the end of the row is marked as done: the last frame's "choose" wrote over
+    // it, and that, taken for rays, leads to places far outside of the buffer.
+    if (gsFrom + gsWant > RAYS)
+    {
+        [loop] for (uint e = gsFrom + lane; e < RAYS; e += 64u) world.Store2(rayAt(e), uint2(KNOWN, 0u));
+        if (known) world.Store(OFF_THRU + index * 4u, NO_ROOM);
+        return;
+    }
+    if (!known) return;
     at += gsFrom;
-    world.Store(OFF_THRU + index * 4u, at | n << 24);
+    world.Store(OFF_THRU + index * 4u, without ? NO_ROOM : at | n << 24);
     [loop] for (uint i = 0; i < n; i++)
     {
         world.Store2(rayAt(at + i), mine[i]);
@@ -694,7 +706,7 @@ void settle(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 gro
     float3 way = s.n, had = 0.0, face = -s.n;
     float far = 0.0, stands = 0.0, age = 0.0;
     bool past = o.keep && recallPath(s, way, far, face, had, stands, age);
-    uint many = waysOf(s, id.xy), row = world.Load(OFF_THRU + index * 4u), first = row & 0xffffffu, count = row >> 24;
+    uint many = max(waysOf(s, id.xy), 1u), row = world.Load(OFF_THRU + index * 4u), first = row & 0xffffffu, count = row >> 24;
     bool rest = HALF_OF_THEM && past && ((id.x ^ id.y ^ gTick) & 1u);
     if (row == NO_ROOM) { rest = true; count = 0u; }
     uint hinted = USE_HINTS ? world.Load(OFF_HINTED + index * 4u) : 0u;
