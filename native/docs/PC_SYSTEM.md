@@ -97,7 +97,8 @@ given one change at a time: while a former one still waits, the next one does to
 | `rain_range` | the ground's fog jumped in the rain |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
 | `weather`, `rain` | the weather of the seasons, and rain in the weathers that have it by name but were left dry, under a closed sky; both are on unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0` or the setting `rain_fix` says otherwise |
-| `wet_ground` | rain wetted the ground only where the clouds above rain, so a street could stay dry in a downpour: the timecycle's least wetness and least puddles rise with how wet the world is |
+| `wet_ground` | rain wetted the ground only where the clouds above rain, so a street could stay dry in a downpour: the timecycle's least wetness and least puddles rise with how wet the world is, four times sooner than the engine's own count |
+| `timecycle` | the two places where rain changes the timecycle's numbers, right after they are worked out and right before they are copied for the frame; a scene can try out any of them (`set timecycle`) |
 
 ## The census
 

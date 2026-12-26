@@ -29,6 +29,7 @@ mod small;
 mod tables;
 mod textures;
 pub mod threads;
+pub(crate) mod timecycle;
 mod title_pools;
 pub(crate) mod turns;
 pub mod view_angle;

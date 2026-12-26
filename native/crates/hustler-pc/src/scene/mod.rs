@@ -79,6 +79,7 @@ enum Step {
 
 /// What `set` takes besides the player's settings.
 const MIRRORS: &str = "mirror_leaves";
+const TIMECYCLE: &str = "timecycle";
 
 /// The keys a scene can press, by name.
 const KEYS: [(&str, u8); 12] = [
@@ -383,6 +384,8 @@ impl Scene {
         if end.is_some() {
             self.hold.release(world);
             crate::engine::weather::keep_for_a_scene(false);
+            // (What was tried out goes with the scene. Without the engine there was nothing.)
+            let _ = crate::engine::timecycle::try_out("off");
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
             self.doing = Doing::Done;
@@ -441,8 +444,12 @@ impl Scene {
                         Step::Camera(from) => self.hold.set_camera(from),
                         Step::Key(vk, times) => (0..times).for_each(|_| crate::system::window::press(vk)),
                         Step::Set(key, value) => {
-                            // (No setting of a player's: what a mirror shows, for tests.)
-                            let tried = if key == MIRRORS { crate::render::mirror_leaves::try_out(&value) } else { crate::settings::try_out(&key, &value) };
+                            // (No settings of a player's: what a mirror shows and the engine's numbers for light and weather, for tests.)
+                            let tried = match key.as_str() {
+                                MIRRORS => crate::render::mirror_leaves::try_out(&value),
+                                TIMECYCLE => crate::engine::timecycle::try_out(&value),
+                                _ => crate::settings::try_out(&key, &value),
+                            };
                             if let Err(why) = tried {
                                 return Some(End::Lost(format!("set {key} {value}: {why}")));
                             }
@@ -1029,6 +1036,7 @@ mod tests {
                 Err(why) => wrong.push(format!("{}: {why}", file.display())),
                 Ok(steps) => wrong.extend(steps.iter().filter_map(|step| match step {
                     Step::Set(key, value) if key == MIRRORS => crate::render::mirror_leaves::said(value).is_none().then(|| format!("{}: {value}", file.display())),
+                    Step::Set(key, value) if key == TIMECYCLE => (!crate::engine::timecycle::can_be(value)).then(|| format!("{}: {value}", file.display())),
                     Step::Set(key, value) => Some(format!("{}: {}", file.display(), crate::settings::named(key, value).err()?)),
                     _ => None,
                 })),
