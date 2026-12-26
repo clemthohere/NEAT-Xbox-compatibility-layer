@@ -179,16 +179,17 @@ void main(uint3 groupId : SV_GroupID, uint i : SV_GroupIndex)
 
     const uint tileAt = min(t3.Load(((cb133_d[0].x & 31u) << 3) + ((sh >> 22) & 12u)) + groupId.x + ud[1].w, 134217727u);
     const uint tile = asuint(u0.Load(tileAt).x);
-    const uint tileFlags = tile >> 16;
+    // The widened word of larp-shader's wide_tiles.rs: nine bits of column, then the row.
+    const uint2 corner = uint2(tile & 511u, (tile >> 9u) & 255u) << 4u;
+    const uint tileFlags = (tile >> 16u) | 1u;
 
     const uint frame = frameBuf.Load(0x5f0u + bFrame);
 #ifdef EVERY_SECOND_PIXEL
     // The even or the odd pixels of a row, in turn from row to row and from frame to frame. 64 threads are 8 rows.
-    const uint2 px = uint2(((tile & 255u) << 4) + (((i & 7u) << 1) | ((frame + (i >> 3)) & 1u)), (((tile >> 8) & 255u) << 4) + (i >> 3));
+    const uint2 px = corner + uint2(((i & 7u) << 1) | ((frame + (i >> 3)) & 1u), i >> 3);
 #else
     // 32 threads are 8 x 4 pixels, for the texture caches; 64 threads are four rows of the tile, the console's wave.
-    const uint2 px = uint2(((tile & 255u) << 4) + ((i & 7u) | ((i >> 2) & 8u)),
-                           (((tile >> 8) & 255u) << 4) + (((i >> 3) & 3u) | ((i >> 4) & 12u)));
+    const uint2 px = corner + uint2((i & 7u) | ((i >> 2) & 8u), ((i >> 3) & 3u) | ((i >> 4) & 12u));
 #endif
     const int3 at0 = int3(px, 0);
     const float2 pxf = float2(px);

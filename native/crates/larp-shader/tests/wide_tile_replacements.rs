@@ -12,8 +12,12 @@ const WRITER: &str = "b8f3f7979d6bbc50.compute.hlsl";
 /// read the list with.
 const RAW_SUN: &str = "raw/sun_trace.hlsli";
 
+/// What the two programs of the sun's shadow outside the cascades' passes read the list with. It came from a tree
+/// that has the title's own word; read so, every second row of tiles stayed dark.
+const TILED_SUN: &str = "tiled_sun_shadow.hlsli";
+
 /// The replacement shaders that access the tile list.
-const SHADERS: [&str; 17] = [
+const SHADERS: [&str; 18] = [
     "1250dc0656b3c091.compute.hlsl",
     "17829ac71aab4e8d.compute.hlsl",
     "191ecaed66eea3b1.compute.hlsl",
@@ -31,10 +35,11 @@ const SHADERS: [&str; 17] = [
     "fb515ca95d694c18.compute.hlsl",
     "ffd9788ba9fec033.compute.hlsl",
     RAW_SUN,
+    TILED_SUN,
 ];
 
 /// Every line the port changed: (file, pre-port line, post-port line).
-/// 48 sites - three decode lines per reader (two in the raw sun trace), one pack line for the writer.
+/// 50 sites - three decode lines per reader (two in the raw sun trace and in the tiled sun shadow), one pack line for the writer.
 const SITES: &[(&str, &str, &str)] = &[
     ("1250dc0656b3c091.compute.hlsl",
         "_236 = (_225 >> 16u) & 65535u;",
@@ -180,6 +185,12 @@ const SITES: &[(&str, &str, &str)] = &[
     (RAW_SUN,
         "uint2 block = (uint2(entry & 255u, (entry >> 8u) & 255u) << 4u) + (uint2(group << 3u, group << 2u) & 8u);",
         "uint2 block = (uint2(entry & 511u, (entry >> 9u) & 255u) << 4u) + (uint2(group << 3u, group << 2u) & 8u);"),
+    (TILED_SUN,
+        "const uint tileFlags = tile >> 16;",
+        "const uint tileFlags = (tile >> 16u) | 1u;"),
+    (TILED_SUN,
+        "const uint2 corner = uint2(tile & 255u, (tile >> 8u) & 255u) << 4u;",
+        "const uint2 corner = uint2(tile & 511u, (tile >> 9u) & 255u) << 4u;"),
 ];
 
 fn dir() -> std::path::PathBuf {
@@ -192,15 +203,15 @@ fn trimmed_lines(name: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_pins_cover_one_writer_and_sixteen_readers() {
+fn the_pins_cover_one_writer_and_seventeen_readers() {
     let names: std::collections::HashSet<_> = SHADERS.into_iter().collect();
-    assert_eq!(names.len(), 17);
-    assert_eq!(SITES.len(), 48);
+    assert_eq!(names.len(), 18);
+    assert_eq!(SITES.len(), 50);
     for name in SHADERS {
         let count = SITES.iter().filter(|(file, _, _)| *file == name).count();
         let expected = match name {
             WRITER => 1,
-            RAW_SUN => 2,
+            RAW_SUN | TILED_SUN => 2,
             _ => 3,
         };
         assert_eq!(count, expected, "{name}");
