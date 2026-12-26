@@ -20,6 +20,7 @@ pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod ray_scene;
 mod record_room;
 mod record_sets;
 pub(crate) mod reflections;
@@ -121,6 +122,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         hair::install(base);
         occlusion::install(base);
         water_order::install(base, image_bytes(base));
+        ray_scene::install(base);
     }
     // (Weather is on by default unless `LARP_WEATHER_FIX=0`; rain only if asked for:
     // `LARP_RAIN_FIX=1` or the setting.)

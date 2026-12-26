@@ -373,7 +373,7 @@ some ten nanoseconds each, and goes on. One of six threads (`pc-tape-0` to `5`) 
 * **What a call names** stays until the card is through with the list, and a list counts as begun until then. What the API reads only during the call goes on the tape
   as a copy. The descriptors of targets are read when the call is played: before a recorder writes over its oldest ones, all tapes play what they have.
 * **A new pipeline state is still set by one thread alone the first time**, now by the player.
-* While the calls themselves are looked at (the card's clock, the timing of the driver's calls, a frame that is written down, the crash record), no list goes over a tape.
+* While the calls themselves are looked at (the timing of the driver's calls, a frame that is written down, the crash record), no list goes over a tape.
 
 The line "recorded" in the log says how many lists were played, how often a job found no tape free, and how long a recorder waited for its player, for room on the
 tape, and a queue for a list.
@@ -703,6 +703,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
+| `LARP_RAY_SCENE_AHEAD=0` | the engine's step that goes through the objects rays see waits for each one's memory (`engine/ray_scene.rs`; the job is number 78 in the line "recording") |
 | `LARP_PC_RENDER_TAPE=0`, `=2` | whoever records a job makes the driver's calls (and asks it for the size of each update of a structure); every list goes over a tape, for tests |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
