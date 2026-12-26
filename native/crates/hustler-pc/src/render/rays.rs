@@ -25,6 +25,7 @@ use windows::core::{Interface, w};
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
+use super::tape::List;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
@@ -289,7 +290,7 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
-    /// Nanoseconds that whoever records a job spent on them, and that writing them took (in it, or beside it: [`super::apart`]).
+    /// Nanoseconds that whoever records a job spent on them, and that writing them took of that.
     pub(super) recording: AtomicU64,
     pub(super) writing: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
@@ -334,7 +335,7 @@ unsafe impl Send for Rays {}
 unsafe impl Sync for Rays {}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
-pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
+pub(super) fn barrier<'a>(list: impl Into<List<'a>>) {
     let structures = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -347,14 +348,8 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
-    let all = [memory, structures];
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: all.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
-    };
-    // SAFETY: a list of the caller's; the barriers live for the call.
-    unsafe { list.Barrier(&[group]) };
+    // SAFETY: a list of the caller's.
+    unsafe { list.into().barriers(&[memory, structures], &[]) };
 }
 
 /// The API's description of a build's inputs. (`descriptions` has to live as long as it is used.)
@@ -723,7 +718,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {:.1} ms of the recording threads' time, {:.1} ms to write them, {}",
+             {} sizes asked, {} taken, {} given back, {} without memory; {:.1} ms of the recording threads' time, {:.1} ms of it to write them",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -744,8 +739,7 @@ impl Rays {
             n(&c.given_back),
             n(&c.refused),
             n(&c.recording) as f64 / 1e6,
-            n(&c.writing) as f64 / 1e6,
-            super::apart::line()
+            n(&c.writing) as f64 / 1e6
         )
     }
 }

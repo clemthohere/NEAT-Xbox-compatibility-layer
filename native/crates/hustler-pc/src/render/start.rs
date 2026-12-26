@@ -154,7 +154,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let l = lists.clone();
         thread("pc-lists".into(), Box::new(move || l.make_ready()))?;
         queued::start(&device)?;
-        super::apart::start().and_then(|()| super::copies::start()).map_err(|e| format!("PC renderer: a thread: {e}"))?;
+        super::tape::start().and_then(|()| super::copies::start()).map_err(|e| format!("PC renderer: a thread: {e}"))?;
     }
     {
         let (r, mapper) = (r.clone(), r.space.mapper().clone());

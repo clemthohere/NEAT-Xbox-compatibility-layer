@@ -3,8 +3,10 @@
 //! The driver keeps settings by program ("profiles", which its control panel shows too). One of them has no name in NVIDIA's own list, [`SETTING`]:
 //! the bytes the driver keeps programs in, 512 MiB if nothing is set. It has been seen to crash with that when a program has as many of them as this
 //! game. It is read here once at the start, and written if it is less than [`ENOUGH`]. The driver lets only an administrator write it, so the line in
-//! the log says what to do if it is too little; it stays when this program is gone.
+//! the log says what to do if it is too little; it stays when this program is gone. The launcher asks before the first start ([`room_for`]), with
+//! an administrator's word if it takes one.
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -153,9 +155,28 @@ pub(super) fn busy() -> Option<f32> {
     (answer == 0 && states.parts[0][0] & 1 != 0).then_some(states.parts[0][1] as f32)
 }
 
-/// Sees to it that this program's profile has [`ENOUGH`]. The value there was, and the one there is now.
-fn set() -> Result<(u32, u32), Refused> {
-    let path = std::env::current_exe().map_err(|e| e.to_string())?;
+/// What came of [`room_for`].
+#[derive(Debug, PartialEq)]
+pub enum Room {
+    /// So many bytes from the next start on.
+    There(u32),
+    /// Only an administrator may write it.
+    Administrator,
+    /// Nothing to set here: there is no driver of NVIDIA's, or it says why.
+    None(String),
+}
+
+/// Sees to it that the driver keeps enough room for the programs of `program`, which need not run.
+pub fn room_for(program: &Path) -> Room {
+    match set(program) {
+        Ok((_, now)) => Room::There(now),
+        Err(Refused(_, ADMINISTRATORS_ONLY)) => Room::Administrator,
+        Err(Refused(why, _)) => Room::None(why),
+    }
+}
+
+/// Sees to it that the profile of the program at `path` has [`ENOUGH`]. The value there was, and the one there is now.
+fn set(path: &Path) -> Result<(u32, u32), Refused> {
     let mut whole = path.to_str().and_then(text).ok_or("the program's path is too long for the driver")?;
     let name = path.file_name().and_then(|n| n.to_str()).and_then(text).ok_or("the program's name is too long for the driver")?;
     let driver = Driver::load()?;
@@ -231,7 +252,7 @@ pub(super) fn ask_for_room() {
     if cfg!(test) {
         return;
     }
-    let there = set();
+    let there = std::env::current_exe().map_err(|e| Refused::from(e.to_string())).and_then(|path| set(&path));
     if let Ok((before, _)) = &there {
         crate::session::room_for_programs(*before);
     }

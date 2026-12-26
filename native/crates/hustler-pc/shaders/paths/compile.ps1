@@ -10,7 +10,7 @@ if (!$Dxc) {
 if (!$Dxc) { throw 'dxc.exe was not found: install the Windows SDK, or give its path with -Dxc.' }
 if (!(Test-Path (Join-Path (Split-Path $Dxc) 'dxil.dll'))) { throw "no dxil.dll beside $Dxc" }
 
-# file, entry, what is written, options
+# file, entry, what is written, options (with -DSORTED: a ray generation program)
 $all = @'
 path cellsFind cellsFind
 path skin skin
@@ -25,6 +25,8 @@ stages aim aim
 stages shoot shoot
 stages shade shade -DLIGHT_ONES
 stages shadeHeavy shadeHeavy -DHEAVY
+stages shadeSorted shadeSorted -DLIGHT_ONES -DSORTED
+stages shadeSorted heavySorted -DHEAVY -DSORTED
 stages leafSun leafSun
 stages goOn goOn -DGOING
 stages settle settle
@@ -97,7 +99,9 @@ foreach ($each in $jobs) {
     $source, $entry, $name, $options = $each.job
     if ($each.size -eq 'large') { $options = @($options) + '-DBIG' }
     $start = New-Object Diagnostics.ProcessStartInfo $Dxc
-    $start.Arguments = "-T cs_6_6 -E $entry -O3 -Ges -WX -HV 2021 $($options -join ' ') -Fo `"$PSScriptRoot\$($each.size)\$name.dxil`" `"$PSScriptRoot\$source.hlsl`""
+    # (The other programs of the file have no place in a library, which the compiler says of each.)
+    $target = if ($options -contains '-DSORTED') { "-T lib_6_9 -exports $entry -Wno-misplaced-attributes" } else { "-T cs_6_6 -E $entry" }
+    $start.Arguments = "$target -O3 -Ges -WX -HV 2021 $($options -join ' ') -Fo `"$PSScriptRoot\$($each.size)\$name.dxil`" `"$PSScriptRoot\$source.hlsl`""
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardError = $true

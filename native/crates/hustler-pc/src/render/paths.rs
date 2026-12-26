@@ -13,6 +13,7 @@
 //! Everything of the frame lies in one buffer of ours, [`World`], whose layout is `shaders/paths/shared.hlsli`'s. While the setting is off there is no
 //! such buffer, nothing is dispatched and nothing of the engine's is left out.
 pub(super) mod passes;
+mod sorted;
 pub(super) mod tables;
 pub(super) mod told;
 
@@ -105,7 +106,7 @@ impl World {
             Ok::<_, String>((buffer, va))
         };
         let (buffer, va) = made(size.areas().end)?;
-        Ok(World { size, _buffer: buffer, va, orders: [made(256)?, made(256)?, made(256)?] })
+        Ok(World { size, _buffer: buffer, va, orders: [made(sorted::ORDERS)?, made(256)?, made(256)?] })
     }
 }
 

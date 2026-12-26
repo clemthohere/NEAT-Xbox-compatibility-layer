@@ -8,11 +8,13 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::sorted::Sorted;
 use super::tables::Kit;
 use super::{CACHE, CELLS, CELLS_LIT, GRID, HAZE, HINTED, HINTS, RAYS, Size, World};
 use crate::d3d::err;
 use crate::render::plan::Plan;
 use crate::render::rootsig;
+use crate::render::tape::List;
 
 macro_rules! programs {
     ($($program:ident $file:literal $kit:expr,)*) => {
@@ -134,6 +136,8 @@ pub(crate) struct Own {
     root: ID3D12RootSignature,
     kits: Vec<Given>,
     states: Vec<ID3D12PipelineState>,
+    /// The shading once more, where the card puts threads in order.
+    sorted: Option<Sorted>,
 }
 
 static OWN: [OnceLock<Own>; 2] = [OnceLock::new(), OnceLock::new()];
@@ -195,7 +199,9 @@ impl Own {
             }
         });
         let states = made.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err("a program nobody made".into()))).collect::<Result<_, _>>()?;
-        Ok(Own { root, kits, states })
+        let sorted = Sorted::new(device, &root, size);
+        tracing::info!(by_the_card = sorted.is_some(), "path tracing: how its hits are sorted");
+        Ok(Own { root, kits, states, sorted })
     }
 
     pub(crate) fn state(&self, program: Program) -> &ID3D12PipelineState {
@@ -234,7 +240,7 @@ pub(crate) struct Scenes {
 
 /// A list in which programs of ours run on their own root signature.
 pub(crate) struct Run<'a> {
-    list: &'a ID3D12GraphicsCommandList7,
+    list: &'a List<'a>,
     own: &'a Own,
     world: &'a World,
     /// The arguments of so many groups, 12 bytes: the card's own dispatch.
@@ -265,7 +271,7 @@ impl<'a> Run<'a> {
     /// `list` is open and everything named here outlives its execution; `shifts` is the address of the views' shifts ([`crate::render::views`]).
     #[expect(clippy::too_many_arguments, reason = "all of it is the frame's")]
     pub(crate) unsafe fn new(
-        list: &'a ID3D12GraphicsCommandList7,
+        list: &'a List<'a>,
         own: &'a Own,
         world: &'a World,
         indirect: &'a ID3D12CommandSignature,
@@ -278,7 +284,7 @@ impl<'a> Run<'a> {
         // SAFETY: the caller's; the parameters are `RS`'s of `shaders/paths/trace.hlsl`.
         unsafe {
             list.SetComputeRootSignature(&own.root);
-            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, words, 0);
             list.SetComputeRootUnorderedAccessView(1, world.va);
             list.SetComputeRootUnorderedAccessView(2, scenes.places[0]);
             list.SetComputeRootUnorderedAccessView(3, scenes.pool);
@@ -293,7 +299,7 @@ impl<'a> Run<'a> {
 
     unsafe fn word(&self, at: u32, word: u32) {
         // SAFETY: one of the root signature's sixteen.
-        unsafe { self.list.SetComputeRoot32BitConstants(0, 1, (&raw const word).cast(), at) };
+        unsafe { self.list.SetComputeRoot32BitConstants(0, &[word], at) };
     }
 
     /// Runs one, and lets nothing after it begin before it is done.
@@ -326,9 +332,24 @@ impl<'a> Run<'a> {
         // SAFETY: numbers a program of ours wrote ([`Self::count`]).
         unsafe {
             self.list.SetPipelineState(self.own.state(program));
-            self.list.ExecuteIndirect(self.indirect, 1, &self.world.orders[orders as usize].0, at, None, 0);
+            self.list.ExecuteIndirect(self.indirect, 1, &self.world.orders[orders as usize].0, at);
         }
         done(self.list);
+    }
+
+    /// The colour of what the rays met, or of the heavy materials among it.
+    unsafe fn shade(&self, heavy: bool) {
+        // SAFETY: as in `go`; the widths were written with the numbers of groups.
+        unsafe {
+            match &self.own.sorted {
+                Some(sorted) => {
+                    sorted.run(self.list, self.world, heavy);
+                    done(self.list);
+                }
+                None if heavy => self.as_counted(Program::ShadeHeavy, Orders::Rays, 64),
+                None => self.as_counted(Program::Shade, Orders::Rays, 48),
+            }
+        }
     }
 
     /// Everything that waits in the row of rays goes its way: what each meets, its colour, the sun behind leaves, and on from there.
@@ -339,10 +360,10 @@ impl<'a> Run<'a> {
             self.count(Program::Tally);
             self.as_counted(Program::Shoot, Orders::Rays, 0);
             (self.mark)(names[1]);
-            self.as_counted(Program::Shade, Orders::Rays, 48);
+            self.shade(false);
             counted(self.list, false);
             self.count(Program::TallyMore);
-            self.as_counted(Program::ShadeHeavy, Orders::Rays, 64);
+            self.shade(true);
             counted(self.list, false);
             (self.mark)(names[2]);
             self.count(Program::TallyMore);
@@ -362,6 +383,9 @@ impl<'a> Run<'a> {
         // SAFETY: the caller's.
         unsafe {
             (self.mark)("paths: what is set");
+            if let Some(sorted) = &self.own.sorted {
+                sorted.describe(self.list, self.world);
+            }
             self.go(Program::Settings, [1; 3]);
             self.go(Program::Ready, [1; 3]);
             if words[14] & HINTED != 0 {
@@ -468,38 +492,36 @@ impl<'a> Run<'a> {
 /// The lamps near each place: 48 x 48 x 12 of them (`GRID_N` of `shaders/paths/shared.hlsli`), a layer below the other.
 const GRID_GROUPS: [u32; 3] = [48 / 8, 48 * 12 / 8, 1];
 
+/// Where programs of ours run.
+pub(super) const OURS: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_RAYTRACING.0);
+
 const WRITES: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
-    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncBefore: OURS,
+    SyncAfter: OURS,
     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
     AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
 };
 
 /// What a program of ours wrote is seen by the next one.
-pub(crate) fn done(list: &ID3D12GraphicsCommandList7) {
+pub(crate) fn done(list: &List) {
     put(list, &[WRITES]);
 }
 
 /// What compute wrote so far is seen by a program of ours next, or by the engine's, however it reads it.
-pub(crate) fn seen(list: &ID3D12GraphicsCommandList7) {
+pub(crate) fn seen(list: &List) {
     put(list, &[D3D12_GLOBAL_BARRIER { AccessAfter: D3D12_BARRIER_ACCESS_COMMON, ..WRITES }]);
 }
 
 /// Numbers of groups were written and are read by the card's front end next (`now`), or the other way round.
-fn counted(list: &ID3D12GraphicsCommandList7, now: bool) {
+fn counted(list: &List, now: bool) {
     let read = D3D12_GLOBAL_BARRIER { SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, ..WRITES };
     let write = D3D12_GLOBAL_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, AccessBefore: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, ..WRITES };
     if now { put(list, &[WRITES, read]) } else { put(list, &[write]) }
 }
 
-fn put(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: all.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
-    };
-    // SAFETY: a list of the caller's; the barriers live for the call.
-    unsafe { list.Barrier(&[group]) };
+pub(super) fn put(list: &List, all: &[D3D12_GLOBAL_BARRIER]) {
+    // SAFETY: a list of the caller's.
+    unsafe { list.barriers(all, &[]) };
 }
 
 #[cfg(test)]

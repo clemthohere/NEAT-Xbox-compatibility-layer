@@ -1,6 +1,6 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
-use super::super::{apart, records};
+use super::super::{records, tape};
 use super::*;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
@@ -289,7 +289,7 @@ impl Recorder {
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
         let sizes = match before {
             // (With the same sum it is made of the same: the driver says the same, too.)
-            Some(b) if again && apart::on() => b.sizes,
+            Some(b) if again && tape::on() => b.sizes,
             // (Asked now: what the engine was told once may have been for fewer instances.)
             _ => all.sizes(&job.of, &geometries),
         };
@@ -465,7 +465,7 @@ impl Recorder {
         Ok(())
     }
 
-    /// Records everything of a batch: here, or a long one in a list of its own that somebody else writes ([`apart`]).
+    /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
         let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
@@ -489,39 +489,6 @@ impl Recorder {
                     continue;
                 };
                 batch.sizes.push(Size { buffer: buffer.clone(), to, bench: bench.buffer.clone(), from: at - bench.va });
-            }
-        }
-        if apart::takes(batch.builds.len()) && !listing::on() && !crash::on() {
-            // What was recorded so far runs before it, and what comes begins a list behind it.
-            self.end();
-            match r.lists.open(self.compute_queue) {
-                Ok(mut open) => {
-                    open.name = listing::number();
-                    let shared = self.r.clone();
-                    let write = move |open: &mut Open| {
-                        let clock = clock::running();
-                        if let Some(clock) = clock {
-                            clock.mark(open, clock::STRUCTURES, || "structures for rays".into());
-                        }
-                        // (Whatever ran before, as far as it wrote memory: the lists around this one see to the rest.)
-                        rays::barrier(&open.list);
-                        // SAFETY: a list nobody else has; the rest is the caller's.
-                        unsafe { batch.write(&shared.rays, &open.list, |_| {}) };
-                        if let Some(clock) = clock {
-                            clock.close(open);
-                        }
-                        // SAFETY: a list of ours, recorded on this thread.
-                        let closed = unsafe { open.list.Close() };
-                        if let Err(e) = &closed {
-                            shared.why(&format!("a list that does not close: {e}"));
-                        }
-                        closed.is_ok()
-                    };
-                    self.tally.lists += 1;
-                    r.lists.later(apart::give(open, write), self.token);
-                    return;
-                }
-                Err(why) => r.why(&why),
             }
         }
         // SAFETY: the caller's.
@@ -556,7 +523,7 @@ impl Batch {
     ///
     /// # Safety
     /// A list that is open, on the thread that has it; buffers and structures that are there until the card is through with it.
-    unsafe fn write(&self, rays: &Rays, list: &ID3D12GraphicsCommandList7, mut says: impl FnMut(&Build)) {
+    unsafe fn write(&self, rays: &Rays, list: &List, mut says: impl FnMut(&Build)) {
         let since = Instant::now();
         // SAFETY: the caller's; programs of ours, whose root signature has these parameters.
         unsafe {
@@ -567,7 +534,7 @@ impl Batch {
                         last = Some(step.step);
                         list.SetPipelineState(rays.program(step.step));
                     }
-                    list.SetComputeRoot32BitConstants(0, step.words.count, step.words.all.as_ptr().cast(), 0);
+                    list.SetComputeRoot32BitConstants(0, &step.words.all[..step.words.count as usize], 0);
                     list.SetComputeRootShaderResourceView(1, step.from[0]);
                     list.SetComputeRootShaderResourceView(2, step.from[1]);
                     list.SetComputeRootUnorderedAccessView(3, step.to);
@@ -588,17 +555,21 @@ impl Batch {
                 says(b);
                 let flags = if b.again { rays.again(b.of.wanted()) } else { b.of.wanted() };
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
-                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: b.to,
-                    Inputs: rays::inputs(b.of.kind, flags, count, b.instances, &b.geometries),
-                    SourceAccelerationStructureData: if b.again { b.to } else { 0 },
-                    ScratchAccelerationStructureData: b.notes,
-                };
+                let (to, kind, instances, source, notes) = (b.to, b.of.kind, b.instances, if b.again { b.to } else { 0 }, b.notes);
                 let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                     DestBuffer: at,
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
-                list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
+                let build = move |list: &ID3D12GraphicsCommandList7, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]| {
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: to,
+                        Inputs: rays::inputs(kind, flags, count, instances, geometries),
+                        SourceAccelerationStructureData: source,
+                        ScratchAccelerationStructureData: notes,
+                    };
+                    list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
+                };
+                list.tell(&b.geometries, build, true);
             }
             rays::barrier(list);
             for s in &self.sizes {

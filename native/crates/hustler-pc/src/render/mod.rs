@@ -22,7 +22,6 @@
 //! * [`reflex`]: NVIDIA Reflex (the driver's low latency mode) through NVAPI, where the driver has it. [`skodar`]: DLSS frame
 //!   generation through NVIDIA Streamline and its proxy swap chain, where the player asked for it at the start.
 mod ahead;
-mod apart;
 pub mod bindings;
 pub(crate) mod buffers;
 mod cached;
@@ -104,6 +103,7 @@ mod stock;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+mod tape;
 mod tickpace;
 mod tokens;
 mod trial;
@@ -115,6 +115,7 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 
 pub(crate) use files::Landing;
+pub use driver_profile::{Room, room_for};
 pub use prepare::{compile_everything, only_compiles};
 pub use start::{Places, install};
 

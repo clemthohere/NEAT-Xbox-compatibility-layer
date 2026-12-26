@@ -1,7 +1,7 @@
 //! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and which way what was hit
 //! faces looked up.
 use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
-use super::super::super::{apart, records};
+use super::super::super::{records, tape};
 use super::*;
 
 const TRACES: u64 = 0x7ace;
@@ -153,15 +153,15 @@ fn hit(what: u32, z: f32, all: u32) -> Hit {
     Hit { far: z + 10.125, what, all, facing: FACING }
 }
 
-/// Whoever records the builds writes them, and then somebody else does: rays hit the same.
+/// Whoever records the builds makes the calls, and then a tape's player does: rays hit the same.
 #[test]
 fn rays_hit_what_the_engine_described() {
     hit_what_was_described();
-    let before = apart::written();
-    apart::begin(1).unwrap();
+    let before = tape::played();
+    tape::begin(true).unwrap();
     hit_what_was_described();
-    // (Eight rows of builds; what is made smaller is no build.)
-    assert_eq!(apart::written() - before, 8);
+    tape::over();
+    assert!(tape::played() > before + 8);
 }
 
 fn hit_what_was_described() {
