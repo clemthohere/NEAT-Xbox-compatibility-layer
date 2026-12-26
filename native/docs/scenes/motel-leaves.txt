@@ -16,6 +16,8 @@ empty on
 go motel -5362.524 3485.619 66.743 -
 clock 17:00
 weather sunny
+# (The engine's exposure comes to rest before time stands still.)
+wait 15
 freeze on
 ready 60
 wait 35
@@ -30,6 +32,7 @@ wait 10
 go motel -5362.524 3485.619 66.743 -
 clock 17:00
 weather sunny
+wait 15
 freeze on
 ready 60
 wait 35
