@@ -49,6 +49,12 @@
 //   take the next three slices, so reset_mean is given _347 / 2, which its index makes the same slice;
 // - the quad's other pixels copy or average the lanes' means where they have no history, as they did the lanes' rays; in a
 //   flagged tile that does not reset they keep their history, and one fixed pixel of each quad takes the mean.
+// Departure from the translation (blocks of 8x8 pixels at the edges of the lamps' shadows): the first lane of the tile
+// says where the tile's pixels are kept, through group-shared memory, and the other lanes read it at once. The console's
+// wave runs in step, so there the word is always written first; here nothing said so. The wave
+// holds more than one tile, so the words stay where they are, with a wait between the lanes that write and the lanes
+// that read. The same holds for the tile's least and greatest values and its sums, which went through the same memory:
+// the classes have words of their own here (560 and 564 on), so that one wait serves all of them.
 float shadow_atlas_q(float v)
 {
     float s = 63.0f * v;
@@ -5640,26 +5646,28 @@ void comp_main()
         _91[_19213] = 0u;
         uint _19216 = (_19183 + 8u) >> 2u;
         _91[_19216] = 0u;
+        _91[560u + _261] = 4294967295u;
+        _91[564u + _261] = 0u;
+        GroupMemoryBarrierWithGroupSync();
         uint _19218;
         InterlockedMin(_91[_19208], (_19178 < _19167) ? _19178 : _19167, _19218);
         uint _19222 = (_19174 + 2072u) >> 2u;
         uint _19224;
         InterlockedMax(_91[_19222], (_19182 > _19167) ? _19182 : _19167, _19224);
-        uint _19228 = _91[_19208];
-        uint _19229 = _91[_19211];
-        _91[_19208] = 4294967295u;
-        _91[_19211] = 0u;
         uint _19232;
         InterlockedAdd(_91[_19213], uint((_19187 == 0.0f) ? 0.0f : _19188), _19232);
         uint _19237;
         InterlockedAdd(_91[(_19174 + 2056u) >> 2u], uint((_19194 == 0.0f) ? 0.0f : _19195), _19237);
         uint _19238;
-        InterlockedMin(_91[_19208], (_19203 < _19164) ? _19203 : _19164, _19238);
+        InterlockedMin(_91[560u + _261], (_19203 < _19164) ? _19203 : _19164, _19238);
         uint _19239;
-        InterlockedMax(_91[_19222], (_19207 > _19164) ? _19207 : _19164, _19239);
+        InterlockedMax(_91[564u + _261], (_19207 > _19164) ? _19207 : _19164, _19239);
+        GroupMemoryBarrierWithGroupSync();
+        uint _19228 = _91[_19208];
+        uint _19229 = _91[_19211];
         uint _19240 = _91[_19213];
-        uint _19242 = _91[_19208];
-        uint _19243 = _91[_19211];
+        uint _19242 = _91[560u + _261];
+        uint _19243 = _91[564u + _261];
         float _19244 = 1.0f / _15487;
         float _19254 = _15491 * _19244;
         bool _19262 = _19228 == _19229;
@@ -5815,6 +5823,7 @@ void comp_main()
             _91[(_19174 + 2080u) >> 2u] = _19544;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_302, _303)] = asfloat(_263).xxxx;
         }
+        GroupMemoryBarrierWithGroupSync();
         float _19571 = float(_19166);
         uint _19576 = min((((_118 + 576u) >> 5u) << 2u), 2147483584u);
         uint _19578 = (_19174 + 2080u) >> 2u;

@@ -50,6 +50,12 @@
 // - the mean goes where the one ray went: to the lane's pixels, as it is or averaged over the quad by depth, and into the
 //   history (h + (new - h) / n).
 // A tile with neither (its wave keeps its history and it did not come in flagged) runs the program's code unchanged.
+// Departure from the translation (blocks of 8x8 pixels at the edges of the lamps' shadows): the first lane of the tile
+// says where the tile's pixels are kept, through group-shared memory, and the other lanes read it at once. The console's
+// wave runs in step, so there the word is always written first; here nothing said so. The wave
+// holds more than one tile, so the words stay where they are, with a wait between the lanes that write and the lanes
+// that read. The same holds for the tile's least and greatest values and its sums, which went through the same memory:
+// the classes have words of their own here (560 and 564 on), so that one wait serves all of them.
 float shadow_atlas_q(float v)
 {
     float s = 63.0f * v;
@@ -7170,26 +7176,28 @@ void comp_main()
         _92[_22268] = 0u;
         uint _22271 = (_22238 + 16u) >> 2u;
         _92[_22271] = 0u;
+        _92[560u + _237] = 4294967295u;
+        _92[564u + _237] = 0u;
+        GroupMemoryBarrierWithGroupSync();
         uint _22273;
         InterlockedMin(_92[_22263], (_22221 < _22187) ? _22221 : _22187, _22273);
         uint _22277 = (_22213 + 2096u) >> 2u;
         uint _22279;
         InterlockedMax(_92[_22277], (_22229 > _22187) ? _22229 : _22187, _22279);
-        uint _22285 = _92[_22263];
-        uint _22286 = _92[_22266];
-        _92[_22263] = 4294967295u;
-        _92[_22266] = 0u;
         uint _22287;
         InterlockedAdd(_92[_22268], uint((_22246 == 0.0f) ? 0.0f : _22247), _22287);
         uint _22292;
         InterlockedAdd(_92[(_22213 + 2064u) >> 2u], uint((_22257 == 0.0f) ? 0.0f : _22258), _22292);
         uint _22293;
-        InterlockedMin(_92[_22263], (_22256 < _22179) ? _22256 : _22179, _22293);
+        InterlockedMin(_92[560u + _237], (_22256 < _22179) ? _22256 : _22179, _22293);
         uint _22294;
-        InterlockedMax(_92[_22277], (_22245 > _22179) ? _22245 : _22179, _22294);
+        InterlockedMax(_92[564u + _237], (_22245 > _22179) ? _22245 : _22179, _22294);
+        GroupMemoryBarrierWithGroupSync();
+        uint _22285 = _92[_22263];
+        uint _22286 = _92[_22266];
         uint _22295 = _92[_22268];
-        uint _22297 = _92[_22263];
-        uint _22298 = _92[_22266];
+        uint _22297 = _92[560u + _237];
+        uint _22298 = _92[564u + _237];
         float _22299 = 1.0f / _15515;
         float _22308 = _15524 * _22299;
         bool _22317 = _22285 == _22286;
@@ -7348,6 +7356,7 @@ void comp_main()
             _92[(_22213 + 2112u) >> 2u] = _22614;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_287, _286)] = asfloat(_239).xxxx;
         }
+        GroupMemoryBarrierWithGroupSync();
         uint _22644 = min((((_118 + 576u) >> 5u) << 2u), 2147483584u);
         uint _22649 = min((((_118 + 608u) >> 5u) << 2u), 2147483584u);
         uint _22651 = (_22213 + 2112u) >> 2u;

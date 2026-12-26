@@ -10,7 +10,10 @@
 //   before it (header +48, 0x143C) are a host ray query of structure view 0, t248 space1
 //   (559d9f0184e15fe3.compute.views); the title memory by address (t254, u253) that only they
 //   read is not bound;
-// - group-shared bytes 2036-2051, which only the walk wrote, are set at the start.
+// - group-shared bytes 2036-2051, which only the walk wrote, are set at the start;
+// - the lanes wait for each other before they read what others wrote to group-shared memory: the tile's word
+//   and the depths of the traced pixels, then the depths once those of the untraced ones are cleared. The
+//   console's wave runs in step and needs no wait. (Added later than the two changes above.)
 // The rest is the translation as it came: every name is a number of the decompile.
 
 static int _6435;
@@ -2093,6 +2096,7 @@ void comp_main()
             heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_5364, _5365)] = asfloat(_5613).xxxx;
         }
     }
+    GroupMemoryBarrierWithGroupSync();
     uint _5692 = _67[0u];
     if (!(256u > _5692))
     {
@@ -2164,6 +2168,7 @@ void comp_main()
         InterlockedAnd(_67[_5846], ~(65535u << _5849), _5853);
         uint _5854;
         InterlockedOr(_67[_5846], 0u << _5849, _5854);
+        GroupMemoryBarrierWithGroupSync();
         uint _5856 = _5841 + 2050u;
         uint _5867 = ((((7u < _5802) ? 7u : _5802) | _5820) << 1u) + 2052u;
         uint _5875 = _5841 + 2036u;
