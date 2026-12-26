@@ -42,6 +42,21 @@ pub(crate) fn own_program() {
     TITLE_INDEX.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The calling thread's block of the title's static TLS. `None` as
+/// [`title_tls_index`], and on a thread that has no block.
+pub fn title_tls_block() -> Option<usize> {
+    let index = title_tls_index()? as usize;
+    let slots: *const usize;
+    // SAFETY: the thread's TLS array pointer (TEB+58h), a plain load.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) slots, options(nostack, readonly, preserves_flags)) };
+    if slots.is_null() {
+        return None;
+    }
+    // SAFETY: the array has a slot for every TLS index of the process.
+    let block = unsafe { slots.add(index).read() };
+    (block != 0).then_some(block)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///

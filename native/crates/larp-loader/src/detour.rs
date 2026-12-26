@@ -265,7 +265,28 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: as this function's contract.
+    unsafe { retarget(target, 0xE8, old, hook) }
+}
+
+/// [`call_site`] for a jump (`E9`) that ends a function with a call of
+/// another: `hook` is entered with the return address of the jumping
+/// function's caller, and returns there.
+///
+/// # Safety
+/// As [`call_site`], for a direct jump to a function's entry that is taken
+/// with the jumping function's frame gone.
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: as this function's contract.
+    unsafe { retarget(target, 0xE9, old, hook) }
+}
+
+/// Aims the five-byte branch `old` of `opcode` at `target` at `hook`.
+///
+/// # Safety
+/// As [`call_site`] and [`jmp_site`].
+unsafe fn retarget(target: usize, opcode: u8, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -273,7 +294,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

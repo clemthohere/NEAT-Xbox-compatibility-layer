@@ -7,22 +7,29 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod batch_contexts;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
 pub mod exit_game;
 pub mod first_person;
+mod hair;
 pub(crate) mod jobs;
+mod occlusion;
 pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod record_room;
+mod record_sets;
 pub(crate) mod reflections;
 mod small;
 mod tables;
 mod textures;
 pub mod threads;
+mod title_pools;
 pub mod view_angle;
+mod water_order;
 pub(crate) mod weather;
 
 pub use small::leave_out_levels;
@@ -53,6 +60,21 @@ unsafe fn before(base: usize, f: &Function, ours: usize, original: &AtomicUsize,
 unsafe fn change(base: usize, rva: usize, old: &[u8], new: &[u8], what: &str) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
     unsafe { larp_loader::patch(base + rva, old, new) }.map_err(|e| format!("the engine: {what} at +{rva:#x}: {e}"))
+}
+
+/// Whether a switch is on: it is unless the environment says `0`, `off`, `false` or `no`.
+fn on_unless_off(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// How many bytes the program mapped at `base` takes, by its own headers.
+///
+/// # Safety
+/// A program is mapped at `base`.
+unsafe fn image_bytes(base: usize) -> usize {
+    use crate::title::get;
+    // SAFETY: the headers of a mapped program: where its second one begins, and in that one the size of the whole.
+    unsafe { get::<u32>(base + get::<u32>(base + 0x3C) as usize + 0x50) as usize }
 }
 
 /// The calling thread's block of the program's thread-local data (nought: it has none).
@@ -90,6 +112,15 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         // (Exit Game. Optional and on unless asked off in the settings: it steps aside for its standalone mod when that mod, loaded from
         // bin\mods first, has already done the same change, and it does not stop the start when this build's code is not as expected.)
         exit_game::install(base)?;
+        // (From the layer's own side of NEAT: mistakes of the engine's that crash it or show in the picture, and its test of what is hidden in wider
+        // instructions. Each has a switch, and none stops the start: where the code is not as expected the engine's own stays, and the log says so.)
+        record_room::install(base);
+        record_sets::install(base);
+        batch_contexts::install(base);
+        title_pools::install(base);
+        hair::install(base);
+        occlusion::install(base);
+        water_order::install(base, image_bytes(base));
     }
     // (Weather is on by default unless `LARP_WEATHER_FIX=0`; rain only if asked for:
     // `LARP_RAIN_FIX=1` or the setting.)
