@@ -969,7 +969,7 @@ mod tests {
         assert!(!release_asset("other/neat", "v1.2.3", ASSET_NAME, url));
         assert!(!release_asset("example/neat", "v1.2.4", ASSET_NAME, url));
         assert!(!release_asset("example/neat", "v1.2.3", CHECKSUMS_NAME, url));
-        for name in ["native/hustler.exe", "native/shader-replace/raw/0123456789abcdef.compute.dxil"] {
+        for name in ["native/hustler.exe", "native/shader-replace/raw/0123456789abcdef.compute.dxil", "native/shader-replace/meshes/packed/0123456789abcdef.mesh.dxil"] {
             assert_eq!(allowed_release_entry(name).as_deref(), Some(Path::new(name)));
         }
         assert!(allowed_release_entry("native").is_none());

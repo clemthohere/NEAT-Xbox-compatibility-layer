@@ -528,9 +528,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
-    if launch.weather_fix {
-        child.env("LARP_WEATHER_FIX", "1");
-    }
+    // (The native program has it on without a word from us.)
+    child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
     if launch.rain_fix {
         child.env("LARP_RAIN_FIX", "1");
     }
@@ -1667,6 +1666,32 @@ mod tests {
             env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
             Some(runtime.as_os_str())
         );
+    }
+
+    /// The native program has the weather fix on unless it is told otherwise: off has to be said.
+    #[test]
+    fn play_says_whether_the_weather_fix_is_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("neat.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (on, said) in [(true, "1"), (false, "0")] {
+            config.launch.weather_fix = on;
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+            assert_eq!(env[std::ffi::OsStr::new("LARP_WEATHER_FIX")], Some(std::ffi::OsStr::new(said)));
+        }
     }
 
     #[test]

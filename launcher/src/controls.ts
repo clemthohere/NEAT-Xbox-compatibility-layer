@@ -163,12 +163,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'rainFix',
-    label: 'Rain Fix (Experimental)',
-    description: 'Restores missing rainfall during free roam on build 1.0.2.1 while keeping mission and cutscene weather untouched. Off by default.',
-    control: 'toggle',
-  },
-  {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
     description: 'Threads that record the picture for the graphics card. Automatic fits them to your processor.',
@@ -380,7 +374,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'rainFix', 'exit_game_menu']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'rain_fix', 'exit_game_menu']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

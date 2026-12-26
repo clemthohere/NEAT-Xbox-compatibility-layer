@@ -316,7 +316,7 @@ $nativeInclude = Get-ChildItem -LiteralPath (Join-Path $nativeDir 'shaders') -Fi
     Select-Object -First 1
 $nativeFiles = [ordered]@{}
 foreach ($name in $nativePrograms) { $nativeFiles["native/$name"] = Join-Path $nativeOutput $name }
-foreach ($folder in @('', 'raw/')) {
+foreach ($folder in @('', 'raw/', 'meshes/')) {
     foreach ($source in Get-ChildItem -LiteralPath (Join-Path $nativeSource $folder) -File |
             Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs', '.like') {
         $name = if ($source.Extension -eq '.hlsl') { [IO.Path]::ChangeExtension($source.Name, '.dxil') } else { $source.Name }
@@ -332,9 +332,24 @@ foreach ($folder in @('', 'raw/')) {
             throw "Shader metadata '$path' differs from its source. Rebuild before packaging."
         }
         $nativeFiles["native/shader-replace/$folder$name"] = $path
+        # What can be compiled with two halves to a word is there once more (compile_replacements in native/tools/pack-builder).
+        if ($source.Extension -eq '.hlsl' -and
+            ($folder -eq 'meshes/' -or [IO.File]::ReadAllText($source.FullName).Contains('PACKED_HALVES'))) {
+            $path = Join-Path $nativeShaders "${folder}packed/$name"
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
+            $packed = Get-Item -LiteralPath $path
+            if ($packed.Length -lt 32 -or $packed.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+                ($nativeInclude -and $packed.LastWriteTimeUtc -lt $nativeInclude.LastWriteTimeUtc)) {
+                throw "Shader output '$path' is incomplete or stale. Rebuild before packaging."
+            }
+            $nativeFiles["native/shader-replace/${folder}packed/$name"] = $path
+        }
     }
 }
-if (-not ($nativeFiles.Keys -match '/raw/')) { throw 'No raw versions for the native program found.' }
+foreach ($folder in @('raw', 'meshes', 'packed')) {
+    if (-not ($nativeFiles.Keys -match "/$folder/")) { throw "No $folder shaders for the native program found." }
+}
+$nativeFolders = @($nativeFiles.Keys | ForEach-Object { $_.Substring(0, $_.LastIndexOf('/')) } | Sort-Object -Unique)
 
 $package = 'neat-win64'
 $zipName = "$package.zip"
@@ -378,7 +393,7 @@ if (Test-Path -LiteralPath $release) {
             foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force -Recurse) {
                 $entry = 'native' + $file.FullName.Substring($item.FullName.Length).Replace('\', '/')
                 if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                    ($file.PSIsContainer -and $entry -notin 'native/shader-replace', 'native/shader-replace/raw') -or
+                    ($file.PSIsContainer -and $entry -notmatch '^native/shader-replace(/|$)') -or
                     (-not $file.PSIsContainer -and $entry -notmatch '^native/shader-replace/' -and -not $nativeFiles.Contains($entry))) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
                 }
@@ -436,7 +451,7 @@ try {
         Copy-Item -LiteralPath $shader.FullName -Destination $rawDir.FullName
     }
 
-    New-Item -ItemType Directory -Path (Join-Path $payload 'native/shader-replace/raw') -Force | Out-Null
+    foreach ($folder in $nativeFolders) { New-Item -ItemType Directory -Path (Join-Path $payload $folder) -Force | Out-Null }
     foreach ($name in $nativeFiles.Keys) {
         Copy-Item -LiteralPath $nativeFiles[$name] -Destination (Join-Path $payload $name)
     }
