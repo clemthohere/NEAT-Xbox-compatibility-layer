@@ -134,7 +134,8 @@ impl State {
         let rays = &self.r.rays;
         // SAFETY: the caller's.
         unsafe {
-            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 || rays.holds(get(entry + 0x20)) {
+            // (Only what is there is ours: a number alone could be the file's own memory.)
+            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 || rays.at(get(entry + 0x20)).is_some() {
                 return;
             }
             let record = get::<usize>(entry + 0x28);

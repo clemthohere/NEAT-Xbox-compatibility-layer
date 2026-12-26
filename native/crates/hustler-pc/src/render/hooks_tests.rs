@@ -615,21 +615,27 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     let entry = d.m.take(0x78);
     let rays = &d.r.rays;
     ENTRY.store(entry, Relaxed);
-    let registered = |flags: u32, record: usize| {
+    let registered_at = |flags: u32, record: usize, at: u64| {
         put(entry, flags);
         put(entry + 0x18, 0x1111u64);
-        put(entry + 0x20, 0x2222u64);
+        put(entry + 0x20, at);
         put(entry + 0x28, record);
         assert_eq!(register(1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21), entry);
         // SAFETY: the test's entry.
         unsafe { get::<[u64; 2]>(entry + 0x18) }
     };
+    let registered = |flags: u32, record: usize| registered_at(flags, record, 0x2222);
     assert_eq!(registered(0, record), [0x1111, 0x2222], "one the engine builds itself");
     let [_, first] = registered(1 << 9, record);
     assert!(rays.at(first).is_some_and(|(len, _)| len == sizes[0]));
     // (The engine's entries change places from one frame to the next. Another one where this was says nothing about it.)
     let [_, second] = registered(1 << 9, record);
     assert!([first, second].iter().all(|at| rays.at(*at).is_some_and(|(len, _)| len == sizes[0])));
+    // One that has its memory keeps it. A number among ours with nothing of ours there is the file's.
+    assert_eq!(registered_at(1 << 9, record, first)[1], first);
+    let [_, third] = registered_at(1 << 9, record, first + (1 << 30) + 0x100);
+    assert!(![first, second, first + (1 << 30) + 0x100].contains(&third) && rays.at(third).is_some());
+    assert!(rays.given_back(third, ""));
     let gone = d.m.take(0x60);
     let rays = &d.r.rays;
     put(gone, 1u32);

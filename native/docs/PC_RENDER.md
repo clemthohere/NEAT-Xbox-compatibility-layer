@@ -618,6 +618,11 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **Memory.** The engine asks for memory for a structure and gets an address of a reserved buffer of ours (2 GiB, filled as it is dealt out). It is
   the card's own address, so the engine's instance descriptions and views name the right structure without any translation. Sizes come from the
   driver.
+* **Addresses that are nobody else's.** The engine keeps the address of a file's structure in one word, first where its bytes would be unpacked in the
+  file's own memory, then the one we put there; which it is is told by the number. The card deals out its addresses and Windows the program's, and neither
+  knows of the other. In some starts the pool of what is streamed lay where the structures' addresses do. Then every large file that came to lie there
+  was taken for one that has its structure already, and rays went through it (in the log: "a structure without memory of ours", "of a file"). So
+  the same numbers are reserved in the program, before any of the game's code runs; if somebody has them, the card is asked for others (`field.rs`).
 * **The engine's arena.** Structures that change each frame lie in one stretch the engine deals out itself; it gets a stretch of the same buffer.
   The first piece begins where the stretch does and is given back by the same call as the whole stretch: the engine's own allocator is asked which of
   the two is meant. It is asked as well when something is built at an address of the stretch that we know nothing of ("found in the engine's
