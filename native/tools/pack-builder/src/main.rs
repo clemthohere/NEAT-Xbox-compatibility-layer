@@ -1507,6 +1507,10 @@ fn run() -> Result<(), String> {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&i) = usable.get(k) else { break };
+                    // (For the launcher, which shows how far it is.)
+                    if k % 100 == 0 {
+                        println!("PROGRESS {k}/{}", usable.len());
+                    }
                     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         translate_one(i, &found[i], only)
                     }));
