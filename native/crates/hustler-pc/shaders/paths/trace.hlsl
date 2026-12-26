@@ -1183,6 +1183,20 @@ bool lightBeside(RWTexture2D<float4> mask, int2 id)
     return false;
 }
 
+// How far before each surface its rays start, for the sun's and all that follow.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sunStarts(uint3 id : SV_DispatchThreadID)
+{
+    sunHeader();
+    if (any(id.xy >= gSize) || gSize.x * gSize.y > PIXELS) return;
+    float z = sunDepth(id.xy);
+    if (!(z > 0.0) || z > sunReach) return;
+    uint2 fresh = world.Load2(776);
+    gRecordView = fresh.x; gRecordShift = fresh.y;
+    float3 p = sunRay(id.xy) * z;
+    world.Store(OFF_SUN + (id.y * gSize.x + id.x) * 4u, packOuter(outside(p, sunNormal(id.xy), -normalize(p), z)));
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void sunTrace(uint3 id : SV_DispatchThreadID)
@@ -1201,15 +1215,16 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
     float3 n = sunNormal(id.xy), p = sunRay(id.xy) * z, back = -normalize(p);
     float3 s = -normalize(asfloat(world.Load3(880)));
     float sun = 1.0, cast = 1.0;
-    Outer place = (Outer)0;
-    bool known = false;
+    Outer place;
+    uint found = world.Load(OFF_SUN + index * 4u) & 0xffff0000u;
+    unpackOuter(found, place);
+    bool asked = false;
     // Where the title's own passes found shade there is nothing to add, but
     // under leaves: theirs are ours ("sunCompose").
     if (had < 0.02 && (samples >= 2u || !lightBeside(mask, int2(id.xy)))) sun = 0.0;
     else if (strength > 0.0)
     {
-        place = outside(p, n, back, z);
-        known = true;
+        asked = true;
         float3 o = startOf(place, p, n, back, z);
         float2 u = evenly(id.xy, gTick, uint2(0x9e3779b9u, 0x7f4a7c15u));
         float3 side = normalize(cross(abs(s.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), s)), up = cross(s, side);
@@ -1230,9 +1245,9 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
     }
     // Of trees somebody has the title's shade, not both one upon the other: a
     // quarter says so.
-    bool leafy = known && sun == 0.0 && ((cast > 0.5 && cast < 0.7 && samples >= 1u) || (cast > 0.7 && cast < 0.9));
+    bool leafy = asked && sun == 0.0 && ((cast > 0.5 && cast < 0.7 && samples >= 1u) || (cast > 0.7 && cast < 0.9));
     if (place.person && leafy) sun = 1.0;
-    world.Store(OFF_SUN + index * 4u, packSun(sun, place.person ? (leafy ? 0.25 : 0.0) : cast) | aside | (known ? packOuter(place) : 0u));
+    world.Store(OFF_SUN + index * 4u, packSun(sun, asked && place.person ? (leafy ? 0.25 : 0.0) : cast) | aside | found);
 }
 
 // Ours in place of the title's, as far as it is known.

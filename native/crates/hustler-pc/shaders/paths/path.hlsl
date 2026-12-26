@@ -629,9 +629,8 @@ float throughOf(float thin)
     return thin > 0.0 ? 0.75 * e * (e * e + 3.0) : 0.0;
 }
 float frontOf(float thin) { return 1.0 - 0.6 * saturate(thin + thin); }
-// "asked": how far before the surface its rays start is known already, from
-// the sun's pass or from the one before.
-Place place(uint2 id, uint index, uint4 g, float z, bool asked)
+// (How far before the surface its rays start is known: "sunStarts" or "starts" asked.)
+Place place(uint2 id, uint index, uint4 g, float z)
 {
     Place o;
     Pixel s;
@@ -641,13 +640,8 @@ Place place(uint2 id, uint index, uint4 g, float z, bool asked)
     // Normal maps lean surfaces away from the eye: never quite.
     s.nv = dot(s.n, s.back);
     if (s.nv < 0.02) { s.n = normalize(s.n + s.back * (0.02 - s.nv)); s.nv = max(dot(s.n, s.back), 0.02); }
-    uint kept = world.Load(OFF_SUN + index * 4u);
     Outer outer;
-    if (!unpackOuter(kept, outer) || !asked)
-    {
-        outer = outside(s.p, s.g, s.back, z);
-        world.Store(OFF_SUN + index * 4u, (kept & 65535u) | packOuter(outer));
-    }
+    unpackOuter(world.Load(OFF_SUN + index * 4u), outer);
     s.person = outer.person;
     s.from = startOf(outer, s.p, s.g, s.back, z);
     o.leaf = false;
@@ -736,9 +730,7 @@ void paths(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 grou
     float z = asfloat(g.x);
     if (z > 0.0 && z < farFade)
     {
-        // The sun's pass came before the frame was counted.
-        bool asked = world.Load(OFF_SLOT + 1040u) + 1u == gTick && world.Load(896) == 1u && all(world.Load2(900) == gFull);
-        Place o = place(id.xy, index, g, z, asked);
+        Place o = place(id.xy, index, g, z);
         Pixel s = o.s, c = o.c;
         float start = s.person ? 0.03 : 0.0, top = clampMax * gLevel / max(gCam.exposure, 1e-20);
         float3 light = 0, gleam = 0, other = 0;
