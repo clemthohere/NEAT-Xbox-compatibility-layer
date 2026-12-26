@@ -97,6 +97,7 @@ pub(crate) mod resources;
 mod sampler_places;
 mod samplers;
 mod sizes;
+pub(crate) mod sharpen;
 pub(crate) mod skodar;
 pub(crate) mod xess;
 pub(crate) mod slow;

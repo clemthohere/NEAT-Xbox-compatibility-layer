@@ -69,7 +69,7 @@ const QUERY_PHASE_COUNT: u64 = 0x0001_0004;
 const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
 const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 /// `FFX_UPSCALE_ENABLE_*` create flags.
-const FFX_HDR: u32 = 1 << 0;
+pub(super) const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
 pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
@@ -1153,7 +1153,7 @@ fn create_flags(input: &Inputs) -> i32 {
 }
 
 /// One texture's change of layout, for [`turn`].
-struct Turn {
+pub(super) struct Turn {
     resource: *mut c_void,
     from: D3D12_BARRIER_LAYOUT,
     to: D3D12_BARRIER_LAYOUT,
@@ -1164,7 +1164,7 @@ struct Turn {
 }
 
 /// Puts one barrier call of layout changes into `list`. The resources whole: DLSS reads and writes whole textures.
-fn turn(list: &ID3D12GraphicsCommandList7, changes: &[Turn]) {
+pub(super) fn turn(list: &ID3D12GraphicsCommandList7, changes: &[Turn]) {
     let barriers: Vec<D3D12_TEXTURE_BARRIER> = changes
         .iter()
         .map(|c| D3D12_TEXTURE_BARRIER {
@@ -1190,7 +1190,7 @@ fn turn(list: &ID3D12GraphicsCommandList7, changes: &[Turn]) {
 }
 
 /// What DLSS reads comes from `COMMON`, where the recorder keeps every texture between its lists, and what it writes goes there.
-fn srv_turn(resource: *mut c_void, to_srv: bool) -> Turn {
+pub(super) fn srv_turn(resource: *mut c_void, to_srv: bool) -> Turn {
     if to_srv {
         Turn {
             resource,
@@ -1215,7 +1215,7 @@ fn srv_turn(resource: *mut c_void, to_srv: bool) -> Turn {
 }
 
 /// The output's turn, to unordered access and back.
-fn uav_turn(resource: *mut c_void, to_uav: bool) -> Turn {
+pub(super) fn uav_turn(resource: *mut c_void, to_uav: bool) -> Turn {
     const WRITTEN: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0);
     if to_uav {
         Turn {

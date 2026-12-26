@@ -649,6 +649,14 @@ draws a triangle into the next buffer of the window: the engine's picture, its i
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
+### Sharpening
+
+What DLSS makes is sharpened before the engine goes on with it (`sharpen.rs`; the player's `upscaler_sharpening`, 0.2 where nothing is said, and
+`upscaler_sharpener`: AMD's RCAS, or its CAS). DLSS writes a texture of ours then, and the filter (`shaders/sharpen.hlsl`) writes from there into the
+engine's, so no picture is copied. The engine's picture is linear light at that point: the filter works on a scale that is even to the eye, and holds what
+comes out to a little over the brightest of its neighbours. The programs are compiled on a thread when they are first wanted; until then, and where they
+cannot be made, DLSS writes where the engine wants it.
+
 ### Panels
 
 `src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), and the player's settings (F10). Nothing of a panel is
