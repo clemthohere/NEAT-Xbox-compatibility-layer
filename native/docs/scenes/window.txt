@@ -5,10 +5,10 @@
 #   trees-1, -2, -4, -8        the title's own, twice as far (what holds in play), four times, eight times. Is the tree a real one from trees-2 on, and is none
 #                              there twice or missing? What does it cost: the frame's time and the passes that trace in the last 5 s before each
 #                              shot, and the line "what rays can hit, gathered"
-# And the letters on the lorry beside it, 6 to 8 pixels from dark to light where edges take 2. In play their pictures are as fine as the finished picture
-# shows them, some two levels finer than the title's:
-#   levels-0, -1, in-play      sharper letters? And no more noise in the pavement and on walls that are mirrored: a picture read too fine flickers,
-#                              so two shots one second apart
+# And letters on what drives or stands in the street, 6 to 8 pixels from dark to light where edges take 2 (build 8). In play the pictures on things in
+# mirrors are as fine as the finished picture shows them, some two levels finer than the title's. The street has traffic for that, so what is in the
+# window is not the same in every run: compare the four shots of one run, on any letters, plates or grilles in it.
+#   levels-0, in-play          sharper? Each twice, one second apart: a picture read too fine flickers, which the two show against each other
 # Keep the cuts, not the pictures.
 empty on
 go motel -5362.524 3485.619 66.743 -
@@ -30,13 +30,16 @@ shot trees-4
 set mirror_trees 8
 wait 15
 shot trees-8
-set mirror_trees 2
+set mirror_trees default
 set mirror_levels 0
-wait 15
+freeze off
+empty off
+wait 40
+freeze on
+wait 10
 shot levels-0
-set mirror_levels 1
-wait 5
-shot levels-1
+wait 1
+shot levels-0-again
 set mirror_levels default
 wait 5
 shot in-play
