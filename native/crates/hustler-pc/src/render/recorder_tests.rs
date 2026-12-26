@@ -595,6 +595,19 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         d.rec.dispatch([1, 1, 1], None);
         d.rec.tell();
         assert_eq!([&d.r.counts.tables, &d.r.counts.table_words, &d.r.counts.runs].map(|c| c.load(Relaxed)), before);
+        // (The engine says no wait here, and both write the same words: this one is the test's.)
+        let all = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let wait = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+        };
+        d.rec.open.as_ref().unwrap().list.Barrier(&[wait]);
         // Other constants for the next one: the table is another, and only it.
         d.arena_words(0x300, &[0, 99]);
         d.constants(1, ARENA + 0x300, 16);
