@@ -2215,11 +2215,6 @@ impl Recorder {
             let value = self.r.views.card(SYSTEM).ptr;
             self.set(list, n, param, Kind::Views, value);
         }
-        if let Some([mesh, pixel]) = plan.records {
-            let records = super::through::address();
-            self.set(list, n, mesh, Kind::Unordered, records);
-            self.set(list, n, pixel, Kind::Shader, records);
-        }
         for stage in &plan.stages {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, roots, plan, stage, quad) };

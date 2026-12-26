@@ -8,15 +8,14 @@
 //! It is mapped, not read: 800 MB of which a place of the game needs a few dozen, and the driver takes the code from where it lies.
 //! A program's binding data is read when it is first asked for and kept.
 //!
-//! Of the forms eight are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
+//! Of the forms seven are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose. [`RAW`] is other code
 //! for a compute program written by hand, bound as its usual form too ([`super::raw_shadows`]). [`PACKED`] is one half of a pair of which the
 //! card holds more groups of the mesh program at a time ([`super::meshtrim`]), bound so too, and [`WRITTEN`] and [`WRITTEN_PACKED`] are a mesh
 //! program written by hand for the place of the usual form and of the packed one. [`OTHER`] is a whole program with bindings of its own: the
-//! translation where the usual form is written by hand, and the other way round for those that make the picture for a screen in HDR. [`MEMORY`] is
-//! one half of a pair whose values go through the card's memory ([`super::through`]): bound as its usual form, and to that memory.
+//! translation where the usual form is written by hand, and the other way round for those that make the picture for a screen in HDR.
 use std::cmp::Ordering;
 use std::fs::File;
 use std::ops::Deref;
@@ -52,8 +51,6 @@ const WRITTEN: u8 = 5;
 const WRITTEN_PACKED: u8 = 6;
 /// Of a program there is a translation of and one written by hand: the one that is not the usual form.
 const OTHER: u8 = 7;
-/// One half of a mesh and pixel pair whose values go from one to the other through the card's memory.
-const MEMORY: u8 = 8;
 
 /// Whether the mesh programs written by hand run in the place of their translations. `LARP_NATIVE_MESHES=0`: the translations do.
 fn written_meshes() -> bool {
@@ -263,12 +260,6 @@ impl Pack {
         self.second(hash, stage).is_none().then(|| self.other(hash, stage, "-packed").or_else(packed)).flatten()
     }
 
-    /// The code of program `hash` as half of a pair whose values go through the card's memory, where the pack has it so; what it reads besides stands
-    /// with the usual form.
-    pub fn through_memory(&self, hash: u64, stage: Stage) -> Option<Code> {
-        self.second(hash, stage).is_none().then(|| self.entry((hash, stage, MEMORY)).map(|e| self.code(e))).flatten()
-    }
-
     /// The mesh program written by hand for the place of `hash`, if the pack has one and the translation is not asked for.
     fn ours(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {
         let wanted = stage == Stage::Mesh && written_meshes();
@@ -325,7 +316,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if matches!(form, USUAL | JOINED | RAW | PACKED | WRITTEN | WRITTEN_PACKED | OTHER | MEMORY) {
+        if matches!(form, USUAL | JOINED | RAW | PACKED | WRITTEN | WRITTEN_PACKED | OTHER) {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
@@ -434,15 +425,6 @@ pub(crate) mod tests {
         assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], &pack.packed(7, Stage::Pixel).unwrap()[..]), (&b"usual"[..], &b"packed"[..]));
         assert!(pack.packed(8, Stage::Pixel).is_none() && pack.packed(7, Stage::Quad).is_none());
         assert_eq!(pack.programs().count(), 2);
-    }
-
-    #[test]
-    fn a_program_can_be_half_of_a_pair_with_its_values_in_memory() {
-        let words = Data::of(PIXEL).with_words(3).written();
-        let pack = pack("memory", &[(7, 2, USUAL, words.clone(), b"usual".to_vec()), (7, 2, MEMORY, vec![], b"memory".to_vec()), (8, 2, USUAL, words, b"usual".to_vec())]);
-        assert_eq!(&pack.through_memory(7, Stage::Pixel).unwrap()[..], b"memory");
-        assert_eq!(&pack.program(7, Stage::Pixel).unwrap().code[..], b"usual");
-        assert!(pack.through_memory(8, Stage::Pixel).is_none() && pack.through_memory(7, Stage::Mesh).is_none());
     }
 
     #[test]

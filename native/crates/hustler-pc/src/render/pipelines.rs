@@ -42,7 +42,7 @@ use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::tape::List;
-use super::{joined, meshtrim, micromaps, rectangles, rootsig, sampler_places, slow, through, values};
+use super::{joined, meshtrim, micromaps, rectangles, rootsig, sampler_places, slow, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -276,7 +276,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), writes_any: false, named: false, system: None, records: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), writes_any: false, named: false, system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -501,7 +501,7 @@ impl Pipelines {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
+        let (first, pixel) = recipe.programs.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
         Ok(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
     }
 
@@ -517,7 +517,7 @@ impl Pipelines {
     pub(super) fn trial(&self, of: &Pipeline, quad: bool, from: Option<&HashMap<Name, Vec<u8>>>, library: Option<&ID3D12PipelineLibrary1>) -> Result<Trial, String> {
         let s = &*self.shared;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.code(&s.pack)?;
+        let (first, pixel) = recipe.programs.code(&s.pack)?;
         let name = recipe.name_with(&first, pixel.as_deref());
         let given = match from {
             Some(from) => from.get(&name).cloned(),
@@ -704,16 +704,7 @@ impl Shared {
             Pixel::Of(p) => stages.push((p.stage, &p.bindings)),
             Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
         }
-        // (Where the two addresses more have no room, the values go as they did.)
-        let mut memory = programs.through_memory(&self.device, &self.pack);
-        let with_records = memory.as_ref().and_then(|_| rootsig::build_for(&stages, inputs, true).ok());
-        let rootsig::Signature { bytes, plan } = match with_records {
-            Some(signature) => signature,
-            None => {
-                memory = None;
-                rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?
-            }
-        };
+        let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
         let name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
         // (The places of its samplers are part of the name: what was kept under another assignment is not read, [`sampler_places::places`].)
         let samplers: Vec<_> = stages.iter().map(|&(_, b)| &b.static_samplers[..]).collect();
@@ -727,7 +718,7 @@ impl Shared {
         // (Told to the driver, so part of the name as well.)
         let traces = plan.stages.iter().any(|s| !s.structures.is_empty()) && micromaps::usable(&self.device);
         let name = if traces { compiled::name(name, b"micromaps") } else { name };
-        Ok((plan, Recipe { signature, programs, memory, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting, traces }))
+        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting, traces }))
     }
 
     /// The one object of a root signature, and of a plan over it.
@@ -960,14 +951,6 @@ impl Programs {
         Ok(packed().unwrap_or((first, pixel)))
     }
 
-    /// The two programs in the form whose values go through the card's memory, where that is worth it ([`through`]).
-    fn through_memory(&self, device: &ID3D12Device, pack: &Pack) -> Option<(Code, Code)> {
-        let (Stage::Mesh, Pixel::Of(pixel)) = (self.first.stage, &self.pixel) else { return None };
-        let pair = through::pair(device, pack, self.first.hash, pixel.hash, pixel.stage)?;
-        let (usual, taken) = self.code(pack).ok()?;
-        through::worth(&usual, taken.as_deref()?).then_some(pair)
-    }
-
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
     fn unpacked(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
         let first = &self.first;
@@ -1022,8 +1005,6 @@ impl std::ops::Deref for Taken {
 struct Recipe {
     signature: ID3D12RootSignature,
     programs: Programs,
-    /// The two programs, if their values go through the card's memory ([`through`]).
-    memory: Option<(Code, Code)>,
     rectangles: Rectangles,
     /// As the card takes it ([`Shared::state_of`]). None for a compute program.
     graphics: Option<Graphics>,
@@ -1036,18 +1017,10 @@ struct Recipe {
 }
 
 impl Recipe {
-    /// The code of the first program and of the pixel program, in the forms this one is made of.
-    fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
-        match &self.memory {
-            Some((mesh, pixel)) => Ok((mesh.clone(), Some(Taken::Of(pixel.clone())))),
-            None => self.programs.code(pack),
-        }
-    }
-
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
         let make = || {
-            let (first, pixel) = self.code(pack)?;
+            let (first, pixel) = self.programs.code(pack)?;
             let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
             let name = self.name_with(&first, pixel.as_deref());
             if let Some(blob) = compiled.get(name) {
@@ -1058,11 +1031,7 @@ impl Recipe {
             }
             self.compile(device, &first, pixel.as_deref(), compiled, name).map(|state| (state, false))
         };
-        let made = make().map_err(|why: String| format!("{}: {why}", self.programs));
-        if made.is_ok() && self.memory.is_some() {
-            through::made_one();
-        }
-        made
+        make().map_err(|why: String| format!("{}: {why}", self.programs))
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
@@ -1079,7 +1048,7 @@ impl Recipe {
     /// Has the driver do what is missing. `Ok(false)`: nothing was.
     fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
         let keep = || {
-            let (first, pixel) = self.code(pack)?;
+            let (first, pixel) = self.programs.code(pack)?;
             let name = self.name_with(&first, pixel.as_deref());
             let missing = self.missing(name, compiled, finished);
             if missing == Missing::Nothing {

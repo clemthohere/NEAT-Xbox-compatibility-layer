@@ -114,7 +114,6 @@ pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
 mod tape;
-pub mod through;
 mod tickpace;
 mod tokens;
 mod trial;
