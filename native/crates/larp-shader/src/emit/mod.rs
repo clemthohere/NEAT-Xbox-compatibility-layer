@@ -1247,6 +1247,12 @@ pub fn translate_through_memory(container: &[u8]) -> Result<HostShader, ShaderEr
     lower::with_ring(|| translate(container))
 }
 
+/// [`translate_through_memory`] of a pixel program as the variant that takes the quad sample mask
+/// ([`translate_quad_masked`]).
+pub fn translate_quad_masked_through_memory(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_ring(|| translate_quad_masked(container))
+}
+
 /// The values (dwords) the vertex or mesh program of `container` hands on for a vertex, without the
 /// system's: what [`translate_through_memory`] would keep in memory.
 pub fn values_handed_on(container: &[u8]) -> u32 {

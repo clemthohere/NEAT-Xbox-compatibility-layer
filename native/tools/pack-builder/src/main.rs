@@ -182,6 +182,9 @@ const FORM_WRITTEN: u8 = 5;
 const FORM_WRITTEN_PACKED: u8 = 6;
 /// Of a program there is a translation of and one written by hand: the one that is not the usual form, with bindings of its own.
 const FORM_OTHER: u8 = 7;
+/// One half of a mesh and pixel pair whose values go from one to the other through the card's memory (`render/through.rs`): code alone, bound as the
+/// usual form is, and to that memory.
+const FORM_MEMORY: u8 = 8;
 /// The PC renderer's view heap (`render/views.rs`: `SLOTS`, `TITLE`/`NULL`).
 const VIEW_SLOTS: u32 = 1_000_000;
 const VIEW_TITLE: u32 = 606_782;
@@ -1299,6 +1302,22 @@ fn packed_one(f: &Found, stage: u8, usual: &EntryOut, by_hand: bool) -> Option<V
     e.ok().filter(|e| e.bindings == usual.bindings).map(|e| e.code)
 }
 
+/// The code of program `f` as half of a pair whose values go through the card's memory, for `stage`, that is bound as `usual` is but for that memory.
+/// None where a program cannot be one: it has no such values, writes memory, or is written by hand.
+fn memory_one(f: &Found, stage: u8, usual: &EntryOut) -> Option<Vec<u8>> {
+    emit::reads_views_by_number();
+    let make = || if stage == STAGE_QUAD { emit::translate_quad_masked_through_memory(&f.bytes) } else { emit::translate_through_memory(&f.bytes) };
+    let mut host = as_usual(make).ok()?;
+    let views = if stage == STAGE_MESH { &mut host.root_uavs } else { &mut host.root_srvs };
+    let before = views.len();
+    views.retain(|&register| register != emit::SLOT_RING);
+    if views.len() + 1 != before {
+        return None;
+    }
+    let e = finished(f.hash, stage, host, false, None, !emit::reads_views_by_number());
+    e.ok().filter(|e| e.bindings == usual.bindings).map(|e| e.code)
+}
+
 /// Every program of `list`, as `(stage number in the list, hash)` pairs.
 fn parse_pipelines(data: &[u8]) -> Result<Vec<Vec<(u8, u64)>>, String> {
     let mut r = data
@@ -1935,6 +1954,8 @@ fn run() -> Result<(), String> {
             },
         );
         notes.iter().for_each(|note| println!("meshes       {note}"));
+        let note = meshes::through_memory(&mut entries, &pairs_of(pipes), &joined_keys, jobs, |hash, stage, usual| memory_one(&found[*place.get(&hash)?], stage, usual));
+        println!("meshes       {note}");
     }
     let written = entries.iter().filter(|e| e.form == FORM_WRITTEN).count();
     println!("meshes       {written} written by hand, {} of them with two halves to a word too", entries.iter().filter(|e| e.form == FORM_WRITTEN_PACKED).count());

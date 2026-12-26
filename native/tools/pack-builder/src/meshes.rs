@@ -16,12 +16,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use hustler_pc::render::{meshtrim, values};
+use hustler_pc::render::{meshtrim, through, values};
 use larp_gpu::shader_replace;
 use larp_shader::emit::HostShader;
 use larp_shader::{Container, FourCC};
 
-use super::{EntryOut, FORM_JOINED, FORM_PACKED, FORM_USUAL, FORM_WRITTEN, FORM_WRITTEN_PACKED, STAGE_MESH, STAGE_PIXEL, STAGE_QUAD};
+use super::{EntryOut, FORM_JOINED, FORM_MEMORY, FORM_PACKED, FORM_USUAL, FORM_WRITTEN, FORM_WRITTEN_PACKED, STAGE_MESH, STAGE_PIXEL, STAGE_QUAD};
 
 /// The folder in `shaders/replace` with the mesh programs written by hand, and the one their compiled versions with two halves to a word go into, as
 /// do those of `shaders/replace` itself that can be compiled so (they ask for [`ASKS`]).
@@ -120,41 +120,9 @@ pub fn pack_pairs(
     make: impl Fn(u64, u8, &EntryOut) -> Option<Vec<u8>> + Sync,
     written_packed: impl Fn(u64, &EntryOut) -> Result<Option<Vec<u8>>, String>,
 ) -> Vec<String> {
-    let at: HashMap<Key, usize> = entries.iter().enumerate().map(|(i, e)| ((e.hash, e.stage, e.form), i)).collect();
-    let code = |key: Key| at.get(&key).map(|&i| &entries[i].code[..]);
-    // The two programs as the renderer puts them together without this.
-    let both = |mesh: u64, pixel: u64| match joined.get(&(mesh, pixel)) {
-        Some(&key) => Some((code((key, STAGE_MESH, FORM_JOINED))?, code((pixel, STAGE_PIXEL, FORM_JOINED))?)),
-        None => Some((code((mesh, STAGE_MESH, FORM_USUAL))?, code((pixel, STAGE_PIXEL, FORM_USUAL))?)),
-    };
-    let (mut whole, mut trimmed) = (0, 0);
-    let mut tight = Vec::new();
-    for &(mesh, pixel) in pairs {
-        let Some((m, p)) = both(mesh, pixel) else { continue };
-        whole += 1;
-        trimmed += usize::from(meshtrim::leaves_out(m, p));
-        if let Some(room) = meshtrim::room(m, p).filter(|&room| room < meshtrim::ENOUGH) {
-            tight.push((mesh, pixel, room));
-        }
-    }
-    let wanted: BTreeSet<(u64, u8)> =
-        tight.iter().flat_map(|&(mesh, pixel, _)| [(mesh, STAGE_MESH), (pixel, STAGE_PIXEL), (pixel, STAGE_QUAD)]).filter(|&(hash, stage)| at.contains_key(&(hash, stage, FORM_USUAL))).collect();
-    let wanted: Vec<_> = wanted.into_iter().collect();
-    let (next, made) = (AtomicUsize::new(0), Mutex::new(HashMap::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.min(wanted.len()) {
-            scope.spawn(|| {
-                while let Some(&(hash, stage)) = wanted.get(next.fetch_add(1, Relaxed)) {
-                    let usual = &entries[at[&(hash, stage, FORM_USUAL)]];
-                    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(hash, stage, usual))).ok().flatten();
-                    if let Some(code) = code {
-                        made.lock().unwrap_or_else(|e| e.into_inner()).insert((hash, stage), code);
-                    }
-                }
-            });
-        }
-    });
-    let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
+    let at = places(entries);
+    let Tight { whole, trimmed, pairs: tight } = tight(entries, &at, pairs, joined);
+    let mut made = made(entries, &at, &tight, jobs, make);
     let mut keep: BTreeSet<(u64, u8)> = BTreeSet::new();
     let mut packed = 0;
     for &(mesh, pixel, room) in &tight {
@@ -205,6 +173,119 @@ pub fn pack_pairs(
     entries.retain(|e| !(e.form == FORM_WRITTEN && gone.contains(&e.hash)));
     entries.append(&mut more);
     notes
+}
+
+/// Where each program of the pack stands among `entries`.
+fn places(entries: &[EntryOut]) -> HashMap<Key, usize> {
+    entries.iter().enumerate().map(|(i, e)| ((e.hash, e.stage, e.form), i)).collect()
+}
+
+/// The pairs of which the card holds few groups.
+struct Tight {
+    /// How many pairs there are, and how many of them leave out what is not read.
+    whole: usize,
+    trimmed: usize,
+    /// Mesh program, pixel program, and how many groups.
+    pairs: Vec<(u64, u64, u32)>,
+}
+
+fn tight(entries: &[EntryOut], at: &HashMap<Key, usize>, pairs: &BTreeSet<(u64, u64)>, joined: &HashMap<(u64, u64), u64>) -> Tight {
+    let code = |key: Key| at.get(&key).map(|&i| &entries[i].code[..]);
+    // The two programs as the renderer puts them together without this.
+    let both = |mesh: u64, pixel: u64| match joined.get(&(mesh, pixel)) {
+        Some(&key) => Some((code((key, STAGE_MESH, FORM_JOINED))?, code((pixel, STAGE_PIXEL, FORM_JOINED))?)),
+        None => Some((code((mesh, STAGE_MESH, FORM_USUAL))?, code((pixel, STAGE_PIXEL, FORM_USUAL))?)),
+    };
+    let mut out = Tight { whole: 0, trimmed: 0, pairs: Vec::new() };
+    for &(mesh, pixel) in pairs {
+        let Some((m, p)) = both(mesh, pixel) else { continue };
+        out.whole += 1;
+        out.trimmed += usize::from(meshtrim::leaves_out(m, p));
+        if let Some(room) = meshtrim::room(m, p).filter(|&room| room < meshtrim::ENOUGH) {
+            out.pairs.push((mesh, pixel, room));
+        }
+    }
+    out
+}
+
+/// What `make` makes of the programs of these pairs, those with a mask among them.
+fn made(
+    entries: &[EntryOut],
+    at: &HashMap<Key, usize>,
+    pairs: &[(u64, u64, u32)],
+    jobs: usize,
+    make: impl Fn(u64, u8, &EntryOut) -> Option<Vec<u8>> + Sync,
+) -> HashMap<(u64, u8), Vec<u8>> {
+    let wanted: BTreeSet<(u64, u8)> =
+        pairs.iter().flat_map(|&(mesh, pixel, _)| [(mesh, STAGE_MESH), (pixel, STAGE_PIXEL), (pixel, STAGE_QUAD)]).filter(|&(hash, stage)| at.contains_key(&(hash, stage, FORM_USUAL))).collect();
+    let wanted: Vec<_> = wanted.into_iter().collect();
+    let (next, made) = (AtomicUsize::new(0), Mutex::new(HashMap::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(wanted.len()) {
+            scope.spawn(|| {
+                while let Some(&(hash, stage)) = wanted.get(next.fetch_add(1, Relaxed)) {
+                    let usual = &entries[at[&(hash, stage, FORM_USUAL)]];
+                    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(hash, stage, usual))).ok().flatten();
+                    if let Some(code) = code {
+                        made.lock().unwrap_or_else(|e| e.into_inner()).insert((hash, stage), code);
+                    }
+                }
+            });
+        }
+    });
+    made.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The pairs of which the card holds few groups once more, as programs whose values go from one to the other through the card's memory
+/// (`render/through.rs`), put behind `entries`. `make` translates a program so, bound as the usual form of that stage but for that memory, and says None
+/// where that cannot be. What was done, for the log.
+pub fn through_memory(
+    entries: &mut Vec<EntryOut>,
+    pairs: &BTreeSet<(u64, u64)>,
+    joined: &HashMap<(u64, u64), u64>,
+    jobs: usize,
+    make: impl Fn(u64, u8, &EntryOut) -> Option<Vec<u8>> + Sync,
+) -> String {
+    let at = places(entries);
+    let Tight { pairs: tight, .. } = tight(entries, &at, pairs, joined);
+    let mut made = made(entries, &at, &tight, jobs, make);
+    let mut keep: BTreeSet<(u64, u8)> = BTreeSet::new();
+    // (What stands in the way, by what is missing: the mesh program, the pixel program, one that fits the other.)
+    let (mut done, mut without) = (0, [0; 3]);
+    for &(mesh, pixel, _) in &tight {
+        let (m, p) = (made.get(&(mesh, STAGE_MESH)), made.get(&(pixel, STAGE_PIXEL)));
+        // (As above, a pixel program needs both of its forms so.)
+        let quad = made.contains_key(&(pixel, STAGE_QUAD)) || !at.contains_key(&(pixel, STAGE_QUAD, FORM_USUAL));
+        match (m, p.filter(|_| quad)) {
+            (None, _) => without[0] += 1,
+            (_, None) => without[1] += 1,
+            (Some(m), Some(p)) if !through::fits(m, p) => without[2] += 1,
+            _ => {
+                done += 1;
+                keep.extend([(mesh, STAGE_MESH), (pixel, STAGE_PIXEL), (pixel, STAGE_QUAD)]);
+            }
+        }
+    }
+    let mut more = Vec::new();
+    for &(hash, stage) in &keep {
+        let Some(code) = made.remove(&(hash, stage)) else { continue };
+        let mark = entries[at[&(hash, stage, FORM_USUAL)]].mark;
+        more.push(EntryOut { hash, stage, form: FORM_MEMORY, mark, bindings: Vec::new(), code });
+    }
+    let bytes: usize = more.iter().map(|e| e.code.len()).sum();
+    let note = format!(
+        "{done} of the {} pairs with fewer than {} groups can hand their values on through the card's memory ({} programs, {:.1} MiB); not {} for the mesh program, {} for the \
+         pixel program, {} because the two do not fit",
+        tight.len(),
+        meshtrim::ENOUGH,
+        more.len(),
+        bytes as f64 / f64::from(1 << 20),
+        without[0],
+        without[1],
+        without[2],
+    );
+    entries.append(&mut more);
+    note
 }
 
 #[cfg(test)]
