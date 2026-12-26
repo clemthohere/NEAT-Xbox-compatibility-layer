@@ -192,6 +192,10 @@ const COPIES_CODE: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x9E, 0xED, 0x05, 0x0
 const MEMORY: usize = 0x247_4690;
 /// The size the second part of the frames' data is to have; what lays the block out, and what shares it out.
 const FRAMES_WANTED: usize = 0xA94_3918;
+/// Where the engine reads the turns of its frame heaps, and a constant of its with three for each.
+const TURNS_READ: usize = 0xCC_81FD;
+const TURNS_READ_CODE: &[u8] = &[0xC5, 0xF8, 0x28, 0x0D, 0x5B, 0x92, 0x49, 0x05];
+const MORE_TURNS: usize = 0x651_E170;
 const FRAMES_LAID_OUT: usize = 0x5C5_FF00;
 const FRAMES_SHARED_OUT: usize = 0xCC_8170;
 /// Room for a material's constants, and the variables of their pool. A page of the frames' memory.
@@ -271,10 +275,10 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(functions.len(), 87);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
-    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
+    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (TURNS_READ, TURNS_READ_CODE, false), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, vec![(rings::STAMPED, rings::ENTRY, true)]].concat();
     let all = [all, on256::places().into_iter().chain(written::places()).chain(asked::places()).map(|(place, was)| (place, was, false)).collect()].concat();
-    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, ALLOCATOR]);
+    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, ALLOCATOR, MORE_TURNS]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
     let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());
@@ -410,11 +414,17 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(share(shares, 5, 6), 0x101);
     // SAFETY: the test's own numbers.
     assert_eq!(unsafe { get::<[u32; 9]>(shares) }, [1, 2, 3, 4, 5, 6, 7, 18 << 10, 9], "nothing was made larger yet");
+    // (And one of its heaps gets a third turn, where the engine reads how many there are.)
     put(base + FRAMES_WANTED, [47u64 << 20, 100 << 20]);
+    put(base + MORE_TURNS, [1u32, 3, 3, 3]);
     assert_eq!(at_place!(FRAMES_LAID_OUT, fn() -> u64)(), 0x101);
     assert_eq!(share(shares, 5, 6), 0x101);
     // SAFETY: as above; the page of the variables.
-    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([93 << 20, 100 << 20], [1, 2, 3, 4, 5, 6, 7, 64 << 10, 9]));
+    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([93 << 20, 118 << 20], [1, 2, 3, 4, 5, 6, 7, 64 << 10, 9]));
+    // SAFETY: the code that was put there.
+    let turns = unsafe { get::<[u8; 8]>(base + TURNS_READ) };
+    let from = TURNS_READ as i64 + 8 + i64::from(i32::from_le_bytes(turns[4..].try_into().unwrap()));
+    assert_eq!((&turns[..4], from), (&TURNS_READ_CODE[..4], MORE_TURNS as i64));
     let was = calls();
     assert_eq!(was.iter().map(|c| c.0).collect::<Vec<_>>(), [FRAMES_SHARED_OUT, FRAMES_LAID_OUT, FRAMES_SHARED_OUT]);
     assert_eq!(was[2].1[..3], [shares as u64, 5, 6]);

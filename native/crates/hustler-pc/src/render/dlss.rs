@@ -47,7 +47,7 @@
 //! RT ultra a denoiser preset of its own — so the parameter-level part here remains Ray Reconstruction's
 //! creation set.
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -1160,6 +1160,20 @@ pub(super) struct Turn {
     sync_after: D3D12_BARRIER_SYNC,
 }
 
+impl Turn {
+    fn back(&self) -> Turn {
+        Turn {
+            resource: self.resource,
+            from: self.to,
+            to: self.from,
+            before: self.after,
+            after: self.before,
+            sync_before: self.sync_after,
+            sync_after: self.sync_before,
+        }
+    }
+}
+
 /// Puts one barrier call of layout changes into `list`. The resources whole: DLSS reads and writes whole textures.
 pub(super) fn turn(list: &ID3D12GraphicsCommandList7, changes: &[Turn]) {
     let barriers: Vec<D3D12_TEXTURE_BARRIER> = changes
@@ -1291,35 +1305,7 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
     let route = rr_raw_route();
     // The decoded textures, allocated before any turn of this dispatch, so
     // a failure here leaves the Super Resolution path exactly as it was.
-    let mut stuff: Option<RrStuff> = None;
-    if rr_ready(ngx, input) {
-        let device = super::card::get().map(|c| c.device.clone());
-        let paths = super::paths::guides();
-        let made = device
-            .ok_or_else(|| RrFail::Transient("DLSS: there is no device yet".into()))
-            .and_then(|device| {
-                let decoded = super::rrdecode::outputs_for(&device, input.render, paths.is_some()).map_err(|e| {
-                    if e.permanent() {
-                        RrFail::Permanent(e.why().into())
-                    } else {
-                        RrFail::Transient(e.why().into())
-                    }
-                })?;
-                // (The mask is optional: a combiner that is not made, or an
-                // output that cannot be made, leaves the bias parameter
-                // null rather than Ray Reconstruction itself.)
-                let mask = if (input.reactive.is_some() || input.transparency.is_some()) && super::rrmask::ready() {
-                    super::rrmask::output_for(&device, input.render).ok()
-                } else {
-                    None
-                };
-                Ok(RrStuff { decoded, mask, paths })
-            });
-        match made {
-            Ok(got) => stuff = Some(got),
-            Err(fail) => note_rr_fallback(fail.permanent(), fail.why()),
-        }
-    }
+    let stuff = if rr_ready(ngx, input) { rr_stuff(input) } else { None };
     let guides = input.guides.as_ref().filter(|_| stuff.is_some());
     let mut changes = vec![srv_turn(input.color, true), srv_turn(input.depth, true), srv_turn(input.vectors, true)];
     // (Exposure is read by Super Resolution where its contract binds it and
@@ -1328,48 +1314,10 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
         changes.push(srv_turn(input.exposure, true));
     }
     changes.push(uav_turn(input.output, true));
-    // (A picture already turned, or turned twice here, takes one barrier:
-    // two barriers for one resource in a group are not a turn the card takes.)
-    let mut turned: Vec<usize> = changes.iter().map(|c| c.resource as usize).collect();
-    let mut rr_turns: Vec<Turn> = Vec::new();
-    if let (Some(stuff), Some(guides)) = (&stuff, guides) {
-        let mut srv_turn_once = |resource: *mut c_void, rr_turns: &mut Vec<Turn>| {
-            if !turned.contains(&(resource as usize)) {
-                turned.push(resource as usize);
-                rr_turns.push(srv_turn(resource, true));
-            }
-        };
-        for tex in &guides.targets {
-            srv_turn_once(tex.viewed(false, 0).as_raw(), &mut rr_turns);
-        }
-        if let Some(extras) = &input.extras {
-            for tex in extras.textures() {
-                srv_turn_once(tex.viewed(false, 0).as_raw(), &mut rr_turns);
-            }
-        }
-        if let Some(reactive) = &input.reactive {
-            srv_turn_once(reactive.viewed(false, 0).as_raw(), &mut rr_turns);
-        }
-        if let Some(transparency) = &input.transparency {
-            srv_turn_once(transparency.viewed(false, 0).as_raw(), &mut rr_turns);
-        }
-        for resource in [
-            stuff.decoded.albedo.as_raw(),
-            stuff.decoded.normal_roughness.as_raw(),
-            stuff.decoded.specular.as_raw(),
-            stuff.decoded.hit_distance.as_raw(),
-            stuff.decoded.specular_mv.as_raw(),
-            stuff.decoded.colour.as_raw(),
-        ] {
-            rr_turns.push(uav_turn(resource, true));
-        }
-        if let Some(quick) = &stuff.decoded.quick {
-            rr_turns.push(uav_turn(quick.as_raw(), true));
-        }
-        if let Some(mask) = &stuff.mask {
-            rr_turns.push(uav_turn(mask.resource.as_raw(), true));
-        }
-    }
+    let rr_turns = match (&stuff, guides) {
+        (Some(stuff), Some(guides)) => rr_turns(input, guides, stuff, &changes),
+        _ => Vec::new(),
+    };
     turn(list, &changes);
     turn(list, &rr_turns);
     let mut second: Vec<Turn> = Vec::new();
@@ -1378,31 +1326,9 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
         (Some(stuff), Some(guides)) => match rr_dispatches(list, input, guides, stuff) {
             Ok(bound) => {
                 // The decoded guides go from unordered access to shader
-                // resource for the evaluation: the three guides and the
-                // sanitised colour always, the hit distance and specular
-                // motion where the decode had them, and the mask where one
-                // was combined. What was not written stays in unordered
-                // access and goes home by the turns' flipping below.
-                for resource in [
-                    stuff.decoded.albedo.as_raw(),
-                    stuff.decoded.normal_roughness.as_raw(),
-                    stuff.decoded.specular.as_raw(),
-                    stuff.decoded.colour.as_raw(),
-                ] {
-                    second.push(turn_uav_to_srv(resource));
-                }
-                if bound.hit {
-                    second.push(turn_uav_to_srv(stuff.decoded.hit_distance.as_raw()));
-                }
-                if bound.spec_mv {
-                    second.push(turn_uav_to_srv(stuff.decoded.specular_mv.as_raw()));
-                }
-                if bound.quick && let Some(quick) = &stuff.decoded.quick {
-                    second.push(turn_uav_to_srv(quick.as_raw()));
-                }
-                if bound.mask && let Some(mask) = &stuff.mask {
-                    second.push(turn_uav_to_srv(mask.resource.as_raw()));
-                }
+                // resource for the evaluation. What was not written stays in
+                // unordered access and goes home by the turns' flipping below.
+                second.extend(decoded(stuff, &bound).into_iter().map(turn_uav_to_srv));
                 turn(list, &second);
                 match evaluate_rr(list, ngx, input, route, guides, stuff, bound) {
                     Ok(()) => {
@@ -1422,21 +1348,13 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
         },
         _ => evaluate_sr(list, ngx, input, route),
     };
-    let flip = |c: &Turn| Turn {
-        resource: c.resource,
-        from: c.to,
-        to: c.from,
-        before: c.after,
-        after: c.before,
-        sync_before: c.sync_after,
-        sync_after: c.sync_before,
-    };
     // (Back in reverse order: a picture turned twice (common, unordered,
     // shader resource) comes home the way it went out.)
-    let back: Vec<Turn> = second.iter().rev().chain(rr_turns.iter().rev()).chain(changes.iter().rev()).map(flip).collect();
+    let back: Vec<Turn> = second.iter().rev().chain(rr_turns.iter().rev()).chain(changes.iter().rev()).map(Turn::back).collect();
     turn(list, &back);
     // (The word the reflection programs read goes by whether this dispatch was Ray Reconstruction's.)
     super::rrhit::took(evaluated_rr);
+    IN_A_ROW.store(if evaluated_rr && !input.reset { IN_A_ROW.load(Relaxed) + 1 } else { 0 }, Relaxed);
     if evaluated_rr {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1444,6 +1362,158 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
         }
     }
     done
+}
+
+/// What an attempt needs beyond the common pictures; `None`, said once: it is not to be had.
+fn rr_stuff(input: &Inputs) -> Option<RrStuff> {
+    let device = super::card::get().map(|c| c.device.clone());
+    let paths = super::paths::guides();
+    let made = device
+        .ok_or_else(|| RrFail::Transient("DLSS: there is no device yet".into()))
+        .and_then(|device| {
+            let decoded = super::rrdecode::outputs_for(&device, input.render, paths.is_some()).map_err(|e| {
+                if e.permanent() {
+                    RrFail::Permanent(e.why().into())
+                } else {
+                    RrFail::Transient(e.why().into())
+                }
+            })?;
+            // (The mask is optional: a combiner that is not made, or an
+            // output that cannot be made, leaves the bias parameter
+            // null rather than Ray Reconstruction itself.)
+            let mask = if (input.reactive.is_some() || input.transparency.is_some()) && super::rrmask::ready() {
+                super::rrmask::output_for(&device, input.render).ok()
+            } else {
+                None
+            };
+            Ok(RrStuff { decoded, mask, paths })
+        });
+    made.inspect_err(|fail| note_rr_fallback(fail.permanent(), fail.why())).ok()
+}
+
+/// The turns of what the decode and the mask take and write, but for the pictures `changes` has already.
+fn rr_turns(input: &Inputs, guides: &Guides, stuff: &RrStuff, changes: &[Turn]) -> Vec<Turn> {
+    // (A picture already turned, or turned twice here, takes one barrier:
+    // two barriers for one resource in a group are not a turn the card takes.)
+    let mut turned: Vec<usize> = changes.iter().map(|c| c.resource as usize).collect();
+    let mut rr_turns: Vec<Turn> = Vec::new();
+    let mut srv_turn_once = |resource: *mut c_void, rr_turns: &mut Vec<Turn>| {
+        if !turned.contains(&(resource as usize)) {
+            turned.push(resource as usize);
+            rr_turns.push(srv_turn(resource, true));
+        }
+    };
+    for tex in &guides.targets {
+        srv_turn_once(tex.viewed(false, 0).as_raw(), &mut rr_turns);
+    }
+    if let Some(extras) = &input.extras {
+        for tex in extras.textures() {
+            srv_turn_once(tex.viewed(false, 0).as_raw(), &mut rr_turns);
+        }
+    }
+    if let Some(reactive) = &input.reactive {
+        srv_turn_once(reactive.viewed(false, 0).as_raw(), &mut rr_turns);
+    }
+    if let Some(transparency) = &input.transparency {
+        srv_turn_once(transparency.viewed(false, 0).as_raw(), &mut rr_turns);
+    }
+    for resource in [
+        stuff.decoded.albedo.as_raw(),
+        stuff.decoded.normal_roughness.as_raw(),
+        stuff.decoded.specular.as_raw(),
+        stuff.decoded.hit_distance.as_raw(),
+        stuff.decoded.specular_mv.as_raw(),
+        stuff.decoded.colour.as_raw(),
+    ] {
+        rr_turns.push(uav_turn(resource, true));
+    }
+    if let Some(quick) = &stuff.decoded.quick {
+        rr_turns.push(uav_turn(quick.as_raw(), true));
+    }
+    if let Some(mask) = &stuff.mask {
+        rr_turns.push(uav_turn(mask.resource.as_raw(), true));
+    }
+    rr_turns
+}
+
+/// What the evaluation reads of what the decode and the mask wrote: the
+/// three guides and the sanitised colour always, the hit distance and
+/// specular motion where the decode had them, and the mask where one was
+/// combined.
+fn decoded(stuff: &RrStuff, bound: &RrDone) -> Vec<*mut c_void> {
+    let of = &stuff.decoded;
+    let mut all = vec![of.albedo.as_raw(), of.normal_roughness.as_raw(), of.specular.as_raw(), of.colour.as_raw()];
+    all.extend(bound.hit.then(|| of.hit_distance.as_raw()));
+    all.extend(bound.spec_mv.then(|| of.specular_mv.as_raw()));
+    all.extend(of.quick.as_ref().filter(|_| bound.quick).map(|q| q.as_raw()));
+    all.extend(stuff.mask.as_ref().filter(|_| bound.mask).map(|m| m.resource.as_raw()));
+    all
+}
+
+// ---- Beside the start of the next frame ------------------------------------------------------------------------------------------
+//
+// Once Ray Reconstruction goes on from picture to picture, a dispatch of it is two lists ([`super::overlap`]). The first is on the
+// engine's queue as ever: it decodes the guides and combines the masks, from pictures the next frame draws anew, and copies what
+// else of the engine's the evaluation reads. The second has the evaluation alone, and runs on a queue of its own while the engine's
+// queue goes on.
+
+/// So many pictures of Ray Reconstruction in a row, without a reset.
+static IN_A_ROW: AtomicU32 = AtomicU32::new(0);
+/// Before the evaluation goes beside the next frame there were as many.
+const STEADY: u32 = 8;
+
+/// What [`decodes`] leaves for [`evaluates`].
+pub(super) struct Halfway(RrStuff, RrDone);
+
+/// Whether this dispatch is one like those before it: Ray Reconstruction's, with a feature that is there and has evaluated.
+pub(super) fn goes_on(input: &Inputs) -> bool {
+    IN_A_ROW.load(Relaxed) >= STEADY
+        && !input.reset
+        && ngx::loaded().is_some_and(|ngx| rr_ready(ngx, input))
+        && rr_made(&features(), input).is_some_and(|f| f.evaluated)
+}
+
+/// The feature Ray Reconstruction has for these sizes.
+fn rr_made<'a>(made: &'a [Feature], input: &Inputs) -> Option<&'a Feature> {
+    let (wanted_render, flags, quality) = rr_kind(input);
+    made.iter().find(|f| f.rr && f.wanted_render == wanted_render && f.upscale == input.upscale && f.flags == flags && f.quality == quality)
+}
+
+/// The first list: all that goes by pictures the next frame draws anew. Everything is at home before and after.
+pub(super) fn decodes(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<Halfway, String> {
+    let Some((stuff, guides)) = rr_stuff(input).zip(input.guides.as_ref()) else { return Err("Ray Reconstruction has no room for its guides".into()) };
+    let mut turns = vec![srv_turn(input.color, true), srv_turn(input.depth, true), srv_turn(input.vectors, true)];
+    turns.extend(rr_turns(input, guides, &stuff, &turns));
+    turn(list, &turns);
+    let bound = rr_dispatches(list, input, guides, &stuff);
+    turn(list, &turns.iter().rev().map(Turn::back).collect::<Vec<_>>());
+    match bound {
+        Ok(bound) => Ok(Halfway(stuff, bound)),
+        Err(fail) => {
+            note_rr_fallback(fail.permanent(), fail.why());
+            Err(fail.why().into())
+        }
+    }
+}
+
+/// The second: the evaluation, on `list`, which only computes. `input` names the copies where there are some. On an error the
+/// output is not Ray Reconstruction's, and nothing else is to be had for this picture.
+pub(super) fn evaluates(list: &ID3D12GraphicsCommandList7, input: &Inputs, Halfway(stuff, bound): Halfway) -> Result<(), String> {
+    let ngx = ngx::loaded().ok_or("DLSS: NGX is not loaded")?;
+    let _held = ngx::lock();
+    let guides = input.guides.as_ref().ok_or("Ray Reconstruction has no guides")?;
+    let mut turns = vec![srv_turn(input.depth, true), srv_turn(input.vectors, true), uav_turn(input.output, true)];
+    turns.extend((!input.exposure.is_null()).then(|| srv_turn(input.exposure, true)));
+    turns.extend(decoded(&stuff, &bound).into_iter().map(|resource| srv_turn(resource, true)));
+    turn(list, &turns);
+    let done = evaluate_rr(list, ngx, input, rr_raw_route(), guides, &stuff, bound);
+    turn(list, &turns.iter().rev().map(Turn::back).collect::<Vec<_>>());
+    super::rrhit::took(done.is_ok());
+    IN_A_ROW.store(if done.is_ok() { IN_A_ROW.load(Relaxed) + 1 } else { 0 }, Relaxed);
+    done.map_err(|fail| {
+        note_rr_fallback(fail.permanent(), fail.why());
+        fail.why().into()
+    })
 }
 
 /// One picture's turn from unordered access to shader resource, for
@@ -1660,6 +1730,13 @@ fn evaluate_sr(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs
     Ok(())
 }
 
+/// What Ray Reconstruction's feature for this dispatch is made with: the size, the flags and the quality.
+fn rr_kind(input: &Inputs) -> ([u32; 2], i32, i32) {
+    // (Ray Reconstruction never exposes by itself: no auto-exposure flag.)
+    let flags = create_flags(input) & !DLSS_AUTO_EXPOSURE;
+    ([input.max_render[0].max(input.render[0]), input.max_render[1].max(input.render[1])], flags, sr_quality(input.render, input.upscale))
+}
+
 /// Evaluates Ray Reconstruction on `list` (its decode and mask already
 /// dispatched by [`rr_dispatches`], its pictures in shader resource by
 /// [`run`]'s turns): the feature for these sizes made if it is not there
@@ -1695,10 +1772,7 @@ fn evaluate_rr(
             );
         }
     }
-    let quality = sr_quality(input.render, input.upscale);
-    // (Ray Reconstruction never exposes by itself: no auto-exposure flag.)
-    let flags = create_flags(input) & !DLSS_AUTO_EXPOSURE;
-    let wanted_render = [input.max_render[0].max(input.render[0]), input.max_render[1].max(input.render[1])];
+    let (wanted_render, flags, quality) = rr_kind(input);
     let raw = list.as_raw();
     let mut made = features();
     let at = feature_at(&mut made, list, ngx, wanted_render, input.upscale, flags, quality, true, route)

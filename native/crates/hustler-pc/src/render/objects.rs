@@ -344,7 +344,8 @@ extern "system" fn clock_rate(this: &Queue, out: *mut u64) -> i32 {
 extern "system" fn shows(this: &Queue, planes: u32, first: *const Plane) -> i32 {
     labels::went("presents", this.which, planes.into(), 0);
     // SAFETY: the engine's description of what it shows, which lists it gave its queues before draw.
-    unsafe { this.screen.show(planes, first) };
+    unsafe { this.screen.show_behind(planes, first, Some(&this.submission)) };
+    this.submission.goes_on();
     labels::went("presented", this.which, planes.into(), 0);
     DONE
 }
@@ -377,13 +378,14 @@ pub(super) fn fence(value: u64) -> usize {
     given(Fence { head: Head::new(&FENCES), word })
 }
 
-/// The calling thread sleeps until the fence at `fence` is at least at `value`. `false`: that is none of ours.
+/// The calling thread sleeps until the fence at `fence` is at least at `value` (`soon`: but for the end of a frame, [`Word::wait_soon`]). `false`: that
+/// is none of ours.
 ///
 /// # Safety
 /// As [`one_of`].
-pub(super) unsafe fn wait(fence: usize, value: u64) -> bool {
+pub(super) unsafe fn wait(fence: usize, value: u64, soon: bool) -> bool {
     // SAFETY: the caller's.
-    unsafe { one_of::<Fence, _>(fence, &FENCES) }.map(|f| f.word.wait(value)).is_some()
+    unsafe { one_of::<Fence, _>(fence, &FENCES) }.map(|f| if soon { f.word.wait_soon(value) } else { f.word.wait(value) }).is_some()
 }
 
 extern "system" fn says(this: &Fence) -> u64 {

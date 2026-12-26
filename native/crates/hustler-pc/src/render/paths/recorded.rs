@@ -36,6 +36,7 @@ impl Recorder {
         use Program::*;
         let Some((world, own)) = paths::there() else { return };
         let Some(picture) = paths::picture() else { return };
+        self.ours();
         let full = every(groups(picture, 8));
         // SAFETY: the caller's, all the way down.
         unsafe {
@@ -111,6 +112,7 @@ impl Recorder {
         }
         let Some((world, own)) = paths::there() else { return };
         let Some(picture) = paths::picture() else { return };
+        self.ours();
         let full = every(groups(picture, 8));
         let steps: &[Step] = match role {
             Role::SunLast if done.sunlit => {

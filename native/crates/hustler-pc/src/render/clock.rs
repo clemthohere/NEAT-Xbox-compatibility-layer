@@ -18,7 +18,7 @@ const MARKS: usize = 64;
 /// Lists that have some, by their number.
 const LISTS: usize = 2048;
 /// Kinds a report names, on the graphics queue and on the compute queue.
-const NAMED: [usize; 2] = [36, 14];
+const NAMED: [usize; 4] = [36, 14, 4, 14];
 
 /// The end of a list: what goes back to its layout between lists.
 pub(crate) const HOME: u64 = 1;
@@ -42,7 +42,8 @@ pub(crate) struct Clock {
 #[derive(Default)]
 struct Sums {
     frames: u64,
-    queues: [Queue; 2],
+    /// The one for graphics, those for dispatches, and the two for the end of a frame ([`super::overlap`]).
+    queues: [Queue; 4],
     /// Ticks and stretches of a kind, by queue.
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// Lists beyond [`LISTS`].
@@ -144,13 +145,13 @@ impl Clock {
         let frames = s.frames.max(1) as f64;
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
         let mut text = format!("the card's time per frame over {} frames ({} lists had no clock):", s.frames, s.without);
-        for (n, q) in s.queues.iter().enumerate() {
+        for (n, q) in s.queues.iter().enumerate().filter(|(n, q)| *n < 2 || q.lists != 0) {
             let mut kinds: Vec<(u64, u64, u64)> = s.kinds.iter().filter(|((of, _), _)| *of == n).map(|((_, k), (t, c))| (*t, *c, *k)).collect();
             kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
             let shown = kinds.len().min(named(n));
             text.push_str(&format!(
                 " the {} queue worked {:.2} ms of {:.2} in {:.0} lists, {:.2} ms of it in {} kinds more than these:",
-                ["graphics", "compute"][n],
+                ["graphics", "compute", "Ray Reconstruction's", "frame's end"][n],
                 ms(q.busy),
                 ms(q.last - q.first),
                 q.lists as f64 / frames,
@@ -221,7 +222,7 @@ mod tests {
             let mut marks = Vec::new();
             gpu.run(|list| {
                 let to_it = List::from(list);
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None };
                 clock.mark(&mut open, &to_it, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

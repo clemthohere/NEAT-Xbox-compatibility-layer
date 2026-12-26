@@ -1330,6 +1330,7 @@ impl Space {
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
         let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached });
+        super::overlap::frames_data(self.va(address), len, named, read);
         Ok(cpu)
     }
 

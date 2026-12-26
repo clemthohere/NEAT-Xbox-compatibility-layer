@@ -151,6 +151,16 @@ struct State {
     want: Box<[Layout]>,
     /// The list being recorded may write it.
     wrote: bool,
+    /// For [`super::overlap`]: the list being recorded had it in a layout for writing, and in the one for a test against it.
+    drawn: bool,
+    tested: bool,
+}
+
+impl State {
+    fn marks(&mut self, layout: Layout) {
+        self.drawn |= matches!(layout, Layout::Written | Layout::Target | Layout::Depth);
+        self.tested |= layout == Layout::DepthRead;
+    }
 }
 
 /// A bound target: the texture, its part and the layout it must have.
@@ -413,6 +423,7 @@ impl Tracker {
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
         state.wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
+        range.each(mips, slices).for_each(|i| state.marks(to(i)));
         let (from, target) = (state.now[first], to(first));
         let alike = each.all(|i| state.now[i] == from && to(i) == target);
         if alike {
@@ -439,7 +450,7 @@ impl Tracker {
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
         self.states.entry(tex.id).or_insert_with(|| {
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false }
+            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false, drawn: false, tested: false }
         })
     }
 
@@ -593,6 +604,11 @@ impl Tracker {
         self.emitted = false;
         self.settled = false;
         if self.carried {
+            for state in self.states.values_mut() {
+                for i in 0..state.now.len() {
+                    state.marks(state.now[i]);
+                }
+            }
             return;
         }
         if !waited {
@@ -604,6 +620,18 @@ impl Tracker {
                 self.counts.entered += 1;
                 let (whole, want) = (Range::whole(&state.tex), state.want.clone());
                 Self::turn(&mut self.pending, &mut self.waits, state, whole, |i| want[i]);
+            }
+        }
+    }
+
+    /// What the list being recorded wrote or tested against so far, since this was last asked.
+    pub(crate) fn touched(&mut self, mut written: impl FnMut(u32, bool)) {
+        for (id, state) in &mut self.states {
+            if std::mem::take(&mut state.drawn) {
+                written(*id, true);
+            }
+            if std::mem::take(&mut state.tested) {
+                written(*id, false);
             }
         }
     }

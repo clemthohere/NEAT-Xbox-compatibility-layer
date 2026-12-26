@@ -704,7 +704,7 @@ least so much, write a word, tell when the card is here. Our recorder's lists ar
 engine's own code, which calls the list's methods for them. When the engine gives a list to its queue the row is taken out at once: it uses the list
 again right after the call.
 
-The queues: one for graphics and four for computing, each a queue of the card's. `Submission::go` works the rows off: what follows one another without a
+The queues: one for graphics and four for computing, each a queue of the card's, and two for the end of a frame ("Present"). `Submission::go` works the rows off: what follows one another without a
 wait goes to the card in one call (110 calls a frame before, about 5 now).
 
 * **Words.** The engine's waits compare for "at least", and its values only rise; each word is a place in the title's memory. A write behind work of ours
@@ -726,6 +726,44 @@ What this brought: the frames of a still camera follow each other within 0.1 ms 
 draws a triangle into the next buffer of the window: the engine's picture, its interface over it, the panels, and for a test scene a copy to read back.
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
+
+**The end of a frame beside the next one** (`overlap.rs`, from Tequila; the queues in `submit.rs`). It is there when asked for: `LARP_PC_RENDER_OVERLAP=1`. Ray
+Reconstruction takes 5.4 ms of a frame at 4K on an RTX 5080 for laptops (2.7 ms at 1440p) and only computes, and what the engine does behind it (exposure, bloom, the interface) comes on top.
+The engine has sent the next frame's lists by then, but on one queue they wait. So Ray Reconstruction runs on a queue for computing, and what follows it up to the present on
+a second one for graphics, the window's; the engine's own queue goes on with the next frame at once, which begins with culling and geometry. No picture is held back: each frame's
+end still comes behind all of its beginning, in the same order. The two share the card, so a picture can take longer from its first list to the window than without: look at the delay
+as well as at the frames in a second.
+
+* **Two lists for one evaluation.** Ray Reconstruction's inputs are clean colours and movements that are made from the engine's (`dlss::decodes`). That goes on the engine's queue, at
+  the end of a list that also makes the copies; the evaluation alone (`dlss::evaluates`) is a list for the queue beside (`Recorder::alone`). An evaluation that creates, starts anew, or is
+  one of the first eight in a row stays whole, in one list on the engine's queue (`dlss::goes_on`), and so does Super Resolution without Ray Reconstruction.
+* **Who waits for whom.** Every list says what it reads and writes (`Touch`): textures, bytes in the title's memory, structures for rays. A list of the next frame
+  that writes what the end still reads, or reads what it writes, waits for the end, and with it all that follow on that queue. A list that does not say
+  (a table of views whose length the engine does not give, work of our own) waits too, so what is not known costs time and is never wrong. All else is known: a program
+  finds its views in the tables it is given (those written by hand name none and are taken to read all of them), and the pack takes none that reads the title's memory by address.
+* **Copies.** Where one texture stands in the way, the end reads a copy made at the end of the frame's geometry (`Twin`): the depth buffer, two small volumes, and so on. They are found
+  while playing: the first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A program that is given a view's number in a table is given the copy's. The picture of
+  one texel with the exposure goes the other way: the next frame reads what it was a frame before.
+* **The light's measure.** Sixteen bytes that say how bright the picture is to be. The engine has two places for them and writes them in turn at the end of a
+  frame. The next frame's draws read the new one, its lights and all behind them the older one. The end writes the new one into memory of ours, and it is
+  brought to its place just before the next end begins: until then the draws find there what it had two frames before. So their measure is one frame older
+  than that of the lights, where it was one frame newer. It moves slowly, and where the picture changes at once there is no end beside the next frame.
+* **Copies for the title's processor.** The last thing in a frame are copies of textures and buffers to where the processor reads them. A list that does nothing
+  else, of things the end was not at, runs in front of the end, on the engine's queue: the next frame may write them early on.
+  The card's clock, read in such a list, stands in one of its own.
+* **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
+* **The next frame but one.** The engine's thread for the frames waits until the card is done with the one before the last (`+0x2474740`), and then has little more than
+  half a frame's time to get the first lists out. If it waited for the end too, they would come too late and the card would run dry. So it goes
+  on when all but the end is through (`Word::wait_soon`), if the end is no concern of the frame that begins (`End::is_apart`). What the engine writes anew
+  for each frame it has three times, or keeps by the card's own word, but for one frame heap (18 MiB) that had two turns. It gets a third where
+  the engine reads how many there are (`engine::three_turns`). An end that is at one of the other two heaps with fewer, or that
+  hands the processor an answer (the card's clock, a copy), is waited for as before, and so is a frame without an end. `LARP_PC_RENDER_RUNS_ON=0`: always.
+* **When not.** With generated pictures, which are made of what the engine's queue has at the present; while the renderer takes pictures of its lists; when the window changes; in the
+  first eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.
+
+The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=says`: the log has every reason to wait there is, with the
+list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch. `old=end` in `LARP_PC_TURNS` puts Ray Reconstruction back on
+the engine's queue for as long as the turn lasts; the window keeps the queue it has.
 
 ### Sharpening
 
@@ -832,7 +870,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_WRITTEN=0` | the buffers of the rays' scene are copied whole, not only what the engine wrote of them (`written.rs`) |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
 | `LARP_PC_JOB_WORKERS=8x8` | how many workers the engine's two pools have, 8 and 5 of its own (`engine/jobs.rs`) |
-| `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>` | ways to spread the engine's threads over the processor, by turns: `usual`, `workers=8x8`, `chips=one`, `two`, `swapped`, `barriers=draws`, `dispatches`, `every` (each of these waits on the card for all before it), `old=waits`, `lists`, `depth`, `all` (as `LARP_PC_RENDER_EXACT_WAITS=0`, `LARP_PC_RENDER_LEAN_LISTS=0`, `LARP_PC_RENDER_HAND_ALL=1` for as long as the turn is); the log tells what the frames of each took (`engine/turns.rs`) |
+| `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>` | ways to spread the engine's threads over the processor, by turns: `usual`, `workers=8x8`, `chips=one`, `two`, `swapped`, `barriers=draws`, `dispatches`, `every` (each of these waits on the card for all before it), `old=waits`, `lists`, `depth`, `end`, `all` (as `LARP_PC_RENDER_EXACT_WAITS=0`, `LARP_PC_RENDER_LEAN_LISTS=0`, `LARP_PC_RENDER_HAND_ALL=1` and without `LARP_PC_RENDER_OVERLAP` for as long as the turn is); the log tells what the frames of each took (`engine/turns.rs`) |
 | `LARP_PC_JOB_TRACE=<file>[,<seconds>[,<frames>]]` | every job, wait and wake of the engine's threads for so many frames (40), so long (90) after the world was first drawn, in a file (`engine/job_trace.rs`; about 0.5 MB a frame) |
 | `LARP_PC_RENDER_TAPE=0`, `=2` | whoever records a job makes the driver's calls (and asks it for the size of each update of a structure); every list goes over a tape, for tests |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
@@ -841,6 +879,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_HAND_ALL=1` | a depth texture shaders write is copied to its twins whole each time, also in front of programs that write all of it ("Barriers") |
 | `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
 | `LARP_PC_RENDER_RINGS=0` | the bounds of the particles stay in the title's memory, across the bus |
+| `LARP_PC_RENDER_OVERLAP=1` | Ray Reconstruction and what follows it in a frame run beside the next frame ("Present"); `says`: and the log has all that stands in the way; a folder: and files of what the lists touch |
+| `LARP_PC_RENDER_RUNS_ON=0` | with it: the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |

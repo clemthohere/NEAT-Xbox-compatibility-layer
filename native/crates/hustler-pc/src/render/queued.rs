@@ -219,7 +219,6 @@ pub(super) fn sent(queue: &ID3D12CommandQueue) {
 }
 
 /// A queue beside it, number `which` of [`BESIDE`], got lists.
-#[allow(dead_code)] // (Until the end of a frame has a queue of its own.)
 pub(super) fn sent_beside(which: usize, queue: &ID3D12CommandQueue) {
     let Some(q) = QUEUED.get().filter(|_| tickpace::looks()) else { return };
     let mut line = lock(&q.line);
@@ -229,7 +228,6 @@ pub(super) fn sent_beside(which: usize, queue: &ID3D12CommandQueue) {
 }
 
 /// What the graphics queue gets next waits until queue `which` beside it is through with all it has by now.
-#[allow(dead_code)] // (As above.)
 pub(super) fn waits_for(which: usize) {
     if let Some(q) = QUEUED.get() {
         lock(&q.line).waits_for(which);

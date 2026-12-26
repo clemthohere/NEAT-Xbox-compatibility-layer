@@ -27,12 +27,14 @@ use super::given_back::GivenBack;
 use super::labels;
 use super::objects;
 use super::on256;
+use super::overlap;
 use super::pool::{MORE, Pool};
 use super::present::FrameEnd;
 use super::screen::Screen;
 use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
 use super::sheet::Sheets;
 use super::textures::Tex;
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7;
 use windows::core::Interface as _;
 use super::stock::Stock;
 use super::submit::Submission;
@@ -375,7 +377,7 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     // (Where it is sharpened, DLSS writes a texture of ours, and the title's gets what the filter makes of it.)
     let format = output.view(None, true).map(|(words, _)| words[0]);
     let first = format.and_then(|f| super::sharpen::instead(ask.upscale, f, ask.flags & super::dlss::FFX_HDR != 0));
-    let input = super::dlss::Inputs {
+    let mut input = super::dlss::Inputs {
         color: color.viewed(false, 0).as_raw(),
         depth: depth.viewed(false, 0).as_raw(),
         vectors: vectors.viewed(false, 0).as_raw(),
@@ -404,7 +406,7 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         extras,
     };
     let mut textures = vec![color, depth.clone(), vectors.clone(), output.clone()];
-    textures.extend(exposure);
+    textures.extend(exposure.clone());
     if let Some(g) = &input.guides {
         textures.extend(g.targets.iter().cloned());
     }
@@ -413,6 +415,19 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     }
     textures.extend(reactive);
     textures.extend(transparency);
+    // Ray Reconstruction as it goes on from picture to picture, beside the engine's next frame ([`super::overlap`]).
+    let beside = r.may_end_beside() && super::dlss::goes_on(&input);
+    overlap::lives(beside);
+    if beside {
+        // SAFETY: the caller's.
+        match unsafe { dlss_beside(r, &mut input, &textures, [&depth, &vectors], exposure.as_ref(), &output, first.as_ref()) } {
+            Ok(()) => return Ok(()),
+            Err(why) => {
+                overlap::lives(false);
+                renderer.why_of("Ray Reconstruction beside the next frame", || why.clone());
+            }
+        }
+    }
     let mut evaluated = Err("DLSS: no list of ours could be had for it".to_owned());
     // SAFETY: the caller's; the list is ours, opened by `aside`, and the textures are at home in it.
     let ran = unsafe {
@@ -438,6 +453,62 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
             camera,
         });
     }
+    done
+}
+
+/// The same in two lists, the second beside the next frame ([`super::dlss::decodes`]).
+///
+/// # Safety
+/// As [`dlss_in`].
+unsafe fn dlss_beside(
+    r: &mut Recorder,
+    input: &mut super::dlss::Inputs,
+    textures: &[Arc<Tex>],
+    [depth, vectors]: [&Arc<Tex>; 2],
+    exposure: Option<&Arc<Tex>>,
+    output: &Arc<Tex>,
+    first: Option<&super::sharpen::Instead>,
+) -> Result<(), String> {
+    let known = overlap::known();
+    let twins = known.all();
+    let mut used = textures.to_vec();
+    used.extend(twins.iter().map(|t| t.0.clone()));
+    used.sort_by_key(|t| t.id);
+    used.dedup_by_key(|t| t.id);
+    let mut halfway = Err("no list to be had".to_owned());
+    // SAFETY: the caller's; the list is ours, opened by `aside`, and the textures are at home in it.
+    unsafe {
+        r.aside(&used, |list| {
+            halfway = super::dlss::decodes(list, input);
+            twins.iter().for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
+        })
+    };
+    let halfway = halfway?;
+    // (Of the engine's own textures it reads copies, once it was seen that the next frame waited for one.)
+    let mut reads = Vec::new();
+    let mut seen = |tex: &Arc<Tex>| match known.twin(tex.id, overlap::RAYS).filter(|t| !t.late) {
+        Some(copy) => copy.twin.as_raw(),
+        None => {
+            reads.push(tex.id);
+            tex.viewed(false, 0).as_raw()
+        }
+    };
+    let engines = (input.depth, input.vectors, input.exposure);
+    (input.depth, input.vectors) = (seen(depth), seen(vectors));
+    if let Some(exposure) = exposure {
+        input.exposure = seen(exposure);
+    }
+    let mut done = Err("no list to be had".to_owned());
+    let copies = twins.into_iter().map(|t| t.1).collect();
+    let evaluates = |list: &ID3D12GraphicsCommandList7| {
+        done = super::dlss::evaluates(list, input, halfway);
+        if let Some(first) = first.filter(|_| done.is_ok()) {
+            super::sharpen::record(list, first, &output.resource);
+        }
+    };
+    // SAFETY: the caller's; the copies are at home as the textures are.
+    unsafe { r.alone(&reads, &[output.id], copies, evaluates) };
+    (input.depth, input.vectors, input.exposure) = engines;
     done
 }
 
@@ -844,8 +915,10 @@ extern "system" fn frame_done() -> u64 {
 /// watched the memory; here it sleeps.
 extern "system" fn queue_awaited(fence: usize, word: u64, _how: u64) {
     listening("a wait for a queue", |s| {
+        // (The end of a frame may run beside the next: then who lets the card fall two frames behind need not wait for it.)
+        let begins = super::overlap::live() && engine::called_from(s.base) == engine::rva::FRAMES_BEHIND;
         // SAFETY: the queue's fence, which the engine has from its device.
-        if !unsafe { objects::wait(fence, word & (1 << 56) - 1) } {
+        if !unsafe { objects::wait(fence, word & (1 << 56) - 1, begins) } {
             s.r.why("a wait for a queue whose fence is none of ours");
         }
     });
@@ -944,6 +1017,13 @@ extern "system" fn frames_laid_out() -> u64 {
         match unsafe { engine::more_frames(s.base, MORE) } {
             Ok(()) => s.pool.larger.store(true, Relaxed),
             Err(why) => s.r.why(&why),
+        }
+        if super::overlap::runs_on() {
+            // SAFETY: as above; the engine lays the heaps out when it has the block for them.
+            match unsafe { engine::three_turns(s.base) } {
+                Ok(()) => super::overlap::has_three_turns(),
+                Err(why) => s.r.why(&why),
+            }
         }
     });
     original!(O_FRAMES_LAID_OUT, fn() -> u64,)

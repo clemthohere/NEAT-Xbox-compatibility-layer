@@ -9,7 +9,7 @@
 //!   the lists to the card, the driver's) on the second. `chips=swapped`: the other way round. On a processor of one chip these are `usual`.
 //! * `barriers=draws`, `dispatches` or `every`: each of these waits on the card for everything before it, to see what waiting costs
 //!   ([`crate::render::wait_by`]).
-//! * `old=waits`, `lists`, `depth` or `all`: these of the renderer's savings are not made, to see what they save ([`crate::render::old_by`]).
+//! * `old=waits`, `lists`, `depth`, `end` or `all`: these of the renderer's savings are not made, to see what they save ([`crate::render::old_by`]).
 //!
 //! With one way there are no turns: the whole run is so. What the frames of each took is in the log; the first second of a turn doesn't count.
 //!
@@ -233,7 +233,7 @@ pub(super) fn most_workers() -> Option<[u32; 2]> {
 pub(super) fn install() {
     let Ok(text) = std::env::var("LARP_PC_TURNS") else { return };
     let Some(([turn, after], ways)) = asked(&text) else {
-        tracing::warn!("the engine: LARP_PC_TURNS={text} says nothing: [seconds[+after]:]way/way, up to {MOST}, each `usual` or of workers=AxB, chips=one|two|swapped, barriers=draws|dispatches|every and old=waits|lists|depth|all");
+        tracing::warn!("the engine: LARP_PC_TURNS={text} says nothing: [seconds[+after]:]way/way, up to {MOST}, each `usual` or of workers=AxB, chips=one|two|swapped, barriers=draws|dispatches|every and old=waits|lists|depth|end|all");
         return;
     };
     let chips = chips();
@@ -252,7 +252,7 @@ mod tests {
         let (times, ways) = asked("8+60:usual/workers=8x8/chips=two, workers=8x7").unwrap();
         assert_eq!((times.map(|t| t.as_secs()), ways), ([8, 60], vec![of("usual", [8, 5], Chips::Any), of("workers=8x8", [8, 8], Chips::Any), of("chips=two, workers=8x7", [8, 7], Chips::Two)]));
         assert_eq!(asked("barriers=dispatches/barriers=every").map(|(_, ways)| ways.iter().map(|w| w.waits).collect::<Vec<_>>()), Some(vec![[false, true], [true; 2]]));
-        assert_eq!(asked("old=waits/old=waits,old=depth/old=all").map(|(_, ways)| ways.iter().map(|w| w.old).collect::<Vec<_>>()), Some(vec![1, 5, 7]));
+        assert_eq!(asked("old=waits/old=waits,old=depth/old=all").map(|(_, ways)| ways.iter().map(|w| w.old).collect::<Vec<_>>()), Some(vec![1, 5, 15]));
         for not in ["", "old=new", "barriers=none", "chips=three", "workers=9x5", "0:usual", "x:usual", "8+:usual", "usual//usual", "usual/usual/usual/usual/usual/usual/usual/usual/usual"] {
             assert_eq!(asked(not), None, "{not}");
         }
