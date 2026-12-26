@@ -202,6 +202,8 @@ ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescripto
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
+#include "mirror_leaves.hlsli"
+
 cbuffer _65_67 : register(b0, space0)
 {
     float4 _67_m0[5] : packoffset(c0);
@@ -482,9 +484,10 @@ void comp_main()
                 float _827 = _623 * _825;
                 float _829 = _826 * clamp(_827, 0.0f, 1.0f);
                 float _830 = _829 + _824;
-                uint _832 = uint(ceil(_830));
+                // Ours, here and in the test below: leaves in mirrors (mirror_leaves.hlsli).
+                uint _832 = mirror_leaves(asuint(_67_m0[0u].x), _191, uint(ceil(_830)));
                 uint _857;
-                if ((1u == (1u & (_266 >> 27u))) ? (!(0u != _832)) : true)
+                if (!mirror_leaves(asuint(_67_m0[0u].x), _191) && ((1u == (1u & (_266 >> 27u))) ? (!(0u != _832)) : true))
                 {
                     _857 = 0u;
                 }

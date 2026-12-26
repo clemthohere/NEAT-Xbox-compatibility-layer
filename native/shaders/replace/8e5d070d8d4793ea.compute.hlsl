@@ -185,6 +185,8 @@ void rt_count(uint i, bool lanes)
     }
 #endif
 }
+#include "mirror_leaves.hlsli"
+
 cbuffer _63_65 : register(b0, space0)
 {
     float4 _65_m0[5] : packoffset(c0);
@@ -501,9 +503,10 @@ void comp_main()
                 float _882 = _659 * _880;
                 float _884 = _881 * clamp(_882, 0.0f, 1.0f);
                 float _885 = _884 + _879;
-                uint _887 = uint(ceil(_885));
+                // Ours, here and in the test below: leaves in mirrors (mirror_leaves.hlsli).
+                uint _887 = mirror_leaves(asuint(_65_m0[0u].x), _189, uint(ceil(_885)));
                 uint _923;
-                if ((1u == (1u & (_264 >> 27u))) ? (!(0u != _887)) : true)
+                if (!mirror_leaves(asuint(_65_m0[0u].x), _189) && ((1u == (1u & (_264 >> 27u))) ? (!(0u != _887)) : true))
                 {
                     _923 = 0u;
                 }

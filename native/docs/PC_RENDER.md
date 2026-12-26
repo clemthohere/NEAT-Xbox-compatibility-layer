@@ -557,8 +557,9 @@ picture and say whether something is there. RTX cards from the 40 series on can 
 * **Only "nothing here" or "ask the program" is said**, never "something is here". Every test of the programs (which side, whose leaf, how far) goes
   on as before for whatever may be there, so a ray that asks for each leaf hits the same with and without. A small triangle is "nothing" if no
   sample in it can reach the alpha the programs ask for: in any of the first four levels, however it is filtered, with a margin.
-* **One picture changes, to the better**: rays that take every triangle as solid (`FORCE_OPAQUE`, the far part of the sun's raw trace) go through holes a
-  micromap says are there. Before, such leaves threw the shadow of whole triangles.
+* **Two pictures change, to the better**: rays that take every triangle as solid (`FORCE_OPAQUE`, the far part of the sun's raw trace) go through holes a
+  micromap says are there. Before, such leaves threw the shadow of whole triangles. And the title's reflections go through a few holes at the most
+  and take the next leaf whole ("Leaves in mirrors"): a hole a micromap knows of is not counted.
 * **What a triangle's picture is** stands in the records of the materials (116 bytes each), which only an instance leads to. So a structure is built
   as always, its geometry is kept, and `instances` of `rays.hlsl` notes which records it is used with. Then the card looks at the pictures and the
   places in them, a thread makes the micromap, and the card builds the structure a second time with it, its *double*, and makes that smaller. All
@@ -572,6 +573,13 @@ picture and say whether something is there. RTX cards from the 40 series on can 
   once more.
 
 `LARP_PC_RENDER_MICROMAPS=0` does without. The test on the card (`micromaps_tests.rs`) compares 4,096 rays in every frame from the first build to the double.
+
+### Leaves in mirrors
+
+The title counts the holes in leaves that a ray of its reflections goes through: none for some pixels, one for others, a few for the best, by a word of the
+pass before and by its constants. The next leaf is taken whole, so trees in a window are made of blocks with straight edges. A console has no time for
+more. Here the six programs that trace the reflections go through 24 (`shaders/replace/mirror_leaves.hlsli`), by a word of ours in the place of one of the
+engine's that they do not read (`mirror_leaves.rs`). `LARP_MIRROR_LEAVES=0`: as the title has it.
 
 ### Shadows for Ray Reconstruction
 
@@ -729,6 +737,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_MICROMAPS=0` | the card is not told where leaves and fences have holes: rays ask the program at each |
+| `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, and takes the next leaf whole |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
 | `LARP_PC_RENDER_BARRIERS=draws`, `dispatches`, `every` | each of these waits for all before it, to see what waiting costs the card (a frame written down says at each call what it waited for: `WAITS`) |
