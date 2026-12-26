@@ -1,0 +1,41 @@
+# Path tracing, run 1: one street, the world stopped, one setting after the other.
+# TO BE MEASURED: the 35 seconds before each shot whose name begins with "day". (Every change of the setting is in the
+# log as a "scene:" line, so the card's reports between it and the shot belong to it; the first one after it is mixed.)
+go street -652.87 -182.82 2.39 -
+clock 12:00
+weather sunny
+empty on
+player hide
+set path_tracing off
+wait 20
+ready 30
+freeze on
+wait 10
+wait 35         # measured: off
+shot day-off
+set path_tracing light
+wait 75         # the driver compiles the 65 programs here, once
+ready 60
+wait 35         # measured: light
+shot day-light
+set path_tracing normal
+wait 12
+wait 35         # measured: normal
+shot day-normal
+set path_tracing high
+wait 12
+wait 35         # measured: high
+shot day-high
+# Lamps, puddles and glass at night: pictures only.
+freeze off
+set path_tracing normal
+clock 22:00
+weather rain
+wait 40
+freeze on
+wait 15
+shot night-normal
+set path_tracing off
+wait 15
+shot night-off
+wait 3
