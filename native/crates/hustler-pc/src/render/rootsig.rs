@@ -502,7 +502,8 @@ pub(crate) mod tests {
             assert_agrees(&made, &stages);
             made.plan.stages.iter().filter(|s| matches!(s.words.as_ref().unwrap().at, WordsAt::View { .. })).count()
         };
-        assert_eq!([(34, false), (31, true), (30, true)].map(|(n, records)| behind(n, records)), [0, 1, 0]);
+        // (Words come in fours: 32 of each program fill the signature.)
+        assert_eq!([(32, false), (32, true), (28, true)].map(|(n, records)| behind(n, records)), [0, 1, 0]);
     }
 
     #[test]
