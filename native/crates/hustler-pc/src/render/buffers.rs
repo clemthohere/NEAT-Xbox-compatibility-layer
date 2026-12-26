@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
-use super::{copies, files, written};
+use super::{copies, files, rings, written};
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
 use crate::system::pieces;
@@ -204,6 +204,13 @@ impl Buffers {
         told.join(", ")
     }
 
+    /// Where the bytes of a buffer lie that both use and that has memory of the card's: its processor does not see what the card writes.
+    pub(crate) fn on_card(&self, object: usize) -> Option<(u64, u64)> {
+        let held = self.books().by_object.get(&object).copied();
+        // SAFETY: an object in the books is alive: the engine says when one goes.
+        held.filter(|_| unsafe { self.seen(object) }.coherent())
+    }
+
     fn took(&self, began: Instant) {
         self.counts.microseconds.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Buffers, began.elapsed());
@@ -231,7 +238,9 @@ impl Buffers {
             }
             return;
         }
-        let shown = if s.coherent() && self.may_be_shown(&s) {
+        // SAFETY: the caller's.
+        let alone = unsafe { rings::alone(get(object + 8), get(object + 0xc), s.bind) };
+        let shown = if s.coherent() && !alone && self.may_be_shown(&s) {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
@@ -356,6 +365,7 @@ impl Buffers {
     }
 
     fn let_go(&self, object: usize) -> bool {
+        rings::gone(object);
         let both = self.in_place().remove(&object);
         if let Some((address, len)) = both {
             self.space.no_longer(address, len);
@@ -374,7 +384,7 @@ impl Buffers {
         let gone: Vec<(u64, u64)> = {
             let mut b = self.books();
             let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
-            objects.into_iter().filter_map(|o| b.remove(o)).collect()
+            objects.into_iter().inspect(|&o| rings::gone(o)).filter_map(|o| b.remove(o)).collect()
         };
         let both: Vec<_> = self.in_place().extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect();
         both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
@@ -437,7 +447,7 @@ impl Buffers {
             self.most(),
             copies::line(),
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
-        )
+        ) + &rings::line()
     }
 }
 

@@ -95,6 +95,7 @@ mod raw_shadows;
 mod rectangles;
 pub(crate) mod records;
 pub(crate) mod resources;
+mod rings;
 mod sampler_places;
 mod samplers;
 mod sizes;

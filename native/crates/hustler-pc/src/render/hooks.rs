@@ -479,6 +479,14 @@ fn title_camera(ask: &super::dlss::Ask) -> Option<[[[f32; 4]; 4]; 2]> {
     )
 }
 
+/// The card's work on a buffer that the engine's processor reads later is recorded, all of it ([`super::rings`]).
+pub(super) fn ring_written(ctx: usize, object: usize) {
+    if let Some((address, len)) = STATE.get().and_then(|s| s.buffers.on_card(object)) {
+        // SAFETY: a call of the engine's: its context, which this thread has.
+        with(ctx, false, "ring_written", |r| unsafe { r.bytes_back(object, address, len) });
+    }
+}
+
 /// Runs `f` for a hook that is not about a context.
 fn listening(what: &str, f: impl FnOnce(&State)) {
     if let Some(s) = STATE.get()
@@ -1529,6 +1537,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         super::written::install(base)?;
+        super::rings::install(base)?;
         on256::install(base)?;
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());

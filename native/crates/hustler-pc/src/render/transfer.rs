@@ -13,6 +13,7 @@ use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
+use super::super::rings;
 use super::super::textures::{Rows, Shape, Tex};
 use super::*;
 
@@ -471,6 +472,39 @@ impl Recorder {
                 Ok(()) => _ = self.r.counts.copies.fetch_add(1, Relaxed),
                 Err(why) => self.r.why(&format!("a copy: {why}")),
             }
+        }
+    }
+
+    /// The bytes of a buffer that has memory of the card's, for the engine's processor: they are in its memory once this list is through
+    /// ([`super::super::rings`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(crate) unsafe fn bytes_back(&mut self, object: usize, address: u64, len: u64) {
+        // SAFETY: the caller's; the place is ours until the list is through, and the bytes lie in one live buffer or the copy is left out.
+        unsafe {
+            if !self.begin() {
+                return;
+            }
+            self.barriers();
+            let r = self.shared();
+            let whole = r.space.run(address, len) >= len;
+            let Some((from, at)) = r.space.place_of_any(address).filter(|_| whole) else { return r.why("a ring's buffer in pieces") };
+            let number = self.open.as_ref().expect("a list is open").number;
+            let Some((to, place)) = rings::place(&r.device, number, object, address, len) else { return };
+            let list = self.list();
+            // (Programs or a copy wrote it. The engine does not say that a copy reads it: it knows of none.)
+            const WROTE: [u32; 2] = [
+                (D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0) as u32,
+                (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0) as u32,
+            ];
+            const READS: [u32; 2] = [D3D12_BARRIER_SYNC_COPY.0 as u32, D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32];
+            self.tracker.wait(Wait::of([WROTE[0], READS[0]], [WROTE[1], READS[1]]).unwrap_or(Wait::FULL));
+            self.tracker.emit_said(&list);
+            list.CopyBufferRegion(to, place, from, at, len);
+            self.worked = true;
+            self.tracker.wait(Wait::COPIED);
+            self.note(|| format!("{len:#x} bytes at {address:#x} come back for the processor"));
         }
     }
 
