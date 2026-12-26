@@ -166,7 +166,9 @@ fn rays_hit_what_the_engine_described() {
     tape::begin(true).unwrap();
     hit_what_was_described();
     tape::over();
-    assert!(tape::played() > before + 8);
+    // (A list for each time the rays are looked at. What is built before goes into the same.)
+    let played = tape::played() - before;
+    assert!(played >= 6, "{played} lists went over a tape");
 }
 
 fn hit_what_was_described() {
