@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{lower, translate, translate_through_memory, translated_program, validator, values_handed_on};
+use super::{lower, translate, translate_quad_masked, translate_quad_masked_through_memory, translate_through_memory, translated_program, validator, values_handed_on};
 use crate::dxbc::{Container, FourCC};
 use crate::native::HwStage;
 
@@ -29,7 +29,7 @@ pub(super) fn containers(data: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Every mesh and pixel program that translates also does as half of a pair, or says why not; what
-/// comes out passes Microsoft's validator, and hands on one value in place of those in memory.
+/// comes out passes Microsoft's validator, a pixel program's masked form too, and hands on one value in place of those in memory.
 #[test]
 #[ignore = "needs LARP_TEST_CONTAINERS"]
 fn the_titles_programs_hand_their_values_on_through_memory() {
@@ -85,6 +85,13 @@ fn the_titles_programs_hand_their_values_on_through_memory() {
                         }
                         bad.lock().unwrap().push(format!("{stage} {hash}: {e}"));
                         continue;
+                    }
+                    // (the same with a mask: a pixel program needs both)
+                    if native.stage == HwStage::Ps && translate_quad_masked(bytes).is_ok() {
+                        let masked = translate_quad_masked_through_memory(bytes).map_err(|e| e.to_string());
+                        if let Err(e) = masked.and_then(|mut shader| v.validate(&mut shader.dxil).map_err(|e| e.to_string())) {
+                            bad.lock().unwrap().push(format!("{stage} {hash}, with a mask: {e}"));
+                        }
                     }
                     // what is left to hand on: the address
                     let out = Container::parse(&shader.dxil).expect("our container");

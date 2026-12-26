@@ -568,6 +568,14 @@ programs of a pair in this form or neither, and only where the card then holds m
 `LARP_MESH_PACK` has the values of `LARP_MESH_TRIM`. The pack has the form only for pairs of its list of pipelines that gain by it (`meshes.rs` of the pack builder, whose log
 says how many): for every program that could have one it would be half as large again.
 
+**Values through memory.** Where even that leaves few groups, a pair may stand in the pack once more (form 8, `emit::translate_through_memory`). The mesh program then writes a record for every vertex
+into one buffer of 128 MiB on the card and hands on the position and where the record lies; the pixel program reads the records of its triangle's three corners and weighs them itself. So the
+card has room for as many groups as with a position alone. Why it may matter: on a street in the evening at 3840x2160 (RTX 5080 for laptops) the surfaces of the picture took 5.70 ms for 14,190 groups with 1.64 million
+triangles and 2.98 million pixels, the shadows and the depth 1.04 ms for 23,925 groups with 2.4 million triangles and more pixels: about 400 ns a group against 43. At 2560x1440 the picture's mesh programs
+took hardly less than at 3840x2160 (7.33 and 7.99 ms). The records follow each other through the buffer and begin anew at its end (about three times in such a frame), so a list needs no wait for them. Bound besides are only the two addresses
+(`u247` and `t247` in the space of what is read through addresses); where the signature has no room for them, and for pairs with a program written by hand or one that writes memory, it stays as it was.
+`through.rs` has the buffer, `meshes.rs` of the pack builder makes the form for the pairs with fewer than eight groups. `LARP_MESH_MEMORY=1` turns it on, for NVIDIA's cards alone.
+
 ### A program both ways
 
 Of a compute or pixel program we wrote ourselves the pack has the translation too (form 7), whole and with its own bindings, unless the program traces rays, reads what such a one wrote in a
@@ -968,6 +976,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_RUNS_ON=0` | with it: the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
+| `LARP_MESH_MEMORY=1` | mesh programs hand on their values through the card's memory where the card holds few of their groups ("Values through memory") |
 | `LARP_PC_RENDER_TITLES=1`, `=<hash>+<hash>` | the translations run in the place of the compute and pixel programs we wrote ourselves, all or these ("A program both ways") |
 | `LARP_NATIVE_MESHES=0` | the translations run in the place of the mesh programs written by hand ("Mesh programs written by hand") |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |

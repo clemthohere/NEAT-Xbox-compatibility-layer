@@ -20171,7 +20171,8 @@ impl<'a> Lower<'a> {
             (true, true) => ("storePrimitiveOutput", 172),
         };
         let mut record = Vec::new();
-        if !primitive && mesh {
+        // (Through memory the numbers are those of the record's elements, and none is packed.)
+        if !primitive && mesh && !through {
             let (packed, plain): (Vec<_>, Vec<_>) = stores.into_iter().partition(|s| packs(&self.s.outputs[s.0]));
             stores = plain;
             self.store_packed(&packed)?;
