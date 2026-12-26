@@ -628,6 +628,37 @@ pub(super) fn with_linked_pixel<T>(f: impl FnOnce() -> T) -> T {
     crate::with_translation_setting(&LINK_PIXEL, true, f)
 }
 
+thread_local! {
+    static PACKED_HALVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mesh and pixel programs translated in here hand their 16-bit values on two to a dword, as the console does. ([`packs`])
+pub(super) fn with_packed_halves<T>(f: impl FnOnce() -> T) -> T {
+    crate::with_translation_setting(&PACKED_HALVES, true, f)
+}
+
+/// Whether a value a mesh program hands on, or a pixel program takes, goes two halves to a dword: a constant uint element with half as many
+/// columns, whose three vertices the pixel program weighs itself, as the console's does. The element says so alone, so both programs of a pair
+/// that the title compiled together agree. While a program is lowered its elements keep one column a half; [`pack_elements`] ends that.
+fn packs(e: &SigElement) -> bool {
+    PACKED_HALVES.get() && e.half && e.kind == 0 && e.comp == 9
+}
+
+/// The elements as the host is told of them ([`packs`]). One that shared its register with a value that is weighed by the host gets one of its
+/// own: the values of a register are weighed alike.
+fn pack_elements(elements: &mut [SigElement]) {
+    let mut free = elements.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+    let mixed: Vec<Option<u32>> = elements.iter().filter(|e| e.kind != 28 && !packs(e)).map(|e| e.row).collect();
+    for e in elements.iter_mut().filter(|e| packs(e)) {
+        e.usage = (0..e.cols).filter(|c| e.usage >> c & 1 != 0).fold(0, |all, c| all | 1 << (c / 2));
+        (e.cols, e.comp, e.interp) = (e.cols.div_ceil(2), 5, u8::from(e.interp != 0));
+        if e.row.is_some() && mixed.contains(&e.row) {
+            (e.row, e.col) = (Some(free), 0);
+            free += 1;
+        }
+    }
+}
+
 pub(super) fn with_mesh_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
     struct Restore(Vec<SigElement>);
     impl Drop for Restore {
@@ -5937,6 +5968,11 @@ impl<'a> Lower<'a> {
                 }
                 self.s.outputs.retain(|e| e.cols != 0);
             }
+            if self.s.pixel {
+                pack_elements(&mut self.s.inputs);
+            } else if self.s.mesh.is_some() {
+                pack_elements(&mut self.s.outputs);
+            }
             self.s.finish()
         };
         if dxil.is_empty() {
@@ -9122,7 +9158,9 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+        let (mut packed, prims) = (self.s.outputs.clone(), &self.s.prims);
+        pack_elements(&mut packed);
+        let outputs = &packed;
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
@@ -9139,6 +9177,9 @@ impl<'a> Lower<'a> {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             if !fits(mesh) {
+                if PACKED_HALVES.get() {
+                    return Err("packed mesh outputs exceed the host's 32 KiB limit");
+                }
                 let links = MESH_INPUTS.with_borrow(|ps| linked_exports(outputs, ps));
                 let mut linked = outputs.clone();
                 for (e, &(_, cols)) in linked.iter_mut().zip(&links) {
@@ -17820,8 +17861,8 @@ impl<'a> Lower<'a> {
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
                 // (through memory ([`with_ring`]) every value is weighed here; also one whose half lies in
-                // another element's channel)
-                let eval = if self.ring.is_some() || self.per_vertex(attribute.row) {
+                // another element's channel, and one that comes packed)
+                let eval = if self.ring.is_some() || self.per_vertex(attribute.row) || self.takes_packed(attribute.row) {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -18001,6 +18042,12 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether attribute row `row` holds 16-bit values that come two to a dword ([`packs`]).
+    fn takes_packed(&self, row: u8) -> bool {
+        PACKED_HALVES.get()
+            && matches!(&self.x.native.io, StageIo::Ps { inputs, .. } if inputs.iter().any(|i| i.row == row && i.fp16))
+    }
+
     /// Whether the program interpolates attribute row `row` (so the
     /// hardware holds P1 - P0 and P2 - P0 for it).
     fn interpolated(&self, row: u8) -> bool {
@@ -18033,11 +18080,16 @@ impl<'a> Lower<'a> {
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
-        if e.interp != mode && e.usage != 0 {
+        let packed = packs(e);
+        if e.interp != mode && e.usage != 0 || packed && mode != 1 {
             return Err("one input interpolated two ways");
         }
         e.interp = mode;
         let Eval::Weights { p0, i, j } = eval else {
+            if packed {
+                let x = self.packed_input(id, col, None);
+                return Ok(self.as_int(x));
+            }
             return match self.load_any_input(id, col) {
                 Val::I32(x) => Ok(x),
                 _ => Err("an input"),
@@ -18073,6 +18125,9 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if packs(&self.s.inputs[id]) {
+            return self.packed_input(id, col, Some(k));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -18102,6 +18157,30 @@ impl<'a> Lower<'a> {
         } else {
             v
         }
+    }
+
+    /// Half `col` of a packed input element ([`packs`]) as a float: of vertex `k`, or of the provoking one, which a constant input is.
+    fn packed_input(&mut self, id: usize, col: u8, k: Option<u8>) -> V {
+        self.s.inputs[id].usage |= 1 << col;
+        let (entry, i32t, f32t) = (self.s.entry, self.s.t.i32, self.s.t.f32);
+        let mut args = vec![self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col / 2)];
+        let (name, opcode) = match k {
+            Some(k) => {
+                self.s.flags |= flags::BARYCENTRICS;
+                args.push(self.s.m.i8(k));
+                ("attributeAtVertex.i32", 137)
+            }
+            None => {
+                args.push(self.s.m.undef(i32t));
+                ("loadInput.i32", 4)
+            }
+        };
+        let mut x = self.s.op(entry, name, Attr::ReadNone, i32t, opcode, &args);
+        if col % 2 == 1 {
+            let k16 = self.s.m.i32(16);
+            x = self.s.m.bin(entry, Bin::LShr, x, k16);
+        }
+        self.s.op(entry, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -19823,6 +19902,44 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Writes halves of packed output elements ([`packs`]) of a mesh lane's vertex: (element, half, the dword it is in, whether in its upper
+    /// half). Where the console has two halves of a dword together, that is the dword.
+    fn store_packed(&mut self, halves: &[(usize, u8, Value, Option<bool>)]) -> Result<(), Why> {
+        let mut dwords: Vec<(usize, u8)> = halves.iter().map(|h| (h.0, h.1 / 2)).collect();
+        dwords.sort_unstable();
+        dwords.dedup();
+        for (id, dword) in dwords {
+            let of = |half: u8| halves.iter().find(|h| h.0 == id && h.1 == 2 * dword + half).map(|h| (h.2, h.3 == Some(true)));
+            let c = self.cur;
+            let x = match (of(0), of(1)) {
+                (Some((low, false)), Some((high, true))) if low == high => self.i32_of(low)?,
+                (Some((low, false)), None) => self.i32_of(low)?,
+                (low, high) => {
+                    let (k16, lower, upper) = (self.s.m.i32(16), self.s.m.i32(0xffff), self.s.m.i32(0xffff_0000));
+                    let mut x = self.s.m.i32(0);
+                    if let Some((value, is_high)) = low {
+                        let v = self.i32_of(value)?;
+                        x = if is_high { self.s.m.bin(c, Bin::LShr, v, k16) } else { self.s.m.bin(c, Bin::And, v, lower) };
+                    }
+                    if let Some((value, is_high)) = high {
+                        let v = self.i32_of(value)?;
+                        let v = if is_high { self.s.m.bin(c, Bin::And, v, upper) } else { self.s.m.bin(c, Bin::Shl, v, k16) };
+                        x = self.s.m.bin(c, Bin::Or, x, v);
+                    }
+                    x
+                }
+            };
+            for h in halves.iter().filter(|h| h.0 == id && h.1 / 2 == dword) {
+                self.s.outputs[id].usage |= 1 << h.1;
+            }
+            let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(dword), x, self.mesh_thread()];
+            let void = self.s.t.void;
+            self.s.op(c, "storeVertexOutput.i32", Attr::NoUnwind, void, 171, &args);
+            self.mesh_wrote(0);
+        }
+        Ok(())
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -20042,6 +20159,11 @@ impl<'a> Lower<'a> {
             (true, true) => ("storePrimitiveOutput", 172),
         };
         let mut record = Vec::new();
+        if !primitive && mesh {
+            let (packed, plain): (Vec<_>, Vec<_>) = stores.into_iter().partition(|s| packs(&self.s.outputs[s.0]));
+            stores = plain;
+            self.store_packed(&packed)?;
+        }
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -21193,6 +21315,8 @@ mod color_output_tests {
     }
 }
 
+#[cfg(test)]
+mod packed_tests;
 #[cfg(test)]
 mod translation_tests;
 

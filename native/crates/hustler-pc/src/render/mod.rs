@@ -70,6 +70,7 @@ pub(crate) mod labels;
 mod layouts;
 pub(crate) mod libraries;
 pub(crate) mod mapper;
+pub mod meshtrim;
 mod met;
 mod micromaps;
 mod micromaps_bake;

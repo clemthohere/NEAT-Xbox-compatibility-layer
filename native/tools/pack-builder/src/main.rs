@@ -104,6 +104,9 @@
 //!    by finding, for each mesh hash in `render/joined.rs`'s list, the pixel
 //!    programs whose `link_key` gives one of its listed joined keys. Joined
 //!    halves are only kept when their bindings are the usual program's.
+//! 7. Mesh programs that wait less (`meshes.rs`): the pairs of `--pipelines` whose groups take so much of the card's room that it holds
+//!    few at a time stand in the pack a second time with two 16-bit values to a word, where that makes it hold more; and beside the
+//!    translation of a few mesh programs stands one written by hand (`shaders/replace/meshes`).
 //!
 //! # `render.pipelines` is not made here
 //!
@@ -138,6 +141,8 @@
 //! member only so its path dependencies on the excluded translator crates
 //! resolve; `cargo build --release --locked -p hustler-game` does not build it.
 
+mod meshes;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -170,6 +175,11 @@ const FORM_JOINED: u8 = 2;
 /// The other code of a hand-written shadow program, for while Ray Reconstruction upscales (`render/raw_shadows.rs`): code alone, bound
 /// as the usual form is.
 const FORM_RAW: u8 = 3;
+/// One half of a mesh and pixel pair with two of its 16-bit values to a word, and a mesh program written by hand in the terms of its translation,
+/// as the usual one and as the packed one is ([`meshes`]): code alone, bound as the usual form is.
+const FORM_PACKED: u8 = 4;
+const FORM_WRITTEN: u8 = 5;
+const FORM_WRITTEN_PACKED: u8 = 6;
 /// The PC renderer's view heap (`render/views.rs`: `SLOTS`, `TITLE`/`NULL`).
 const VIEW_SLOTS: u32 = 1_000_000;
 const VIEW_TITLE: u32 = 606_782;
@@ -784,6 +794,14 @@ fn writable_dir(dir: &Path) -> bool {
     }
 }
 
+/// A source to compile: where to, for which stage, and what is defined for it.
+struct Compile {
+    from: PathBuf,
+    to: PathBuf,
+    profile: &'static str,
+    with: Option<&'static str>,
+}
+
 /// Compiles the replacement sources in `sources` into `out` beside their
 /// declarations, what is stale only, with dxc as `apps/larp`'s build script
 /// compiles them (`-O3`, validated, reflection stripped): at pack-build
@@ -796,46 +814,47 @@ fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<Strin
         newest_include(shaders, &mut include);
     }
     let modified = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
-    let mut stale: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+    let mut stale: Vec<Compile> = Vec::new();
     let (mut made, mut total) = (0usize, 0usize);
-    let raw = sources.join(RAW_FOLDER);
-    if raw.is_dir() {
-        let to = out.join(RAW_FOLDER);
-        std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
-    }
-    let listed = std::fs::read_dir(sources).map_err(|e| format!("{}: {e}", sources.display()))?;
-    for (entry, out) in listed
-        .flatten()
-        .map(|e| (e, out.to_path_buf()))
-        .chain(std::fs::read_dir(&raw).into_iter().flatten().flatten().map(|e| (e, out.join(RAW_FOLDER))))
-    {
-        let path = entry.path();
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-        if path.extension().is_none_or(|x| x != "hlsl") {
-            continue;
-        }
-        let Some(profile) = replacement_profile(name) else { continue };
-        total += 1;
-        let to = out.join(format!("{name}.dxil"));
-        let fresh = modified(&to).is_some_and(|made| Some(made) >= modified(&path) && Some(made) >= include);
-        if !fresh {
-            stale.push((path, to, profile));
-        } else {
-            made += 1;
+    // The folders beside the replacements, each into one of its name; and what can be compiled with two halves to a word, once more so.
+    let mut folders = vec![(sources.to_path_buf(), out.to_path_buf())];
+    folders.extend([RAW_FOLDER, meshes::FOLDER].map(|of| (sources.join(of), out.join(of))).into_iter().filter(|(from, _)| from.is_dir()));
+    for (from, to) in &folders {
+        let packed = to.join(meshes::PACKED_FOLDER);
+        std::fs::create_dir_all(&packed).map_err(|e| format!("{}: {e}", packed.display()))?;
+        let listed = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        for path in listed.flatten().map(|e| e.path()) {
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if path.extension().is_none_or(|x| x != "hlsl") {
+                continue;
+            }
+            let Some(profile) = replacement_profile(name) else { continue };
+            // (Those written for both have it from a file they share.)
+            let both = from.ends_with(meshes::FOLDER) || std::fs::read_to_string(&path).is_ok_and(|text| text.contains(meshes::ASKS));
+            for (to, with) in [(to, None), (&packed, Some(meshes::ASKS))].into_iter().take(1 + usize::from(both)) {
+                total += 1;
+                let to = to.join(format!("{name}.dxil"));
+                let fresh = modified(&to).is_some_and(|made| Some(made) >= modified(&path) && Some(made) >= include);
+                if fresh {
+                    made += 1;
+                } else {
+                    stale.push(Compile { from: path.clone(), to, profile, with });
+                }
+            }
         }
     }
     let compiler = dxc_path();
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let queue: Mutex<std::collections::VecDeque<(PathBuf, PathBuf, &'static str)>> =
-        Mutex::new(stale.into_iter().collect());
+    let queue: Mutex<std::collections::VecDeque<Compile>> = Mutex::new(stale.into_iter().collect());
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(4).max(1) {
             scope.spawn(|| loop {
                 let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                let Some((from, to, profile)) = next else { break };
+                let Some(Compile { from, to, profile, with }) = next else { break };
                 let part = to.with_extension("dxil.part");
                 let run = std::process::Command::new(&compiler)
                     .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+                    .args(with.map(|with| ["-D".to_owned(), format!("{with}=1")]).into_iter().flatten())
                     .arg(&from)
                     .arg("-Fo")
                     .arg(&part)
@@ -1146,6 +1165,15 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
             ));
         }
         if usable {
+            // (A mesh program in the terms of its translation: written and measured for NVIDIA's cards.)
+            let written = if stage == HwStage::Ms && !ours && emit::host_nvidia() {
+                meshes::written(f.hash, &host, &host.dxil, false).unwrap_or_else(|why| {
+                    notes.push(format!("{hex}: the hand-written mesh program is not taken: {why}"));
+                    None
+                })
+            } else {
+                None
+            };
             match finished(f.hash, stage_byte, host, ours, raw.as_deref(), named) {
                 Ok(e) => {
                     if only {
@@ -1159,6 +1187,10 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                     if let Some(code) = raw {
                         let (hash, stage, mark) = (e.hash, e.stage, e.mark);
                         entries.push(EntryOut { hash, stage, form: FORM_RAW, mark, bindings: Vec::new(), code });
+                    }
+                    if let Some(code) = written {
+                        let (hash, stage, mark) = (e.hash, e.stage, e.mark);
+                        entries.push(EntryOut { hash, stage, form: FORM_WRITTEN, mark, bindings: Vec::new(), code });
                     }
                     by_hand_here = ours;
                     entries.push(e);
@@ -1195,6 +1227,29 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
     }
 }
 
+/// How the usual form of a program is translated here ([`translate_one`]).
+fn as_usual<T>(make: impl FnOnce() -> T) -> T {
+    emit::with_direct_tables(false, || emit::with_postfx_strips(emit::Strips::default(), make))
+}
+
+/// The code of program `f` with two of its 16-bit values to a word, for `stage`, that is bound as `usual` is; `by_hand`: that one is written by
+/// hand. None where there is no such value, or no such code.
+fn packed_one(f: &Found, stage: u8, usual: &EntryOut, by_hand: bool) -> Option<Vec<u8>> {
+    let e = if by_hand && stage == STAGE_PIXEL {
+        let hex = format!("{:016x}", f.hash);
+        let mut host = as_usual(|| emit::with_promote_cbvs_disabled(|| emit::translate(&f.bytes))).ok()?;
+        larp_gpu::shader_replace::apply(&hex, "pixel", &mut host)?;
+        let file = larp_gpu::shader_replace::place()?.join(meshes::PACKED_FOLDER).join(format!("{hex}.pixel.dxil"));
+        host.dxil = file.is_file().then(|| larp_gpu::shader_replace::code_for(&file, &host))?.ok()?;
+        finished(f.hash, stage, host, true, None, false)
+    } else {
+        emit::reads_views_by_number();
+        let host = as_usual(|| emit::translate_packed(&f.bytes, stage == STAGE_QUAD, false)).ok()??;
+        finished(f.hash, stage, host, false, None, !emit::reads_views_by_number())
+    };
+    e.ok().filter(|e| e.bindings == usual.bindings).map(|e| e.code)
+}
+
 /// Every program of `list`, as `(stage number in the list, hash)` pairs.
 fn parse_pipelines(data: &[u8]) -> Result<Vec<Vec<(u8, u64)>>, String> {
     let mut r = data
@@ -1227,6 +1282,12 @@ fn parse_pipelines(data: &[u8]) -> Result<Vec<Vec<(u8, u64)>>, String> {
         out.push(programs);
     }
     Ok(out)
+}
+
+/// The mesh and pixel programs of a list that are drawn with together.
+fn pairs_of(pipes: &[Vec<(u8, u64)>]) -> BTreeSet<(u64, u64)> {
+    let of = |pipe: &[(u8, u64)], stage: u8| pipe.iter().find(|p| p.0 == stage).map(|p| p.1);
+    pipes.iter().filter_map(|pipe| Some((of(pipe, 7)?, of(pipe, 1)?))).collect()
 }
 
 /// The list stage numbers of `render/created.rs` at the pack's stages.
@@ -1552,9 +1613,9 @@ fn run() -> Result<(), String> {
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     let mut infos = Vec::new();
     // Usual programs by (hash, pack stage): their code and fingerprint, for the joined forms.
-    let mut usual: HashMap<(u64, u8), (Vec<u8>, [u8; 16])> = HashMap::new();
+    let mut usual: HashMap<(u64, u8), (usize, [u8; 16])> = HashMap::new();
     let mut quad_fp: HashMap<u64, [u8; 16]> = HashMap::new();
-    for d in &done {
+    for d in &mut done {
         if let Some(text) = &d.info {
             infos.push(text.clone());
         }
@@ -1565,22 +1626,15 @@ fn run() -> Result<(), String> {
             let _ = key;
             *failures.entry(why.clone()).or_default() += 1;
         }
-        for e in &d.entries {
+        for (i, e) in d.entries.iter().enumerate() {
             if e.form == FORM_USUAL && e.stage != STAGE_QUAD {
-                usual.insert((e.hash, e.stage), (e.code.clone(), e.mark));
+                usual.insert((e.hash, e.stage), (entries.len() + i, e.mark));
             }
             if e.stage == STAGE_QUAD {
                 quad_fp.insert(e.hash, e.mark);
             }
         }
-        entries.extend(d.entries.iter().map(|e| EntryOut {
-            hash: e.hash,
-            stage: e.stage,
-            form: e.form,
-            mark: e.mark,
-            bindings: e.bindings.clone(),
-            code: e.code.clone(),
-        }));
+        entries.append(&mut d.entries);
     }
     // The per-program failure lines name one program each; print them grouped by their reason.
     // These are real errors (a program a PC pipeline wants and cannot have): `refused`, as in
@@ -1632,6 +1686,9 @@ fn run() -> Result<(), String> {
         None => None,
     };
     let mut joined_notes: Vec<String> = Vec::new();
+    let mut by_hand: HashSet<u64> = done.iter().filter(|d| d.by_hand).map(|d| found[d.index].hash).collect();
+    // The key of the joined mesh program of a pair that has one.
+    let mut joined_keys: HashMap<(u64, u64), u64> = HashMap::new();
     let mut spares: HashMap<u64, EntryOut> = done.iter_mut().filter_map(|d| d.spare.take()).map(|e| (e.hash, e)).collect();
     if !only {
         let by_key: HashMap<(u64, u8), usize> = scan
@@ -1663,15 +1720,7 @@ fn run() -> Result<(), String> {
             }
         };
         if let Some(pipes) = &pipes {
-            let mut set = BTreeSet::new();
-            for pipe in pipes {
-                let mesh = pipe.iter().find(|&&(s, _)| s == 7).map(|&(_, h)| h);
-                let pixel = pipe.iter().find(|&&(s, _)| s == 1).map(|&(_, h)| h);
-                if let (Some(m), Some(p)) = (mesh, pixel) {
-                    set.insert((m, p));
-                }
-            }
-            for (m, p) in set {
+            for (m, p) in pairs_of(pipes) {
                 add_pair(m, p, &mut pairs, &mut seen_pair);
             }
         } else {
@@ -1729,7 +1778,7 @@ fn run() -> Result<(), String> {
             ) else {
                 continue;
             };
-            let (Some((mesh_code, mesh_mark)), Some((_, pixel_mark))) = (
+            let (Some(&(mesh_at, mesh_mark)), Some(&(pixel_at, mut pixel_mark))) = (
                 usual.get(&(mesh, STAGE_MESH)),
                 usual.get(&(pixel, STAGE_PIXEL)),
             ) else {
@@ -1738,15 +1787,12 @@ fn run() -> Result<(), String> {
                 ));
                 continue;
             };
-            let mesh_code = mesh_code.clone();
-            let mesh_mark = *mesh_mark;
-            let mut pixel_mark = *pixel_mark;
             // Only a pair whose mesh program is oversized has joined forms at all:
             // `link_mesh` answers none for the rest, and their pixel programs keep
             // only their usual forms.
             let linked = emit::link_mesh(
                 &scan.found[mi].bytes,
-                &mesh_code,
+                &entries[mesh_at].code,
                 &scan.found[pi].bytes,
                 false,
             );
@@ -1779,14 +1825,14 @@ fn run() -> Result<(), String> {
             if !made_mesh {
                 continue;
             }
+            joined_keys.insert((mesh, pixel), key);
             // A joined pixel program is bound as its usual form is, and is made of the translation: so that is the usual form here.
             if let Some(whole) = spares.remove(&pixel) {
                 pixel_mark = whole.mark;
-                usual.insert((pixel, STAGE_PIXEL), (whole.code.clone(), whole.mark));
+                usual.insert((pixel, STAGE_PIXEL), (pixel_at, whole.mark));
                 joined_notes.push(format!("pixel {pixel:016x}: the translation is taken, it is drawn with a mesh program that is joined with it"));
-                if let Some(e) = entries.iter_mut().find(|e| (e.hash, e.stage, e.form) == (pixel, STAGE_PIXEL, FORM_USUAL)) {
-                    *e = whole;
-                }
+                by_hand.remove(&pixel);
+                entries[pixel_at] = whole;
             }
             for (quad_form, stage_byte, mark) in [
                 (false, STAGE_PIXEL, pixel_mark),
@@ -1823,6 +1869,26 @@ fn run() -> Result<(), String> {
             }
         }
     }
+
+    // Mesh programs that wait less: of the pairs the engine draws with, so only where they are known; and for the cards it was measured on.
+    if let Some(pipes) = pipes.as_ref().filter(|_| emit::host_nvidia()) {
+        let place: HashMap<u64, usize> = found.iter().enumerate().map(|(i, f)| (f.hash, i)).collect();
+        let notes = meshes::pack_pairs(
+            &mut entries,
+            &pairs_of(pipes),
+            &joined_keys,
+            jobs,
+            |hash, stage, usual| packed_one(&found[*place.get(&hash)?], stage, usual, by_hand.contains(&hash)),
+            |hash, packed| {
+                let f = &found[*place.get(&hash).ok_or("it is not in the game")?];
+                let host = as_usual(|| emit::translate(&f.bytes)).map_err(|e| e.to_string())?;
+                meshes::written(hash, &host, &packed.code, true)
+            },
+        );
+        notes.iter().for_each(|note| println!("meshes       {note}"));
+    }
+    let written = entries.iter().filter(|e| e.form == FORM_WRITTEN).count();
+    println!("meshes       {written} written by hand, {} of them with two halves to a word too", entries.iter().filter(|e| e.form == FORM_WRITTEN_PACKED).count());
 
     let out_dir = args.out.clone().expect("checked above");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;

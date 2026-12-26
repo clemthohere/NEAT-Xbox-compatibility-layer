@@ -41,6 +41,17 @@ const USUAL: u8 = 0;
 const JOINED: u8 = 2;
 /// A shadow program for Ray Reconstruction.
 const RAW: u8 = 3;
+/// One half of a mesh and pixel pair that hands its 16-bit values on two to a dword.
+const PACKED: u8 = 4;
+/// A mesh program of ours in the terms of the translation, for the place of the usual form and of the packed one.
+const WRITTEN: u8 = 5;
+const WRITTEN_PACKED: u8 = 6;
+
+/// Whether the mesh programs written by hand run in the place of their translations. `LARP_NATIVE_MESHES=0`: the translations do.
+fn written_meshes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_NATIVE_MESHES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
+}
 
 /// The file in memory, for as long as anything of it is in use.
 struct Map {
@@ -165,8 +176,8 @@ impl Pack {
         Self { others: folder, ..self }
     }
 
-    fn other(&self, hash: u64, stage: Stage) -> Option<Code> {
-        let file = self.others.as_ref()?.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-")));
+    fn other(&self, hash: u64, stage: Stage, form: &str) -> Option<Code> {
+        let file = self.others.as_ref()?.join(format!("{hash:016x}.{}{form}.dxil", name(stage).replace(' ', "-")));
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
         Some(Code { at: 0, len: map.len, map: Arc::new(map) })
@@ -195,7 +206,7 @@ impl Pack {
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         });
         let bindings = bindings.clone().map_err(|e| format!("{} program {hash:016x}: {e}", name(stage)))?;
-        Ok(Program { code: self.other(hash, stage).unwrap_or_else(|| self.code(entry)), bindings })
+        Ok(Program { code: self.other(hash, stage, "").or_else(|| self.ours(hash, stage, WRITTEN)).unwrap_or_else(|| self.code(entry)), bindings })
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
@@ -207,6 +218,19 @@ impl Pack {
     /// The code of the raw version of compute program `hash`. What it reads stands with the usual form.
     pub fn raw(&self, hash: u64) -> Option<Code> {
         self.entry((hash, Stage::Compute, RAW)).map(|e| self.code(e))
+    }
+
+    /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
+    /// `<hash>.<stage>-packed.dxil`.)
+    pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
+        let packed = || self.ours(hash, stage, WRITTEN_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
+        self.other(hash, stage, "-packed").or_else(packed)
+    }
+
+    /// The mesh program written by hand for the place of `hash`, if the pack has one and the translation is not asked for.
+    fn ours(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {
+        let wanted = stage == Stage::Mesh && written_meshes();
+        self.entry((hash, stage, form)).filter(|_| wanted).map(|e| self.code(e))
     }
 
     fn code(&self, entry: &Entry) -> Code {
@@ -259,7 +283,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if matches!(form, USUAL | JOINED | RAW) {
+        if matches!(form, USUAL | JOINED | RAW | PACKED | WRITTEN | WRITTEN_PACKED) {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
@@ -348,6 +372,26 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&found.bindings, &pack.find(7, Stage::Pixel).unwrap().bindings));
         drop(pack);
         assert_eq!(&found.code[..], b"the pixel one");
+    }
+
+    #[test]
+    fn a_mesh_program_of_ours_runs_in_the_place_of_the_translation() {
+        let words = Data::of(MESH).with_words(3).written();
+        let programs = [(7, 4, USUAL, words.clone(), b"usual".to_vec()), (7, 4, PACKED, vec![], b"packed".to_vec()), (7, 4, WRITTEN, vec![], b"ours".to_vec())];
+        let some = pack("written", &programs);
+        assert_eq!((&some.find(7, Stage::Mesh).unwrap().code[..], some.find(7, Stage::Mesh).unwrap().bindings.word_count()), (&b"ours"[..], 5));
+        assert_eq!((&some.packed(7, Stage::Mesh).unwrap()[..], some.programs().count()), (&b"packed"[..], 1));
+        let both = pack("written both", &[&programs[..], &[(7, 4, WRITTEN_PACKED, vec![], b"ours packed".to_vec())]].concat());
+        assert_eq!(&both.packed(7, Stage::Mesh).unwrap()[..], b"ours packed");
+    }
+
+    #[test]
+    fn a_packed_form_stands_beside_the_usual_one() {
+        let words = Data::of(PIXEL).with_words(3).written();
+        let pack = pack("packed", &[(7, 2, USUAL, words.clone(), b"usual".to_vec()), (7, 2, PACKED, vec![], b"packed".to_vec()), (8, 2, USUAL, words, b"usual".to_vec())]);
+        assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], &pack.packed(7, Stage::Pixel).unwrap()[..]), (&b"usual"[..], &b"packed"[..]));
+        assert!(pack.packed(8, Stage::Pixel).is_none() && pack.packed(7, Stage::Quad).is_none());
+        assert_eq!(pack.programs().count(), 2);
     }
 
     #[test]
