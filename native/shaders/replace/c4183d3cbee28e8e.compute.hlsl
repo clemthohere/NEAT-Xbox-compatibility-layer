@@ -350,11 +350,11 @@ float2 coord(float2 uv, float2 off, float2 scale)
 // The quad's u, v of a uniform round: at quad lanes 0, 1, 2.
 struct QuadUV { float2 l0, l1, l2; };
 
-// A sample of a decal texture (descriptor word `w`, the console's heap byte w << 5): with the quad's
-// coarse derivatives in a uniform round, at level 0 in another.
-float4 decal_sample(uint w, float2 uv, float2 off, float2 scale, bool one_decal, QuadUV q)
+// A sample of a decal texture: with the quad's coarse derivatives in a uniform round, at level 0 in another.
+// (A texture sampled more than once is taken from the heap once: where dxc makes one index of two in different
+// branches, the handle it makes of that has no mark that the lanes' indices differ.)
+float4 decal_sample(Texture2D<float4> t, float2 uv, float2 off, float2 scale, bool one_decal, QuadUV q)
 {
-    Texture2D<float4> t = tex_nu(heap_slot(w << 5u));
     float2 c = coord(uv, off, scale);
     [branch] if (one_decal) {
         float2 c0 = coord(q.l0, off, scale);
@@ -364,6 +364,9 @@ float4 decal_sample(uint w, float2 uv, float2 off, float2 scale, bool one_decal,
     }
     return t.SampleLevel(decal_sampler, c, 0.0f);
 }
+
+// The decal texture of descriptor word `w`, the console's heap byte w << 5.
+Texture2D<float4> decal_texture(uint w) { return tex_nu(heap_slot(w << 5u)); }
 
 // 0x1c9c-0x2cb8: decal `d` at the pixel; blends into `acc` when the decal's box holds the position.
 void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
@@ -449,7 +452,7 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     uint n93 = w93 & 0xffu, n24 = m24 & 31u;
     float2 off1 = float2(float(n93 & ((1u << n24) - 1u)), float(n93 >> n24));   // v85, v86
     float2 sc1 = float2(mul_legacy(K255, ubyte(m24, 2u)), mul_legacy(K255, ubyte(m24, 3u)));  // v79, v110
-    float4 t1 = decal_sample(m0, uv, off1, sc1, one_decal, q);   // v88 .. v91
+    float4 t1 = decal_sample(decal_texture(m0), uv, off1, sc1, one_decal, q);   // v88 .. v91
 
     // 0x2180-0x2450: two masks, from the material's second texture at three places of an atlas.
     uint m16 = mats.Load(at(g.mats, mr + 16u));
@@ -457,13 +460,14 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     bool atlas = (decals.Load(at(g.decals, dr + 0x94u + P)) & 1u) == 0u;   // s[0:1]
     uint n28 = m28 & 31u, mask28 = (1u << n28) - 1u;                       // v104, v105 (v_bfm_b32)
     float2 sc2 = float2(mul_legacy(K255, ubyte(m28, 2u)), mul_legacy(K255, ubyte(m28, 3u)));  // v102, v103
+    Texture2D<float4> masks = decal_texture(m16);
     float ma = t1.w;   // v38
     if (atlas) {
         uint b = (w93 >> 8u) & 0xffu;
-        ma = decal_sample(m16, uv, float2(float(b & mask28), float(b >> n28)), sc2, one_decal, q).x;
+        ma = decal_sample(masks, uv, float2(float(b & mask28), float(b >> n28)), sc2, one_decal, q).x;
     }
     uint b2_ = (w93 >> 16u) & 0xffu;
-    float t3 = decal_sample(m16, uv, float2(float(b2_ & mask28), float(b2_ >> n28)), sc2, one_decal, q).x;  // v108
+    float t3 = decal_sample(masks, uv, float2(float(b2_ & mask28), float(b2_ >> n28)), sc2, one_decal, q).x;  // v108
     float h0 = f16lo(wb0.x), h1 = f16hi(wb0.x), h2 = f16lo(wb0.y);
     ma = saturate(mul_legacy((-1.0f + h0) + ma, 1.0f / h0));
     ma = saturate(mul_legacy(ma - h1, 1.0f / (h2 - h1)));
@@ -478,7 +482,7 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     float mc = t1.w;                 // v80 from 0x2450
     if (atlas) {
         uint b = w93 >> 24u;
-        mc = decal_sample(m16, uv, float2(float(b & mask28), float(b >> n28)), sc2, one_decal, q).x;
+        mc = decal_sample(masks, uv, float2(float(b & mask28), float(b >> n28)), sc2, one_decal, q).x;
     }
 
     // 0x2554-0x25e8.
@@ -492,11 +496,11 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
 
     // 0x25f4-0x27b8: two two-channel textures.
     uint m8 = mats.Load(at(g.mats, mr + 8u));
-    float2 t5 = decal_sample(m8, uv, off1, sc1, one_decal, q).xy;
+    float2 t5 = decal_sample(decal_texture(m8), uv, off1, sc1, one_decal, q).xy;
     uint m4 = mats.Load(at(g.mats, mr + 4u));
     float s77 = saturate(f16lo(wa0.z) + t5.x);
     float s73 = saturate(f16hi(wa0.z) + t5.y);
-    float2 t6 = decal_sample(m4, uv, off1, sc1, one_decal, q).xy;
+    float2 t6 = decal_sample(decal_texture(m4), uv, off1, sc1, one_decal, q).xy;
 
     // 0x27b8-0x29e8: the decal's normal in the tangent frame.
     float nx = mad(t6.x, 2.0f, -1.0f);   // v94
@@ -601,7 +605,7 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     float v50 = mad(v69, f16hi(wc0.z), 0.0f);
 
     // 0x2a60-0x2b9c: a single channel and the weights it gives.
-    float t7 = decal_sample(m20, uv, off1, sc1, one_decal, q).x;   // v52
+    float t7 = decal_sample(decal_texture(m20), uv, off1, sc1, one_decal, q).x;   // v52
     float w54 = mad(f16lo(wc0.z), f16hi(wa0.y), 0.0f);
     float t7c = 1.0f - t7;
     float w71 = mad(am, f16hi(wc0.y), 0.0f);
