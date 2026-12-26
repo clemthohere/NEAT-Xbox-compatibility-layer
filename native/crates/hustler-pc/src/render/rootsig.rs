@@ -19,7 +19,7 @@
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
+use super::bindings::{Bindings, EVERY_ENTRY, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
 use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
 
@@ -101,7 +101,8 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
     let named = stages.iter().all(|s| s.1.named);
-    Ok(Signature { bytes, plan: Plan { slot_entries, named, system, stages: plans, dwords } })
+    let writes_any = stages.iter().any(|s| !s.1.only_reads && s.1.slot_entries.iter().any(|e| e.1 == EVERY_ENTRY));
+    Ok(Signature { bytes, plan: Plan { slot_entries, writes_any, named, system, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.

@@ -501,7 +501,9 @@ fn root_code(root: RootType) -> u32 {
 /// `named`: every view the program reads is one of its tables' or a root view, so that the
 /// renderer knows from what is bound what the program can touch (bit 2 of the flags, which only
 /// Hustler's packs have: without it nothing is known).
-fn encode_bindings(host: &HostShader, named: bool) -> Vec<u8> {
+///
+/// `only_reads`: a program written by hand that writes nowhere ([`only_reads`]; bit 3).
+fn encode_bindings(host: &HostShader, named: bool, only_reads: bool) -> Vec<u8> {
     const STAGES: [HwStage; 8] = [
         HwStage::Ls,
         HwStage::Hs,
@@ -618,7 +620,7 @@ fn encode_bindings(host: &HostShader, named: bool) -> Vec<u8> {
     }
     word(
         &mut out,
-        u32::from(host.packed_shifts) | u32::from(host.direct_tables) << 1 | u32::from(named) << 2,
+        u32::from(host.packed_shifts) | u32::from(host.direct_tables) << 1 | u32::from(named) << 2 | u32::from(only_reads) << 3,
     );
     word(&mut out, u32::from(host.raw_uav_shift_base));
     let digest = blake3::hash(&out);
@@ -675,6 +677,27 @@ fn hustler_host(mut host: HostShader) -> HostShader {
     host
 }
 
+/// Whether a program that finds its views in the heap writes to none of them. Its code names every
+/// function of DXIL it calls, in six bits a letter at any bit of the stream; that it calls the one
+/// that opens a view of the heap shows that the names are there to be found.
+fn only_reads(dxil: &[u8]) -> bool {
+    const LETTERS: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+    const WRITERS: [&str; 6] = ["BufferStor", "bufferStor", "textureSto", "op.atomic", "bufferUpda", "writeSampl"];
+    let calls = |name: &str| {
+        let six = |c: u8| LETTERS.iter().position(|l| *l == c).expect("a letter of theirs") as u64;
+        let want = name.bytes().rev().fold(0, |all, c| all << 6 | six(c));
+        let all = (1u64 << (6 * name.len())) - 1;
+        (0..dxil.len()).any(|at| {
+            let mut next = [0; 16];
+            let n = (dxil.len() - at).min(16);
+            next[..n].copy_from_slice(&dxil[at..at + n]);
+            let next = u128::from_le_bytes(next);
+            (0..8).any(|bit| (next >> bit) as u64 & all == want)
+        })
+    };
+    calls("FromHeap") && !WRITERS.iter().any(|name| calls(name))
+}
+
 /// One finished program of a translation, if the renderer's binding reader
 /// takes its binding data as a program of `pack_stage`. `ours`: a program
 /// written by hand stands in place of the translation's code, and keeps only
@@ -704,7 +727,8 @@ fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Op
     }
     host = hustler_host(host);
     let mark = fingerprint(&host);
-    let bindings = encode_bindings(&host, named && !ours);
+    let only_reads = ours && only_reads(&host.dxil) && raw.is_none_or(only_reads);
+    let bindings = encode_bindings(&host, named && !ours, only_reads);
     let read = Bindings::read(&bindings)?;
     if read.stage != bindings_stage(pack_stage) {
         return Err(format!(
@@ -2047,11 +2071,35 @@ mod tests {
     #[test]
     fn an_empty_interfaces_bindings_read_back() {
         let host = empty_host(HwStage::Cs);
-        let read = Bindings::read(&encode_bindings(&host, false)).unwrap();
+        let read = Bindings::read(&encode_bindings(&host, false, false)).unwrap();
         assert_eq!(read.stage, PackStage::Compute);
         assert_eq!(read.word_count(), 0);
         assert!(!read.named);
-        assert!(Bindings::read(&encode_bindings(&host, true)).unwrap().named);
+        assert!(Bindings::read(&encode_bindings(&host, true, false)).unwrap().named);
+        assert!(!read.only_reads && Bindings::read(&encode_bindings(&host, false, true)).unwrap().only_reads);
+    }
+
+    #[test]
+    fn a_program_that_calls_no_function_that_writes_only_reads() {
+        // Names as LLVM's bitstream has them, behind some bits of something else.
+        let code = |names: &[&str], before: usize| {
+            const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+            let mut bits = vec![true; before];
+            for c in names.concat().chars() {
+                let six = LETTERS.find(c).unwrap();
+                bits.extend((0..6).map(|bit| six >> bit & 1 == 1));
+            }
+            bits.chunks(8).map(|b| b.iter().enumerate().fold(0, |all, (at, on)| all | u8::from(*on) << at)).collect::<Vec<u8>>()
+        };
+        let (heap, load) = ("dx.op.createHandleFromHeap", "dx.op.rawBufferLoad.f32");
+        for before in 0..16 {
+            assert!(only_reads(&code(&[heap, load], before)));
+            for writer in ["dx.op.rawBufferStore.f32", "dx.op.bufferStore.i32", "dx.op.textureStore.f32", "dx.op.atomicBinOp.i32", "dx.op.atomicCompareExchange.i32"] {
+                assert!(!only_reads(&code(&[heap, load, writer], before)), "{writer}");
+            }
+            // Without the first name nothing is known.
+            assert!(!only_reads(&code(&[load], before)));
+        }
     }
 
     #[test]
@@ -2076,7 +2124,7 @@ mod tests {
             host.root_uavs.contains(&254),
             "the pool stands with the places"
         );
-        let read = Bindings::read(&encode_bindings(&host, false)).unwrap();
+        let read = Bindings::read(&encode_bindings(&host, false, false)).unwrap();
         assert_eq!(read.structures.len(), 1);
         assert!(read.structures[0].places && read.structures[0].entry == 3);
         assert!(

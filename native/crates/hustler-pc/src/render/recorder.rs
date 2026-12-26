@@ -2417,8 +2417,8 @@ impl Recorder {
     }
 
     /// A program is given the whole table. The views it takes by their numbers are among `numbers`; of all others it can only read bytes.
-    /// `every`: a program written by hand, which names none. `copies`: the entries whose numbers are those of copies.
-    unsafe fn looks_up(&mut self, n: usize, i: usize, whose: usize, every: bool, numbers: [&[(u8, u32)]; 2], copies: &[(u32, u32)]) {
+    /// `every`: a program written by hand, which names none, and whether it writes. `copies`: the entries whose numbers are those of copies.
+    unsafe fn looks_up(&mut self, n: usize, i: usize, whose: usize, every: Option<bool>, numbers: [&[(u8, u32)]; 2], copies: &[(u32, u32)]) {
         let (stamp, run, count) = (self.tables[n][i].stamp, self.tables[n][i].run, self.tables[n][i].cells.len() as u32);
         let Some(touch) = self.touch() else { return };
         if !touch.stamps.insert((stamp, whose)) {
@@ -2428,13 +2428,13 @@ impl Recorder {
         let r = self.shared();
         let notes = |touch: &mut Touch, entry: u32, slot: u32| {
             let [number, half] = numbers.map(|all| all.binary_search_by_key(&entry, |a| a.1).is_ok());
-            let named = every || number || half;
+            let named = every.is_some() || number || half;
             let by = if half { By::Half(program) } else { By::Word(program) };
             match r.views.texture_in(slot) {
                 _ if copies.iter().any(|c| c.0 == entry) => {}
                 0 => {
                     let (va, len, unordered) = r.views.bytes_in(slot);
-                    touch.bytes(va, len, unordered && named);
+                    touch.bytes(va, len, unordered && (every == Some(true) || number || half));
                 }
                 texture if named => touch.reads(texture, by),
                 _ => {}
@@ -2521,7 +2521,7 @@ impl Recorder {
                 }
             }
             // SAFETY: the caller's.
-            unsafe { self.looks_up(n, i, std::ptr::from_ref(plan) as usize, every, [numbers, halves], &copies) };
+            unsafe { self.looks_up(n, i, std::ptr::from_ref(plan) as usize, every.then_some(plan.writes_any), [numbers, halves], &copies) };
         }
         let special = every
             || if run != NONE {

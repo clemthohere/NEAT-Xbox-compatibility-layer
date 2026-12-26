@@ -40,7 +40,7 @@ const WRITTEN: [(u64, &str); 5] = [
 
 /// A digest of what a translation binds.
 fn digest(host: &HostShader) -> String {
-    let all = super::encode_bindings(&super::hustler_host(host.clone()), false);
+    let all = super::encode_bindings(&super::hustler_host(host.clone()), false, false);
     all[all.len() - 32..].iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 

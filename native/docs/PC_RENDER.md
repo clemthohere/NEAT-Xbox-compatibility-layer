@@ -800,7 +800,7 @@ as well as at the frames in a second.
 * **Who waits for whom.** Every list says what it reads and writes (`Touch`): textures, bytes in the title's memory, structures for rays. A list of the next frame
   that writes what the end still reads, or reads what it writes, waits for the end, and with it all that follow on that queue. A list that does not say
   (a table of views whose length the engine does not give, work of our own) waits too, so what is not known costs time and is never wrong. All else is known: a program
-  finds its views in the tables it is given (those written by hand name none and are taken to read all of them), and the pack takes none that reads the title's memory by address.
+  finds its views in the tables it is given (those written by hand name none and are taken to read all of them, and to write to those that can be written, but for the few that the pack says write nowhere: bit 3 of the flags), and the pack takes none that reads the title's memory by address.
 * **Copies.** Where one texture stands in the way, the end reads a copy made at the end of the frame's geometry (`Twin`): the depth buffer, two small volumes, and so on. They are found
   while playing: the first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A program that is given a view's number in a table is given the copy's. The picture of
   one texel with the exposure goes the other way: the next frame reads what it was a frame before.
