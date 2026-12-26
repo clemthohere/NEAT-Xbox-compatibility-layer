@@ -539,7 +539,8 @@ pub(crate) fn wanted(target: Target) -> Option<f64> {
 }
 
 /// One thing's effective value among `opts`. While Beer RR is on: upscaler DLSS, Ray Reconstruction on, raw reflections on, the RR/RT blend
-/// off, and ray tracing quality on (kept where it already was on, crisp where it was off). While it is off, every key is as the player set it.
+/// off, and ray tracing quality on (kept where it already was on, crisp where it was off). While it is off, every key is as the player set it,
+/// and what the player left alone is [`best`].
 fn effective(opts: &[Opt], target: Target) -> Option<f64> {
     let raw = |t: Target| opts.iter().find(|o| o.def.target == t).and_then(Opt::value);
     // (The aim and speed vignette follows the plain vignette where the player has not said
@@ -559,7 +560,17 @@ fn effective(opts: &[Opt], target: Target) -> Option<f64> {
             _ => {}
         }
     }
-    raw(target)
+    raw(target).or_else(|| best(opts, target))
+}
+
+/// What makes the best picture, where the player said nothing: DLSS (the title's own upscaler stays where the card has none), Ray Reconstruction
+/// with it, and the reflections as they were traced, at the size that is drawn.
+fn best(opts: &[Opt], target: Target) -> Option<f64> {
+    match target {
+        Target::Upscaler | Target::RrRaw => Some(1.0),
+        Target::RayReconstruction => (effective(opts, Target::Upscaler) == Some(1.0)).then_some(1.0),
+        _ => None,
+    }
 }
 
 /// Whether one of the engine's effects of the screen stays.
@@ -624,7 +635,7 @@ fn idle(of: &Setting) -> bool {
     // (`engine::reflections`, gated here by `reflection_rays`). Beer RR's composite counts at read time in
     // `effective`, which is what `render::dlss` asks for.)
     // (`frame_generation`/`frame_generator` do something now: with
-    // `frame_generator = skodar` Streamline's frame generation runs over
+    // `frame_generator = dlss` or `skodar` Streamline's frame generation runs over
     // DLSS's depth and motion vectors, at the count `frame_generation`
     // asks for, read at every present (`render::skodar`); with `xess`,
     // Intel's swap chain stands in for the window's and counts at once
@@ -674,13 +685,6 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let def = o.def;
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
     if def.target == Target::FrameGenerator
-        && pick.is_some_and(|i| def.choices[i].value == crate::render::skodar::GENERATOR_SKODAR)
-    {
-        tracing::info!(
-            "settings: frame_generator = skodar: Streamline must go in before the graphics device is made, so this takes effect at the next start"
-        );
-    }
-    if def.target == Target::FrameGenerator
         && pick.is_some_and(|i| def.choices[i].value == crate::render::xess::GENERATOR_XESS)
         && crate::render::skodar::capturing()
     {
@@ -696,6 +700,11 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let told = Opt { def, pick: o.pick, env: o.env, own: o.own };
     let path = s.path.clone();
     drop(guard);
+    if matches!(def.target, Target::FrameGenerator | Target::FrameGeneration) && crate::render::skodar::asked() && !crate::render::skodar::ready() {
+        tracing::info!(
+            "settings: DLSS frame generation: Streamline must go in before the graphics device is made, so this takes effect at the next start"
+        );
+    }
     tell(&told);
     Ok((path, def))
 }
@@ -1210,12 +1219,29 @@ mod tests {
         let off = opts("beer_rr = off\nupscaler = fsr\nray_reconstruction = off\nrr_rt_blend = on\n");
         assert_eq!(eff(&off, Target::Upscaler), Some(2.0));
         assert_eq!(eff(&off, Target::RayReconstruction), Some(0.0));
-        assert_eq!(eff(&off, Target::RrRaw), None);
+        assert_eq!(eff(&off, Target::RrRaw), Some(1.0), "said nothing of: raw");
         assert_eq!(eff(&off, Target::RrRtBlend), Some(1.0));
         assert_eq!(eff(&off, Target::RtUltra), None);
-        let unset = opts("");
-        assert_eq!(eff(&unset, Target::Upscaler), None);
-        assert_eq!(eff(&unset, Target::RrRaw), None);
+    }
+
+    #[test]
+    fn what_the_player_left_alone_makes_the_best_picture() {
+        let eff = |text: &str, target: Target| effective(&opts(text), target);
+        // (Nothing said: DLSS, Ray Reconstruction, reflections as they were traced.)
+        for text in ["", "upscaler = default\nray_reconstruction = default\nrr_raw = default\n", "upscaler = dlss\nray_reconstruction = on\n"] {
+            for target in [Target::Upscaler, Target::RayReconstruction, Target::RrRaw] {
+                assert_eq!(eff(text, target), Some(1.0), "{text:?}");
+            }
+            assert_eq!(eff(text, Target::BeerRr), None);
+        }
+        // (What is said stands, each by itself.)
+        assert_eq!(eff("rr_raw = off\n", Target::RrRaw), Some(0.0));
+        assert_eq!(eff("rr_raw = off\n", Target::RayReconstruction), Some(1.0));
+        assert_eq!(eff("ray_reconstruction = off\n", Target::RayReconstruction), Some(0.0));
+        // (Ray Reconstruction needs DLSS: with another upscaler it is not asked for by itself.)
+        for upscaler in ["off", "fsr", "xess"] {
+            assert_eq!(eff(&format!("upscaler = {upscaler}\n"), Target::RayReconstruction), None, "{upscaler}");
+        }
     }
 
     #[test]
@@ -1237,6 +1263,7 @@ mod tests {
         assert_eq!(opt(&mut only_vignette, "vignette").value(), Some(0.0));
     }
 
+    #[test]
     fn graphics_preset_bundles_name_only_known_choices() {
         for name in ["ps5-pro", "series-x", "series-s"] {
             let sets = preset_sets(name).unwrap();

@@ -21,16 +21,28 @@ pub(super) struct Samplers {
     numbers: Numbers<Desc>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
+    detail: Detail,
+}
+
+/// What becomes of the finer levels the engine asks for while its picture is enlarged (word 12 of the description).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Detail {
+    /// All of them, with this much added.
+    Asked(f32),
+    /// One level less fine: as fine as the enlarged picture shows, and no finer.
+    Soft,
+    /// None: the enlarged picture has the texture detail of the small one.
+    Ignored,
 }
 
 impl Samplers {
     pub(super) fn new() -> Samplers {
-        Samplers { numbers: Numbers::new(ROOM), finer: finer() }
+        Samplers { numbers: Numbers::new(ROOM), finer: finer(), detail: detail() }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let d = sharpened(plain(described), self.finer);
+        let d = sharpened(plain(described, self.detail), self.finer);
         // SAFETY: 52 bytes of numbers.
         let words = unsafe { (&raw const d).cast::<Desc>().read() };
         Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
@@ -52,11 +64,50 @@ fn finer() -> (u32, bool) {
     })
 }
 
+/// `LARP_MIP_BIAS`, as the launcher writes it: `auto-soft` for the softer choice, a number to add to the engine's own; all else is the engine's own.
+/// `LARP_SECONDARY_MIP_BIAS=0`: without it.
+fn detail() -> Detail {
+    static SAID: OnceLock<Detail> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        detail_of(var("LARP_MIP_BIAS").as_deref(), var("LARP_SECONDARY_MIP_BIAS").as_deref())
+    })
+}
+
+fn detail_of(bias: Option<&str>, second: Option<&str>) -> Detail {
+    let is = |v: Option<&str>, words: &[&str]| v.is_some_and(|v| words.iter().any(|w| v.trim().eq_ignore_ascii_case(w)));
+    if is(second, &["0", "off", "false", "no"]) {
+        return Detail::Ignored;
+    }
+    if is(bias, &["auto-soft"]) {
+        return Detail::Soft;
+    }
+    Detail::Asked(bias.and_then(|v| v.trim().parse::<f32>().ok()).filter(|n| n.is_finite()).unwrap_or(0.0))
+}
+
+impl Detail {
+    /// What is added to the level: the engine's `first` number (a sampler's own) and its `second`. While it enlarges the picture `n` times, it
+    /// gives every sampler of a surface a second number of `-log2(n) - 1`, which is what NVIDIA and AMD advise: -2 from half the size. (Sixteenths
+    /// from -2 to just below 2, as the console's sampler has them.)
+    fn added(self, first: f32, second: f32) -> f32 {
+        let number = |n: f32| if n.is_finite() { n } else { 0.0 };
+        let (first, second) = (number(first), number(second).clamp(-2.0, 31.0 / 16.0));
+        let sum = match self {
+            Detail::Ignored => first,
+            // (A second number above 0 blurs. It is no part of this.)
+            Detail::Soft if second < 0.0 => first + (second + 1.0).min(0.0),
+            Detail::Soft => first + second,
+            Detail::Asked(more) => first + second + more,
+        };
+        sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+    }
+}
+
 /// The engine's description as the PC has it. Its words: flags; how it mixes texels when it magnifies and when it shrinks (0 not, 1 four of them,
 /// 2 and 3 the same with several samples), levels (0: there is only the first, 1 not, 2 two of them) and depth; what it makes of the texels (0 their mix,
 /// 1 the least, 2 the greatest); how it goes on past the edges, three words; the least and the greatest level and what is added to it (decimals);
 /// another such; samples; two words on those; the comparison; the colour past the edges, four words; the rest is the console's.
-fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+fn plain(w: &[u32; 27], detail: Detail) -> D3D12_SAMPLER_DESC {
     const COMPARES: std::ops::RangeInclusive<u32> = 2..=7;
     let number = |i: usize| f32::from_bits(w[i]);
     let mixes = |f: u32| u32::from(f == 1 || f == 3);
@@ -74,7 +125,7 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         AddressU: past(6),
         AddressV: past(7),
         AddressW: past(8),
-        MipLODBias: number(11),
+        MipLODBias: detail.added(number(11), number(12)),
         MaxAnisotropy: if several { w[13].clamp(1, 16) } else { 1 },
         ComparisonFunc: D3D12_COMPARISON_FUNC(w[16].max(1) as i32),
         BorderColor: [17, 18, 19, 20].map(number),
@@ -101,6 +152,8 @@ mod tests {
     use super::*;
     use crate::render::textures::as_desc;
 
+    const OWN: Detail = Detail::Asked(0.0);
+
     fn described(filters: [u32; 3], makes: u32, compares: u32) -> [u32; 27] {
         let mut w = [0; 27];
         w[1..4].copy_from_slice(&filters);
@@ -113,6 +166,7 @@ mod tests {
 
     #[test]
     fn a_sampler_is_the_same_on_the_pc() {
+        let plain = |w: &[u32; 27]| plain(w, OWN);
         let filter = |filters, makes, compares| plain(&described(filters, makes, compares)).Filter;
         assert_eq!(filter([0, 0, 1], 0, 0), D3D12_FILTER_MIN_MAG_MIP_POINT);
         assert_eq!(filter([1, 1, 2], 0, 0), D3D12_FILTER_MIN_MAG_MIP_LINEAR);
@@ -129,9 +183,39 @@ mod tests {
     }
 
     #[test]
+    fn an_enlarged_picture_has_the_texture_detail_the_engine_asks_for() {
+        let of = |first: f32, second: f32, detail| {
+            let mut w = described([3, 3, 2], 0, 0);
+            (w[11], w[12]) = (first.to_bits(), second.to_bits());
+            plain(&w, detail).MipLODBias
+        };
+        // From half the size, as from two thirds of it and at its own.
+        for (second, soft) in [(-2.0, -1.0), (-1.5625, -0.5625), (-1.0, 0.0), (-0.5, 0.0), (0.0, 0.0), (0.5, 0.5)] {
+            assert_eq!(of(0.0, second, OWN), second);
+            assert_eq!(of(0.0, second, Detail::Soft), soft);
+            assert_eq!(of(0.0, second, Detail::Ignored), 0.0);
+            assert_eq!(of(-0.25, second, OWN), second - 0.25, "and a sampler's own");
+        }
+        assert_eq!(of(0.0, -2.0, Detail::Asked(0.5)), -1.5);
+        assert_eq!(of(0.0, -9.0, OWN), -2.0, "as far as the console goes");
+        assert_eq!(of(f32::NAN, f32::INFINITY, OWN), 0.0);
+        assert_eq!(of(-15.9, -2.0, OWN), D3D12_MIP_LOD_BIAS_MIN);
+    }
+
+    #[test]
+    fn the_launchers_choices_of_texture_detail() {
+        for own in [None, Some(""), Some("stable"), Some("auto"), Some("off"), Some("NaN")] {
+            assert_eq!(detail_of(own, None), OWN, "{own:?}");
+        }
+        assert_eq!(detail_of(Some(" Auto-Soft "), Some("1")), Detail::Soft);
+        assert_eq!(detail_of(Some("-0.5"), None), Detail::Asked(-0.5));
+        assert_eq!(detail_of(Some("auto-soft"), Some("0")), Detail::Ignored);
+    }
+
+    #[test]
     fn slanted_surfaces_are_read_with_more_texels() {
         let of = |filters, makes, compares, finer| {
-            let d = sharpened(plain(&described(filters, makes, compares)), finer);
+            let d = sharpened(plain(&described(filters, makes, compares), OWN), finer);
             (d.Filter, d.MaxAnisotropy)
         };
         assert_eq!(of([3, 3, 2], 0, 0, (16, false)), (D3D12_FILTER_ANISOTROPIC, 16));
@@ -145,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false) };
+        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), detail: OWN };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
