@@ -664,12 +664,17 @@ fn hustler_host(mut host: HostShader) -> HostShader {
 /// written by hand stands in place of the translation's code, and keeps only
 /// the roots that code binds (`shader_replace::bound`, as `pack_piece`'s
 /// finishing does in LarpSandwich_Native's `larp-gpu`).
-fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool) -> Result<EntryOut, String> {
+/// (`raw`: the other code that runs with the same roots, [`FORM_RAW`].)
+fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Option<&[u8]>) -> Result<EntryOut, String> {
     if ours {
-        let (read, written) = (
+        let (mut read, mut written) = (
             larp_gpu::shader_replace::bound(&host.dxil, 't')?,
             larp_gpu::shader_replace::bound(&host.dxil, 'u')?,
         );
+        if let Some(raw) = raw {
+            read.extend(larp_gpu::shader_replace::bound(raw, 't')?);
+            written.extend(larp_gpu::shader_replace::bound(raw, 'u')?);
+        }
         host.root_srvs.retain(|&t| read.contains(&u32::from(t)));
         host.root_uavs.retain(|&u| written.contains(&u32::from(u)));
     }
@@ -1076,7 +1081,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         // What the renderer cannot bind is no reason to go without the program where there is a translation of it.
         if ours
             && untranslated.is_none()
-            && let Err(why) = finished(f.hash, stage_byte, by_hand.clone(), true)
+            && let Err(why) = finished(f.hash, stage_byte, by_hand.clone(), true, None)
         {
             notes.push(format!("{hex}: the hand-written program is not taken: {why}"));
             ours = false;
@@ -1088,7 +1093,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                 Err(why) => notes.push(format!("{hex}: no raw version: {why}")),
             }
             if stage == HwStage::Ps && untranslated.is_none() {
-                spare = finished(f.hash, stage_byte, host.clone(), false).ok();
+                spare = finished(f.hash, stage_byte, host.clone(), false, None).ok();
             }
         }
         let host = if ours {
@@ -1132,7 +1137,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
             ));
         }
         if usable {
-            match finished(f.hash, stage_byte, host, ours) {
+            match finished(f.hash, stage_byte, host, ours, raw.as_deref()) {
                 Ok(e) => {
                     if only {
                         if let Some(text) = &mut info {
@@ -1162,7 +1167,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
     }
     if stage == HwStage::Ps {
         match run(true, false) {
-            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false) {
+            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false, None) {
                 Ok(e) => entries.push(e),
                 Err(why) => failures.push(format!("{:016x} quad: {why}", f.hash)),
             },
@@ -1992,7 +1997,7 @@ mod tests {
     fn a_written_pack_is_found_by_the_renderer() {
         let mut host = empty_host(HwStage::Ps);
         host.dxil = b"DXBCfake".to_vec();
-        let entry = finished(7, STAGE_PIXEL, host, false).unwrap();
+        let entry = finished(7, STAGE_PIXEL, host, false, None).unwrap();
         let dir = std::env::temp_dir().join(format!("pack-builder-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("render.pack");

@@ -471,9 +471,9 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   engine asks for the copy.
 * **Packed geometry.** Triangles packed by the console's tool and positions of 8 bytes are unpacked on the card before the build
   (`triangles`, `corners` of `rays.hlsl`).
-* **Corners.** One program (reflections) also looks up where the corners of the triangle lie that a ray hit. Each structure of triangles has them
-  in a pool (`u254`), and a top level has a list, one word for each instance, of where (`u248`, `u249`). The word is `all ones` where there is
-  none: the program has a path for it.
+* **Which way a triangle faces.** Some programs (reflections) look that up for the triangle a ray hit, on the console from its corners. Each
+  structure of triangles has it in a pool (`u254`), a word a triangle (`rt_normal.hlsli`), and a top level has a list, one word for each instance,
+  of where (`u248`, `u249`). The word is `all ones` where there is none: the program has a path for it.
 * **Smaller copies.** A finished size is written into the engine's own buffer for it; nought there means "not yet, ask again". On NVIDIA cards an update
   neither carries the flag for this nor asks for a size: the driver may hang.
 * **What cannot be built** becomes an empty structure and is counted, so that rays come through.
@@ -502,7 +502,14 @@ an entry counts as "a number only" when nothing asks for its top bit. All 64 pro
 the six that do not convert at all (their data comes from their `.interface` files), so no program of the game is missing.
 
 What to look at when rays go wrong: `LARP_PC_RENDER_LOOK=rays` with a `shot` keeps all structures of the frame, each one's life (`-past.txt`), the lists of
-instances and the corners.
+instances and which way the triangles face.
+
+### Shadows for Ray Reconstruction
+
+While Ray Reconstruction makes the picture, the traces of the sun's and the lamps' shadows run in raw versions (`shaders/replace/raw`, form 3 of the
+pack): one ray a pixel, no history, no filter. The passes behind them that only smooth are left out. The first trace of a chain decides for all of it
+(`raw_shadows.rs`). The sun's traces at the full rate have no raw version; they do the same by a word of ours (`sun_rr.hlsli`). The line
+`raw shadows:` of the log counts both ways.
 
 ## Copies
 
@@ -585,7 +592,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
   of our textures it named, whole: `HTEX`, then width, height, depth, format, bytes of a row and rows as words, then the rows.
   Its buffers are there as they were right behind the call, in `<shot>-<program>-<entry>.buf`.
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
-  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), the corners of every triangle (`-corners.bin`) and
+  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), which way every triangle faces (`-corners.bin`) and
   where each structure's are (`-places.bin`).
 * `LARP_D3D12_DRED=1`: when the card is lost, the host's failure line says which command of which of our lists it was at, by name (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
@@ -623,6 +630,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_MIP_BIAS=auto-soft`, `=<levels>` | textures one level softer than the engine asks for while the picture is enlarged; so many levels more or less. Without it they are as sharp as the engine asks for, which is what DLSS wants |
 | `LARP_SECONDARY_MIP_BIAS=0` | what the engine asks for while the picture is enlarged is not looked at (textures a level or two too soft) |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
+| `LARP_RAW_SHADOWS=0`, `=sun` | the shadows stay as the title smooths them while Ray Reconstruction makes the picture; only the sun's do not |
+| `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
