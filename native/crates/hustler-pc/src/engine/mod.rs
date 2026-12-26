@@ -104,7 +104,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tables::install(base, hooks)?;
         textures::install(base)?;
         small::install(base, hooks)?;
-        reflections::install(base)?;
+        reflections::install(base, hooks)?;
         turns::install();
         jobs::install(base)?;
         job_trace::install(base)?;

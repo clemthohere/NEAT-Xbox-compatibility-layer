@@ -2,8 +2,13 @@
 //!
 //! The engine has a table with a row for each quality of its traced light. Every row a console has traces reflections at half of each side, a
 //! quarter of the rays, and makes them larger afterwards. Its own smoothing hides that; ray reconstruction, which gets the rays as they are, can
-//! only smear it. So with it every row has the finest one's sizes. The engine reads the row where it makes its pictures anew, and that is where
-//! [`size`] changes it: a change of the player's asks for that (`render/dlss.rs`).
+//! only smear it. So with it every row has the finest one's sizes.
+//!
+//! The engine reads the row where it makes its pictures anew, and only there may it change ([`anew`]): its pictures and its lists of squares are
+//! made for one of the two sizes, and between two frames, or while one is recorded, they are in use. (A change where DLSS was asked for took the
+//! lists away from a frame that was being recorded, which ended the program.) So a change of the player's first asks the engine for new pictures,
+//! by the request its own settings raise. That is raised on the thread that draws, as it begins a frame ([`begins`]): it looks for the request
+//! twice at the frame's end, and at the first time nobody builds the next frame yet.
 //!
 //! What goes with it: at full size there is nothing to enlarge ([`ENLARGE`]); the engine frees two lists twice that are one there
 //! ([`freeing`]); and a ray need not be looked for in the picture first, where only what is on the screen can be found ([`PICK`]).
@@ -11,7 +16,10 @@
 //! (From LarpSandwich's `larp-hle/src/rtultra.rs`: Fidelity and Foxhound's beer 0.13.0 and larp-rt-ultra; GPL-3.0-or-later.)
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
+use larp_game::hooks::Hooks;
 use larp_loader::callhook::{Regs, hook_entry, swap_live};
+
+use crate::render::dlss::own_rays;
 
 const ROWS: usize = 0x06B4_D760;
 const ROW: usize = 0x100;
@@ -43,6 +51,11 @@ static ALL: AtomicBool = AtomicBool::new(true);
 /// The rows are at full size.
 static FULL: AtomicBool = AtomicBool::new(false);
 static FREED: AtomicU32 = AtomicU32::new(0);
+/// The engine's byte that asks for new pictures.
+static REQUEST: AtomicUsize = AtomicUsize::new(0);
+/// The engine's functions that begin a frame on the thread that draws, and that set the sizes of what is made anew, as they were.
+static BEGINS: AtomicUsize = AtomicUsize::new(0);
+static ANEW: AtomicUsize = AtomicUsize::new(0);
 
 /// The player's choice: 0 the engine's way, else every ray traced.
 pub(crate) fn ask(which: Option<f64>) {
@@ -71,13 +84,12 @@ unsafe fn write(base: usize, full: bool) {
     }
 }
 
-/// The engine is about to make its pictures anew (or has not begun): at which size its reflections are to be from here on.
-pub(crate) fn size(full: bool) {
-    let base = BASE.load(Acquire);
-    if base == 0 {
-        return;
-    }
-    // SAFETY: looked at in `install`; the engine does not read it now, and it makes its lists after this, on this thread.
+/// The size its reflections have from here on.
+///
+/// # Safety
+/// As [`write`], and the engine is about to make its pictures anew, or has not begun.
+unsafe fn size(base: usize, full: bool) {
+    // SAFETY: by contract; nobody uses the rows or the lists now, and the engine makes its lists after this.
     unsafe {
         write(base, full);
         if !full {
@@ -86,6 +98,43 @@ pub(crate) fn size(full: bool) {
     }
     if FULL.swap(full, Relaxed) != full {
         tracing::info!("reflections: {}", if full { "traced at the size that is drawn" } else { "at half of each side, the engine's own" });
+    }
+}
+
+/// Whether the engine has to be asked for new pictures: its reflections are to have another size than those they were made for. Not before it has
+/// made any, and not while the card's memory is full of those it gave up.
+///
+/// # Safety
+/// The engine's pointers are at `base` + [`LISTS`].
+unsafe fn asks(base: usize, wanted: bool, given_up: u64) -> bool {
+    // SAFETY: by contract; a pointer the engine sets where it makes the list.
+    wanted != FULL.load(Relaxed) && unsafe { ((base + LISTS[0].1) as *const u64).read_volatile() } != 0 && given_up < crate::settings::GIVEN_UP
+}
+
+/// The thread that draws begins a frame.
+extern "system" fn begins(token: u64) -> u64 {
+    let base = BASE.load(Relaxed);
+    // SAFETY: the engine's own data, looked at in `install`; the byte is one its settings set to 1.
+    unsafe {
+        if base != 0 && asks(base, own_rays(), crate::render::pictures_given_up()) {
+            (REQUEST.load(Relaxed) as *mut u8).write_volatile(1);
+        }
+        // The engine's function, with its own argument.
+        let original: extern "system" fn(u64) -> u64 = std::mem::transmute(BEGINS.load(Relaxed));
+        original(token)
+    }
+}
+
+/// The engine makes its pictures anew, for this or for anything else. This is the first of it that makes something; what reads the rows comes after.
+extern "system" fn anew() {
+    let base = BASE.load(Relaxed);
+    // SAFETY: the engine's own data, looked at in `install`, where nothing is recorded or drawn; its function, as it was.
+    unsafe {
+        if base != 0 {
+            size(base, own_rays());
+        }
+        let original: extern "system" fn() = std::mem::transmute(ANEW.load(Relaxed));
+        original();
     }
 }
 
@@ -173,7 +222,10 @@ unsafe fn only_once(base: usize) -> u32 {
 
 /// # Safety
 /// See [`super::install`].
-pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
+    let mode = super::known(hooks.upscaler_mode, "where its pictures are made anew")?;
+    let token = super::known(hooks.post_frame_token, "where a frame is begun")?;
+    REQUEST.store(base + mode.reset_request, Relaxed);
     // SAFETY: by contract; everything is compared before anything is changed.
     unsafe {
         let pick = ((base + PICK) as *const [u8; 3]).read_unaligned();
@@ -183,9 +235,11 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
         hook_entry(base + FREE.0, &FREE.1, freeing).map_err(|e| format!("the engine: what frees its reflections: {e:#}"))?;
         hook_entry(base + FRAME.0, &FRAME.1, frame).map_err(|e| format!("the engine: its reflections' frame: {e:#}"))?;
+        super::before(base, &mode.reset_sizes, anew as *const () as usize, &ANEW, "where its pictures are made anew")?;
+        super::before(base, &token, begins as *const () as usize, &BEGINS, "where a frame is begun")?;
+        size(base, own_rays());
     }
     BASE.store(base, Release);
-    size(crate::render::dlss::own_rays());
     Ok(())
 }
 
@@ -264,6 +318,31 @@ mod tests {
                     assert_eq!(((base + after + i * 8) as *const u64).read(), 9 + i as u64);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_change_waits_until_the_pictures_are_made_anew() {
+        let (_data, base) = program();
+        // SAFETY: all of it is in `_data`.
+        unsafe {
+            let list = |of: usize| (base + of) as *mut u64;
+            size(base, true);
+            // Before the engine has made anything there is nothing to ask for.
+            assert!(!asks(base, false, 0));
+            list(LISTS[0].0).write(5);
+            list(LISTS[0].1).write(5);
+            assert!(!asks(base, true, 0));
+            assert!(asks(base, false, 0));
+            assert!(!asks(base, false, crate::settings::GIVEN_UP));
+            // Asking changes nothing: the frame that is recorded has its lists and its sizes.
+            assert_eq!(list(LISTS[0].0).read(), 5);
+            assert_eq!(((base + ROWS + HALVED) as *const [i32; 3]).read(), [0; 3]);
+            size(base, false);
+            assert!(!asks(base, false, 0));
+            assert!(asks(base, true, 0));
+            assert_eq!((list(LISTS[0].0).read(), list(LISTS[0].1).read()), (0, 5));
+            assert_eq!(((base + ROWS + HALVED) as *const [i32; 3]).read(), [1; 3]);
         }
     }
 

@@ -167,10 +167,10 @@ fn rr_raw_route() -> RrRawRoute {
 
 /// The reflections are to be traced at the size that is drawn: DLSS answering, Ray Reconstruction wanted and
 /// not latched off, and raw reflections effectively on (Beer RR composes that on). It is the gate of
-/// `engine::reflections::size`, asked for at every dispatch (and once at the engine's install), so a change
-/// of any of those settings counts at the next dispatch; whether every ray is traced then is the
-/// `reflection_rays` setting's (`engine::reflections::ask`), picked up at the engine's next frame. (Path traced light
-/// has reflections of its own.)
+/// `engine::reflections`, asked for at the engine's install and at each frame's begin: at a change of any of
+/// those settings the engine is asked to make its pictures anew, and the change counts from there on. Whether
+/// every ray is traced then is the `reflection_rays` setting's (`engine::reflections::ask`), picked up at the
+/// engine's next frame. (Path traced light has reflections of its own.)
 pub(crate) fn own_rays() -> bool {
     active() && !super::paths::on() && rr_wanted() && !RR_BROKEN.load(Relaxed) && rr_raw_route().raw_reflections
 }
@@ -1066,9 +1066,6 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     super::paths::upscaled(render, upscale);
     super::mirror_leaves::finished(upscale[1], ask.fov);
     RR_WATCHING.store(rr_wanted() && was_active && !RR_BROKEN.load(Relaxed), Relaxed);
-    // (Reflections traced at the drawn size while the raw route is on, the engine's own sizes otherwise:
-    // asked for afresh here, as the old PC renderer asks at its frame reset.)
-    crate::engine::reflections::size(own_rays());
     if RR_WATCHING.load(Relaxed) {
         // Start the guide decode and mask passes compiling now: until they
         // are made a dispatch falls back to Super Resolution (the old
