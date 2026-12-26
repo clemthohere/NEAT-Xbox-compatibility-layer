@@ -1,9 +1,10 @@
 # What a window of the motel shows: how far real trees go in mirrors, and how fine pictures are read there.
 # The place is that of motel-leaves.txt; the window is at 3340,792 of a 3840 x 2160 picture, 500 x 500.
 #
-# The tree there is a simplified one, flat pieces of 20 to 60 pixels (build 8). Which of the title's own settings has the real one in its place?
-#   trees, stand-ins, detail   look at the tree in the window, and at the frame's time in the last 5 s before each shot. All three keep their
-#                              value until the next line that sets them back
+# The tree there was a simplified one, flat pieces of 20 to 60 pixels (build 8): the title gives rays those past some 60 m, whatever the player's settings.
+#   trees-1, -2, -4            the title's own, twice as far (what holds in play), four times. Is the tree a real one from trees-2 on, and is none
+#                              there twice or missing? What does it cost: the frame's time and the passes that trace in the last 5 s before each
+#                              shot, and the line "what rays can hit, gathered"
 # And the letters on the lorry beside it, 6 to 8 pixels from dark to light where edges take 2:
 #   finer-1, finer-2           sharper letters? And no more noise in the pavement and on walls that are mirrored: a picture read too fine flickers,
 #                              so two shots one second apart for the finer one
@@ -16,22 +17,18 @@ wait 15
 freeze on
 ready 60
 wait 35
-shot as-is
-set tree_quality ultra
+set mirror_trees 1
 wait 15
-shot trees
-set tree_quality default
-set imposter_quality ultra
+shot trees-1
+set mirror_trees 2
 wait 15
-shot stand-ins
-set imposter_quality default
-set lod_scale 2
-wait 25
-shot detail
-set lod_scale default
+shot trees-2
+set mirror_trees 4
 wait 15
+shot trees-4
+set mirror_trees 2
 set mirror_levels 1
-wait 5
+wait 15
 shot finer-1
 set mirror_levels 2
 wait 5

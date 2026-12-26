@@ -79,6 +79,7 @@ enum Step {
 
 /// What `set` takes besides the player's settings.
 const MIRRORS: &str = "mirror_levels";
+const MIRROR_TREES: &str = "mirror_trees";
 const TIMECYCLE: &str = "timecycle";
 
 /// The keys a scene can press, by name.
@@ -386,6 +387,7 @@ impl Scene {
             crate::engine::weather::keep_for_a_scene(false);
             // (What was tried out goes with the scene. Without the engine there was nothing.)
             let _ = crate::engine::timecycle::try_out("off");
+            let _ = crate::engine::mirror_trees::try_out("default");
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
             self.doing = Doing::Done;
@@ -447,6 +449,7 @@ impl Scene {
                             // (No settings of a player's: what a mirror shows and the engine's numbers for light and weather, for tests.)
                             let tried = match key.as_str() {
                                 MIRRORS => crate::render::mirror_leaves::try_out(&value),
+                                MIRROR_TREES => crate::engine::mirror_trees::try_out(&value),
                                 TIMECYCLE => crate::engine::timecycle::try_out(&value),
                                 _ => crate::settings::try_out(&key, &value),
                             };
@@ -1036,6 +1039,8 @@ mod tests {
                 Err(why) => wrong.push(format!("{}: {why}", file.display())),
                 Ok(steps) => wrong.extend(steps.iter().filter_map(|step| match step {
                     Step::Set(key, value) if key == MIRRORS => crate::render::mirror_leaves::levels(value).err().map(|why| format!("{}: {why}", file.display())),
+                    Step::Set(key, value) if key == MIRROR_TREES && value == "default" => None,
+                    Step::Set(key, value) if key == MIRROR_TREES => crate::engine::mirror_trees::times(value).err().map(|why| format!("{}: {why}", file.display())),
                     Step::Set(key, value) if key == TIMECYCLE => (!crate::engine::timecycle::can_be(value)).then(|| format!("{}: {value}", file.display())),
                     Step::Set(key, value) => Some(format!("{}: {}", file.display(), crate::settings::named(key, value).err()?)),
                     _ => None,
