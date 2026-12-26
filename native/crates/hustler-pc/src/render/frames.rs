@@ -93,6 +93,7 @@ pub(super) fn shown() {
         if world_drawn() {
             crate::engine::jobs::frame(took);
             crate::engine::job_trace::frame();
+            crate::engine::turns::frame(took);
         }
         rate.slow.frame(so_far(), took, usual);
         let past = rate.one(now, drawn);

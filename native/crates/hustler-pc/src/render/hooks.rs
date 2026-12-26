@@ -1256,6 +1256,7 @@ extern "system" fn ingame_tick(state: usize) -> usize {
         }));
     }
     use crate::engine::job_trace::{Mark, mark};
+    crate::engine::turns::along();
     mark(Mark::Waits);
     super::reflex::tick_begin();
     mark(Mark::Tick);
@@ -1310,7 +1311,7 @@ impl State {
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
         }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::ray_scene::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
+        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::ray_scene::line()].into_iter().flatten().chain(crate::engine::jobs::lines()).chain(crate::engine::turns::lines()) {
             tracing::info!("{line}");
         }
         if let Some(clock) = clock::running() {
