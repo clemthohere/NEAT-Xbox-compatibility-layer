@@ -580,9 +580,7 @@ impl<'a> List<'a> {
 
     /// One call of `Barrier`, for memory and for textures.
     pub(crate) unsafe fn barriers(&self, memory: &[D3D12_GLOBAL_BARRIER], textures: &[D3D12_TEXTURE_BARRIER]) {
-        /// Nobody has more than so many for memory.
-        const MOST: usize = 2;
-        let (count, mut all) = (memory.len(), [D3D12_GLOBAL_BARRIER::default(); MOST]);
+        let (count, mut all) = (memory.len(), [D3D12_GLOBAL_BARRIER::default(); super::waits::MOST]);
         all[..count].copy_from_slice(memory);
         let call = move |l: &Api, textures: &[D3D12_TEXTURE_BARRIER]| {
             let groups = [

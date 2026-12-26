@@ -8,11 +8,12 @@
 //! * A target is one as long as it is bound ([`Tracker::bind`]): the next draw into something else, a dispatch or a copy takes it back to
 //!   what the engine said of it. So the engine's own barriers for its targets are not needed, and neither is its book-keeping of them.
 //!
-//! What a barrier waits for is everything in front of it: the engine's own lists do that too where it counts (its caches are flushed whole),
-//! and it is right for every case. It costs this card 1 us, and no less with fewer stages; 1.7 us in front of arguments of the card's. What does
-//! count is that a texture's barrier says exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both
-//! sides took 2.6 us instead of a half (measured in `barriers_cost.rs`). How many textures one call has makes no difference, 32 cost what one does
-//! (`tools/card-cost`): it is the calls that count, and there are 800 to 1,200 in a frame.
+//! Between two draws or dispatches of the engine's, what is waited for is what the engine says ([`super::waits`]). Around commands of our own it is
+//! everything in front ([`Tracker::memory`]). On an idle card that costs 1 us either way (1.7 us in front of arguments of the card's); where there is
+//! work, a wait for everything keeps the card from doing side by side what has nothing to do with each other. What does count too is that a texture's
+//! barrier says exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both sides took 2.6 us instead of a
+//! half (measured in `barriers_cost.rs`). How many textures one call has makes no difference, 32 cost what one does (`tools/card-cost`): it is the
+//! calls that count, and there are 800 to 1,200 in a frame.
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,6 +22,7 @@ use super::decode::Part;
 use super::fast::Map;
 use super::tape::List;
 use super::textures::Tex;
+use super::waits::{self, Wait, Waits};
 
 /// A layout a texture of ours can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -182,7 +184,7 @@ struct Change {
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pending {
     changes: Vec<Change>,
     /// Where the last batch begins, and those before it.
@@ -229,18 +231,13 @@ fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D
     }
 }
 
-/// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
-fn put(list: &List, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
-    let all = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-    };
-    let all = if memory { std::slice::from_ref(&all) } else { &[] };
+/// One call's barriers: these waits, and these layouts change.
+fn put(list: &List, waits: &Waits, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+    let mut all = [D3D12_GLOBAL_BARRIER::default(); waits::MOST];
+    let count = waits.api().zip(&mut all).map(|(wait, to)| *to = wait).count();
     // SAFETY: the textures are in the tracker's states.
-    unsafe { list.barriers(all, textures) };
-    memory || !textures.is_empty()
+    unsafe { list.barriers(&all[..count], textures) };
+    count != 0 || !textures.is_empty()
 }
 
 /// Copies the parts of a texture whose twins take over, or give back.
@@ -299,6 +296,30 @@ pub(crate) struct Counts {
     pub(crate) handed: u64,
 }
 
+/// Enough to end a split if the engine discards its continuation. Keep the layouts together so a normal split
+/// needs no allocation per texture. The pending changes borrow the resources kept here.
+#[derive(Default)]
+pub(crate) struct Split {
+    textures: Vec<Arc<Tex>>,
+    now: Vec<Layout>,
+    pending: Pending,
+}
+
+impl Split {
+    pub(crate) fn finish(&self, list: &ID3D12GraphicsCommandList7) {
+        let mut t = Tracker { pending: self.pending.clone(), ..Default::default() };
+        let mut now = &self.now[..];
+        for tex in &self.textures {
+            let state = t.entry(tex);
+            let (these, rest) = now.split_at(state.now.len());
+            state.now.copy_from_slice(these);
+            now = rest;
+        }
+        t.leave();
+        t.emit(list);
+    }
+}
+
 /// See the module. One for each context.
 #[derive(Default)]
 pub(crate) struct Tracker {
@@ -307,8 +328,12 @@ pub(crate) struct Tracker {
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
-    /// What was written before must be seen by what comes.
-    memory: bool,
+    /// What was written before must be seen by what comes: these waits.
+    waits: Waits,
+    /// The list before ended in the middle of its segment and left everything as it was: the next one goes on from there.
+    carried: bool,
+    /// Something was put into the list being recorded.
+    emitted: bool,
     pub(crate) counts: Counts,
     /// The barriers put into the list since this was last taken, while a frame is written down ([`super::listing`]).
     pub(crate) told: String,
@@ -318,7 +343,7 @@ pub(crate) struct Tracker {
 /// than the engine asks for are never wrong, only slower.)
 static WAITS: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
 
-fn waits(compute: bool) -> bool {
+fn all_wait(compute: bool) -> bool {
     WAITS[usize::from(compute)].load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -333,7 +358,7 @@ pub(crate) fn wait(by: [bool; 2]) {
 
 impl Tracker {
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
-    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
+    fn turn(pending: &mut Pending, waits: &mut Waits, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
@@ -346,7 +371,9 @@ impl Tracker {
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                    waits.all();
+                }
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
             }
             return;
@@ -354,7 +381,9 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(i));
             if from != to {
-                *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
+                    waits.all();
+                }
                 state.now[i] = to;
             }
         }
@@ -378,16 +407,21 @@ impl Tracker {
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
         if now {
-            Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
+            Self::turn(&mut self.pending, &mut self.waits, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
         }
     }
 
-    /// What was written before is seen by what comes.
+    /// What was written before is seen by what comes, whatever either is.
     pub(crate) fn memory(&mut self) {
-        self.memory = true;
+        self.waits.all();
+    }
+
+    /// The engine says what waits for what.
+    pub(crate) fn wait(&mut self, w: Wait) {
+        self.waits.add(w);
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -408,7 +442,7 @@ impl Tracker {
         for b in targets {
             self.entry(&b.tex);
             let state = self.states.get_mut(&b.tex.id).expect("just there");
-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |_| b.layout);
+            Self::turn(&mut self.pending, &mut self.waits, state, b.range, |_| b.layout);
         }
         self.settled = true;
     }
@@ -425,14 +459,14 @@ impl Tracker {
     fn back(&mut self, b: &Bound) {
         if let Some(state) = self.states.get_mut(&b.tex.id) {
             let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |i| want[i]);
+            Self::turn(&mut self.pending, &mut self.waits, state, b.range, |i| want[i]);
         }
     }
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            Self::turn(&mut self.pending, &mut self.memory, state, range, |_| Layout::Home);
+            Self::turn(&mut self.pending, &mut self.waits, state, range, |_| Layout::Home);
         }
     }
 
@@ -440,7 +474,7 @@ impl Tracker {
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
             let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, range, |i| want[i]);
+            Self::turn(&mut self.pending, &mut self.waits, state, range, |i| want[i]);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
@@ -460,29 +494,60 @@ impl Tracker {
         self.states.values_mut().filter_map(read).collect()
     }
 
-    /// A list begins: what the engine said of textures in this segment holds for it too.
-    pub(crate) fn enter(&mut self) {
-        self.memory = true;
+    /// A list begins: what the engine said of textures in this segment holds for it too. `waited`: whatever ran before it on its queue ended with a
+    /// wait for everything.
+    pub(crate) fn enter(&mut self, waited: bool) {
+        self.emitted = false;
         self.settled = false;
+        if self.carried {
+            return;
+        }
+        if !waited {
+            self.waits.all();
+        }
         debug_assert!(self.pending.changes.is_empty());
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
                 self.counts.entered += 1;
                 let (whole, want) = (Range::whole(&state.tex), state.want.clone());
-                Self::turn(&mut self.pending, &mut self.memory, state, whole, |i| want[i]);
+                Self::turn(&mut self.pending, &mut self.waits, state, whole, |i| want[i]);
             }
         }
     }
 
+    /// A list ends, and the same segment's next one runs right behind it: textures stay where they are, and what waits waits in that one.
+    pub(crate) fn carry(&mut self) {
+        self.carried = true;
+    }
+
+    pub(crate) fn split(&self) -> Box<Split> {
+        let mut textures = Vec::with_capacity(self.states.len());
+        let mut now = Vec::new();
+        for state in self.states.values() {
+            textures.push(state.tex.clone());
+            now.extend_from_slice(&state.now);
+        }
+        Box::new(Split { textures, now, pending: self.pending.clone() })
+    }
+
+    pub(crate) fn carried(&self) -> bool {
+        self.carried
+    }
+
+    pub(crate) fn emitted(&self) -> bool {
+        self.emitted
+    }
+
     /// A list ends: everything goes home. Its [`Self::written`].
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
+        self.carried = false;
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.memory = true;
+        self.waits.all();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
-            Self::turn(&mut self.pending, &mut self.memory, state, whole, |_| Layout::Home);
+            Self::turn(&mut self.pending, &mut self.waits, state, whole, |_| Layout::Home);
         }
         written
     }
@@ -490,7 +555,7 @@ impl Tracker {
     /// Nothing recorded in the list is worth running: it is as if it had not begun (nothing was sent, everything is at home).
     pub(crate) fn forget(&mut self) {
         self.pending = Pending::default();
-        self.memory = false;
+        self.waits.clear();
     }
 
     /// The textures that left home in this segment.
@@ -513,7 +578,8 @@ impl Tracker {
     /// Writes down what [`Self::emit`] is about to put into the list, for people.
     #[cold]
     fn tell(&mut self) {
-        self.told.push_str(if self.memory { " WAITS[all" } else { " WAITS[" });
+        self.told.push_str(" WAITS[");
+        self.told.push_str(&self.waits.says());
         for c in &self.pending.changes {
             let of = |s: &&State| windows::core::Interface::as_raw(&s.tex.resource) as usize == c.resource;
             let id = self.states.values().find(of).map_or(0, |s| s.tex.id);
@@ -522,20 +588,31 @@ impl Tracker {
         self.told.push(']');
     }
 
-    /// [`Self::emit`] for the draw or dispatch that comes next.
-    pub(crate) fn emit_for<'a>(&mut self, list: impl Into<List<'a>>, compute: bool) {
-        self.memory |= waits(compute);
-        self.emit(list);
+    /// Puts the barriers that wait into the list, in front of a command of our own: what the engine said of what comes is not said of that.
+    pub(crate) fn emit<'a>(&mut self, list: impl Into<List<'a>>) {
+        if !self.waits.none() {
+            self.waits.all();
+        }
+        self.emit_said(list);
     }
 
-    /// Puts the barriers that wait into the list.
-    pub(crate) fn emit<'a>(&mut self, list: impl Into<List<'a>>) {
-        if self.pending.changes.is_empty() && !self.memory {
+    /// [`Self::emit_said`] for the draw or dispatch that comes next.
+    pub(crate) fn emit_for<'a>(&mut self, list: impl Into<List<'a>>, compute: bool) {
+        if all_wait(compute) {
+            self.waits.all();
+        }
+        self.emit_said(list);
+    }
+
+    /// The same in front of a draw or dispatch of the engine's: what waits is what it said.
+    pub(crate) fn emit_said<'a>(&mut self, list: impl Into<List<'a>>) {
+        if self.pending.changes.is_empty() && self.waits.none() {
             return;
         }
         if super::listing::on() {
             self.tell();
         }
+        self.emitted = true;
         let list = &list.into();
         let changes = std::mem::take(&mut self.pending.changes);
         let mut starts = std::mem::take(&mut self.pending.before);
@@ -565,15 +642,21 @@ impl Tracker {
                 }
             }
             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
+            if hands != 0 {
+                self.waits.all();
+            }
+            self.counts.emitted += u64::from(put(list, &self.waits, &before));
+            self.waits.clear();
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
-                self.counts.emitted += u64::from(put(list, true, &after));
+                self.waits.all();
+                self.counts.emitted += u64::from(put(list, &self.waits, &after));
+                self.waits.clear();
             }
         }
         self.counts.textures += changes.len() as u64;
-        self.memory = false;
+        self.waits.clear();
         self.pending.batch = 0;
     }
 }
@@ -619,7 +702,7 @@ mod tests {
         let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         // (The second time level 3 is written already, so its neighbours change one by one, and level 2 in the barrier that waits for it.)
         for calls in [4, 2] {
-            t.enter();
+            t.enter(false);
             gpu.run(|l| {
                 // (A list of barriers alone is something the debug layer remarks on.)
                 // SAFETY: a buffer of ours that outlives the run.
@@ -672,13 +755,49 @@ mod tests {
         // The second list began with what shaders write; a new segment does not.
         assert_eq!(t.counts.entered, 1);
         t.segment();
-        t.enter();
-        assert!(t.pending.changes.is_empty() && t.memory);
+        t.enter(false);
+        assert!(t.pending.changes.is_empty() && !t.waits.none());
         // Without a list only the wish is noted.
         t.state(&colour, level(3), true, false);
         assert!(t.pending.changes.is_empty());
-        t.enter();
+        t.enter(false);
         assert_eq!(t.pending.changes.len(), 1);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Over a split of the engine's list textures stay where they are, and what waited in the first list waits in the second.
+    #[test]
+    fn over_a_split_textures_stay_where_they_are() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let colour = texture(&textures, 4, 1, 28, TARGET | UNORDERED);
+        let level = |m| Range { mips: [m, 1], slices: [0, 1], planes: [0, 1] };
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // SAFETY: a buffer of ours that outlives the run. (A list of barriers alone is something the debug layer remarks on.)
+        let write = |l: &ID3D12GraphicsCommandList7| unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 }, None) };
+        let mut t = Tracker::default();
+        t.enter(true);
+        assert!(t.waits.none(), "the list before waited for everything");
+        gpu.run(|l| {
+            write(l);
+            t.state(&colour, level(1), true, true);
+            t.emit(l);
+            t.state(&colour, level(2), true, true);
+        });
+        t.carry();
+        t.enter(true);
+        assert!(t.carried() && !t.emitted() && t.pending.changes.len() == 1);
+        assert_eq!((t.layout(&colour, 1), t.layout(&colour, 2)), (Layout::Written, Layout::Written));
+        gpu.run(|l| {
+            write(l);
+            t.emit(l);
+            assert!(t.emitted());
+            t.leave();
+            assert!(!t.carried() && !t.waits.none());
+            t.emit(l);
+        });
+        assert!((0..4).all(|i| t.layout(&colour, i) == Layout::Home));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }
@@ -743,7 +862,7 @@ mod tests {
             }
         };
         let mut t = Tracker::default();
-        t.enter();
+        t.enter(false);
         gpu.run(|l| {
             t.emit(l);
             // SAFETY: whole slices, both sides at home.
@@ -799,7 +918,7 @@ mod tests {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("an allocator");
             let l: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).expect("a list");
             t.segment();
-            t.enter();
+            t.enter(false);
             t.state(&tex, slice(0), true, true);
             t.emit(&l);
             write(&l, 0, 0x777);
@@ -905,7 +1024,7 @@ mod tests {
         let before = |part: usize, y: usize| first[part * PART as usize + y * ROW as usize..][..if part < 2 { 256 } else { 64 }].to_vec();
         let depth = |k: u32| kind(k).to_le_bytes().repeat(64);
         let mut t = Tracker::default();
-        t.enter();
+        t.enter(false);
         gpu.run(|l| {
             t.emit(l);
             // SAFETY: whole parts, both sides at home.
@@ -930,7 +1049,7 @@ mod tests {
         }
         // All of it at once, of which one part is written, on its way to be a target that is only compared.
         t.segment();
-        t.enter();
+        t.enter(false);
         gpu.run(|l| {
             t.state(&tex, Range::whole(&tex), true, true);
             t.emit(l);

@@ -38,6 +38,7 @@ struct Ran {
     /// The engine's list each ran in front of.
     tokens: Vec<usize>,
     wasted: usize,
+    refuse_next: bool,
 }
 
 struct AtOnce {
@@ -49,6 +50,9 @@ struct AtOnce {
 
 impl Lists for AtOnce {
     fn open(&self, compute: bool) -> Result<Open, String> {
+        if std::mem::take(&mut self.ran.lock().unwrap().refuse_next) {
+            return Err("no list this time".into());
+        }
         let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain creations.
         unsafe {
@@ -56,7 +60,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -556,6 +560,26 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         assert_eq!(d.results(want.len()), want);
         let tokens = d.ran.lock().unwrap().tokens.clone();
         assert!(tokens.len() > 2 && tokens.iter().all(|t| *t == tokens[0]), "{tokens:x?}");
+        // A split of its list too: the next one goes on from it, and what a split leaves behind has a list to end in.
+        let count = tokens.len();
+        let went = |d: &Desk| d.ran.lock().unwrap().tokens.len();
+        d.rec.split();
+        assert_eq!(went(&d), count, "nothing was open");
+        d.set(constants + 8, 80u32);
+        d.rec.dispatch([1, 1, 1], None);
+        d.rec.split();
+        assert_eq!(went(&d), count + 1);
+        d.rec.split();
+        d.rec.end();
+        assert_eq!(went(&d), count + 2, "everything goes home");
+        d.rec.end();
+        assert_eq!(went(&d), count + 2);
+        want[0] = 80;
+        assert_eq!(d.results(want.len()), want);
+        d.set(constants + 8, 78u32);
+        d.rec.dispatch([1, 1, 1], None);
+        want[0] = 78;
+        assert_eq!(d.results(want.len()), want);
     }
 
     // The number of groups by an address of the card's: none is a dispatch of nothing.
@@ -1197,6 +1221,91 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     (0..=8).for_each(|_| d.r.frame());
     assert_eq!(d.count(|c| &c.copies), 13, "{}", d.r.line());
     d.rec.segment();
+    d.quiet();
+}
+
+#[test]
+fn readbacks_that_share_memory_keep_the_order_of_split_lists() {
+    let Some(mut d) = Desk::new("readback-order", &[], &[]) else { return };
+    let place = d.m.take(4096) as u64;
+    let [a, b] = [(); 2].map(|()| {
+        let (texture, _, mut desc) = d.texture(28, TARGET, 1, false, place);
+        desc[11] = 0x100;
+        let object = api::plain(desc, place);
+        put(texture + 0x20, object);
+        let tex = d.r.textures.of(object, &desc).unwrap();
+        assert!(tex.in_place.is_some());
+        (d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0), tex.id)
+    });
+    let pixels = [0u32; 64];
+    let from = d.end(1, pixels.as_ptr() as usize, [0, 32], [0; 6], 0);
+    for (first, last) in [(a, b), (b, a)] {
+        d.copy(first.0, from);
+        d.rec.split();
+        d.copy(last.0, from);
+        d.rec.end();
+        assert_eq!(d.r.textures.written().iter().map(|t| t.id).collect::<Vec<_>>(), [first.1, last.1]);
+    }
+    d.quiet();
+}
+
+#[test]
+fn a_readback_survives_failure_to_open_its_list() {
+    let Some(mut d) = Desk::new("readback-retry", &[], &[]) else { return };
+    let (_, _, mut desc) = d.texture(28, TARGET, 1, false, 0);
+    desc[11] = 0x100;
+    let object = api::plain(desc, d.m.take(4096) as u64);
+    let tex = d.r.textures.of(object, &desc).unwrap();
+    assert!(tex.in_place.is_some());
+    d.rec.tracker.wrote(&tex);
+    d.ran.lock().unwrap().refuse_next = true;
+    // SAFETY: the context's thread. No recording can take place.
+    unsafe { d.rec.rows_in_place() };
+    assert_eq!(d.r.textures.written().iter().map(|t| t.id).collect::<Vec<_>>(), [tex.id]);
+}
+
+#[test]
+fn a_copy_into_a_texture_at_home_waits_for_its_readers() {
+    let Some(mut d) = Desk::new("copy-after-read", &[], &[]) else { return };
+    let (texture, object, desc) = d.texture(28, TARGET, 1, false, 0);
+    d.r.textures.of(object, &desc).unwrap();
+    let pixels = [0u32; 64];
+    let from = d.end(1, pixels.as_ptr() as usize, [0, 32], [0; 6], 0);
+    let to = d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0);
+    // SAFETY: the context's thread. Consume any initial wait as for the draw that reads the texture.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.tracker.emit_said(&d.rec.list());
+    let before = d.rec.tracker.counts.emitted;
+    d.rec.inbox.put([Said::Texture {
+        sync: [0x10, 0x200], access: [0x80, 0x400], layouts: [6, 8], object, sub: [u32::MAX, 0, 0, 0, 0, 0],
+    }]);
+    d.copy(to, from);
+    assert_eq!(d.rec.tracker.counts.emitted, before + 1, "the copy must wait even without a change of layout");
+    d.rec.end();
+    d.quiet();
+}
+
+#[test]
+fn texture_changes_between_split_lists_reach_the_next_command() {
+    let Some(mut d) = Desk::new("split", &[], &[]) else { return };
+    let (_, a, _) = d.texture(28, UNORDERED, 1, false, 0);
+    let (_, b, _) = d.texture(28, UNORDERED, 1, false, 0);
+    // SAFETY: the context's thread. As in hooks::before, drain the barriers after the split, before the next begin.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.first_use(a, [0xffff; 3], true);
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+        d.rec.split();
+        d.rec.inbox.put([
+            Said::Texture { sync: [0x80; 2], access: [0x10, 0x80], layouts: [3, 6], object: a, sub: [u32::MAX, 0, 0, 0, 0, 0] },
+            Said::First { object: b, range: [0xffff; 3], written: true },
+        ]);
+        d.rec.barriers();
+        assert!(d.rec.begin());
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+    }
+    assert_eq!(d.rec.tracker.counts.textures, if lean() { 2 } else { 1 }, "a goes home if carried, b to written");
+    d.rec.end();
     d.quiet();
 }
 

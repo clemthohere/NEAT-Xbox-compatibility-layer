@@ -244,7 +244,7 @@ impl Recorder {
                 return;
             }
             self.mark(clock::CLEARS, || "clears".into());
-            self.tracker.emit(&list);
+            self.tracker.emit_said(&list);
             let value = |view: usize| {
                 let texture = get::<usize>(view + 8);
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
@@ -336,7 +336,7 @@ impl Recorder {
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_said(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
@@ -347,7 +347,7 @@ impl Recorder {
             (to, from, len) = (to + run, from + run, len - run);
         }
         // (What reads them waits for the copy.)
-        self.tracker.memory();
+        self.tracker.wait(Wait::COPIED);
         Ok(())
     }
 
@@ -381,11 +381,11 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
-        let written = self.r.textures.written();
         // SAFETY: the caller's.
-        if written.is_empty() || !unsafe { self.begin() } {
+        if !self.r.textures.has_written() || !unsafe { self.begin() } {
             return;
         }
+        let written = self.r.textures.written();
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
@@ -393,20 +393,21 @@ impl Recorder {
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
-            self.put_in_place(&list, t);
+            self.worked |= self.put_in_place(&list, t);
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
-        self.worked = true;
     }
 
-    /// One of those, in a list that has it at home.
-    pub(super) fn put_in_place(&self, list: &List, t: &Tex) {
+    /// One of those, in a list that has it at home. Whether a copy was recorded.
+    pub(super) fn put_in_place(&self, list: &List, t: &Tex) -> bool {
         // (One given up since it was written: nobody reads it there.)
-        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
+        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return false };
         if let Err(why) = self.rows_to(list, t, 0, p.rows, p.show(&self.r.space)) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
+            return false;
         }
+        true
     }
 
     /// A level of a slice of a texture of ours for an item of the engine's, which its processor reads from: rows at its pitch.
@@ -507,7 +508,7 @@ impl Recorder {
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
             let list = self.list();
-            self.tracker.emit(&list);
+            self.tracker.emit_said(&list);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
@@ -515,7 +516,7 @@ impl Recorder {
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
-            self.tracker.memory();
+            self.tracker.wait(Wait::COPIED);
             Ok(())
         }
     }
@@ -743,7 +744,7 @@ impl Recorder {
             }
         }
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_said(&list);
         list
     }
 
@@ -760,7 +761,7 @@ impl Recorder {
             }
         }
         // (What reads it waits for the copy.)
-        self.tracker.memory();
+        self.tracker.wait(Wait::COPIED);
         self.worked = true;
     }
 

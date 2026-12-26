@@ -349,7 +349,7 @@ whatever the scratch place held last: the sky's light came out orange.)
 ## Barriers
 
 `layouts.rs`. Every texture is in the layout `COMMON` at both ends of every list of ours. In a list, three things leave it: what shaders write
-(the engine says so by its barriers and by first uses), targets while they are bound, and depth. A barrier of memory waits for everything before it.
+(the engine says so by its barriers and by first uses), targets while they are bound, and depth.
 A texture's change of layout names exactly what is done in the layout it is written in (`Layout::uses`): with "anything by anybody" on both
 sides such a change costs the card 2.6 us, with the use named 0.5 us (`barriers_cost.rs` measures it).
 
@@ -357,6 +357,20 @@ What single things cost an RTX card in a row of 400, by `tools/card-cost`: a cal
 is one for all memory or changes the layouts of 1 or of 32 textures, small or 3840x2160; the same in front of arguments of the card's 1.7 us; a
 draw and a dispatch by turns, with no barrier between them, 0.2 us. Without a barrier a dispatch takes 0.04 us, and arguments of the card's,
 another pipeline or another root signature add nothing to that. So the number of calls with a barrier is what counts, 800 to 1,200 in a frame.
+
+**Waits** (`waits.rs`). The engine writes down what waits for what as Direct3D does: stages before and after, and what they do to memory. That is given to the card
+as it is said, for all memory, for a buffer of the engine's is a piece of one of ours. Before that each of them was a wait for everything, and the card stood
+still between small dispatches that have nothing to do with each other (`LARP_PC_RENDER_EXACT_WAITS=0`: so still). These wait for everything and are waited for:
+
+* whatever the engine has words for that we do not know, or that Direct3D would refuse in a barrier for all memory;
+* the engine's compute queues;
+* every command of our own (`Tracker::emit`): what the engine said is not said of that;
+* the beginning and the end of a list, but the first is left out where the list before it on the queue ended with one. Where the engine only splits its list
+  textures stay where they are and the next one goes on from there (`Open::behind`, `Open::leads`): it has to run right behind it. If it never comes, a list of
+  ours takes the textures home (`Submission::end_split`). `LARP_PC_RENDER_LEAN_LISTS=0`: neither.
+
+The programs of the engine that read numbers of groups or indices as shaders do are in it (`Wait::of`). The rules and most of the code are Tequila's
+(github.com/recompdev/tequila, 7d5d33a6 and its fixes, GPL-3.0).
 
 ## The recorder
 
@@ -788,6 +802,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_TAPE=0`, `=2` | whoever records a job makes the driver's calls (and asks it for the size of each update of a structure); every list goes over a tape, for tests |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
+| `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |
+| `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LARP_PC_RENDER_LOOK=scene` | with a `shot`: which structures there are for rays, of how many triangles (`-structures.txt`), and the lists of what stands where (`-top-….bin`): some hundred KiB, where `rays` keeps all of their memory |
