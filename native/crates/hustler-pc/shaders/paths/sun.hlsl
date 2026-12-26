@@ -8,7 +8,7 @@
 //  776 record view, shift     784 fresh records
 //  800 size, valid            816 view (44 bytes)       864 depth, normal, mask, colour
 //  880 light direction        896 taken over by the gather
-//  912 camera, absolute
+//  912 camera, absolute      928 how wide the sun's disc is, clear and behind clouds
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 ByteAddressBuffer lists : register(t252, space1);
 ByteAddressBuffer shifts : register(t253, space1);
@@ -30,6 +30,14 @@ void sunRecords()
     // Trees far off cast their shade through a picture of them.
     world.Store4(9792, uint4(viewAt(ud[1].x, 0x20u), viewAt(ud[1].x, 0x2a0u)));
     world.Store(9808, world.Load(0));
+    // The sun's disc as the title's own rays have it, by the cosine of half its angle: in a clear sky and behind
+    // clouds, which make a wide one of it. Kept as the squares of the sines.
+    uint c = slotOf(ud[1].x, 0x8c0u);
+    bool placed = (c >> 31u) != 0u;
+    ByteAddressBuffer place = ResourceDescriptorHeap[min(placed ? 606783u : c, 999999u)];
+    float2 disc = asfloat(place.Load2((placed ? c << 4u : 0u) + 184u));
+    bool known = all(disc > 0.5) && all(disc <= 1.0);
+    world.Store2(928, asuint(known ? 1.0 - disc * disc : 0.0));
 }
 
 [numthreads(1, 1, 1)]

@@ -464,11 +464,18 @@ bool sunny(float3 o, float3 d) { return clear(o, d, sunReach, pictures() ? SUN_S
 // The sun is a disc: a way to some place of it. What is seen itself or in a mirror has
 // shadows that get softer the farther away what casts them is.
 #define SUN_DISC 0.0047
+// Behind clouds its light comes from all around it, the more so the less they let through: thin things
+// cast no shadow then. How wide it gets is the title's ("sunRecords").
+float sunDisc(float through)
+{
+    float2 wide = asfloat(world.Load2(928));
+    return sqrt(SUN_DISC * SUN_DISC + max(wide.y - wide.x, 0.0) * saturate(1.0 - through));
+}
 float3 inSun(float3 s)
 {
     float3 side = normalize(cross(abs(s.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0), s)), up = cross(s, side);
     float2 u = rnd2();
-    float r = SUN_DISC * sqrt(u.x), a = 6.2831853 * u.y;
+    float r = sunDisc(asfloat(world.Load(380))) * sqrt(u.x), a = 6.2831853 * u.y;
     return normalize(s + side * (r * cos(a)) + up * (r * sin(a)));
 }
 static bool gMirrored = false; // whether the place is seen in a mirror
@@ -1260,7 +1267,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
         float3 o = startOf(place, p, n, back, z);
         float2 u = evenly(id.xy, gTick, uint2(0x9e3779b9u, 0x7f4a7c15u));
         float3 side = normalize(cross(abs(s.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), s)), up = cross(s, side);
-        float r = SUN_DISC * sqrt(u.x), a = 6.2831853 * u.y;
+        float r = sunDisc(cloudAt(p)) * sqrt(u.x), a = 6.2831853 * u.y;
         float3 d = normalize(s + side * (r * cos(a)) + up * (r * sin(a)));
         // Hair and skin are finer in the picture than in the scene of the rays.
         float skip = place.found && !place.person ? 0.002 : 0.012 + 0.001 * z;
@@ -1304,14 +1311,15 @@ bool leafyAt(int2 q)
 // The title draws the soft edge of its shadows as a fine raster, another one
 // each frame. Under a tree that is most of the shade, and it moves: a denoiser
 // makes smears of it. So the raster is taken out first, over the pixels around
-// that lie on the same surface.
-float smooth(uint2 id, float z, float theirs)
+// that lie on the same surface. "here": the title's shade at the pixel and ours.
+float2 smooth(uint2 id, float z, float2 here, bool always)
 {
-    bool leafy = leafyAt(int2(id));
-    [loop] for (uint k = 0; k < 8u && !leafy; k++) leafy = leafyAt(int2(id) + beside[k]);
-    if (!leafy) return theirs;
+    bool asked = always || leafyAt(int2(id));
+    [loop] for (uint k = 0; k < 8u && !asked; k++) asked = leafyAt(int2(id) + beside[k]);
+    if (!asked) return here;
     float3 n = sunNormal(id), p = sunRay(id) * z;
-    float sum = theirs, total = 1.0, room = 0.004 + 0.0015 * z;
+    float2 sum = here;
+    float total = 1.0, room = 0.004 + 0.0015 * z;
     [loop] for (int y = -2; y <= 2; y++) [loop] for (int x = -2; x <= 2; x++)
     {
         int2 q = int2(id) + int2(x, y);
@@ -1319,7 +1327,7 @@ float smooth(uint2 id, float z, float theirs)
         float far = sunDepth(uint2(q));
         if (!(far > 0.0) || abs(dot(sunRay(uint2(q)) * far - p, n)) > room) continue;
         float w = (3.0 - abs(float(x))) * (3.0 - abs(float(y))) / 9.0;
-        sum += maskAt(uint2(q)) * w; total += w;
+        sum += float2(maskAt(uint2(q)), unpackSun(world.Load(OFF_SUN + (uint(q.y) * gSize.x + uint(q.x)) * 4u)).x) * w; total += w;
     }
     return sum / total;
 }
@@ -1340,10 +1348,15 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
     // the smallest things. Somebody's shade on themselves is the title's,
     // drawn with all of it; elsewhere only where it is surely in the dark
     // (below one part of "bounces").
-    float theirs = saturate(smooth(id.xy, z, saturate(was * was)) / max(cloud, 0.02));
+    bool wide = sunDisc(cloud) > 0.02;
+    float2 soft = smooth(id.xy, z, float2(saturate(was * was), kept.x), wide && kept.x > 0.0);
+    float theirs = saturate(soft.x / max(cloud, 0.02));
     // Of trees the title's has every leaf as drawn, near the eye: a lump
     // in the rays' scene (or, asked so, any leaf) leaves the shade to it.
     bool lump = kept.y > 0.5 && kept.y < 0.7, leaves = kept.y > 0.7 && kept.y < 0.9;
+    // Behind clouds both are soft all over, and the lesser of the two in each pixel would count one shadow twice:
+    // the title's counts for what it lets through less than ours does around there.
+    if (wide && (kept.y < 0.1 || kept.y > 0.9)) theirs = saturate(theirs / max(soft.y, 0.04));
     float ours = kept.y < 0.5 ? min(kept.x, theirs) : (lump && samples >= 1u) || (leaves && samples >= 2u) ? theirs : min(kept.x, saturate(theirs * asfloat(bounces)));
     // Under leaves the rays alone say it, with the soft edge that the sun's disc
     // gives: the title's is as sharp as a knife or, softened, one dark patch.

@@ -95,6 +95,9 @@ fn say(words: &[u32]) {
         sun = ?three(48),
         sun_on = word(60),
         sun_rgb = ?three(64),
+        // (How wide its disc is, clear and behind clouds, and how much they let through at the camera.)
+        sun_wide = ?[real(928).sqrt(), real(932).sqrt()],
+        sun_through = real(380),
         lamps = word(76),
         // (Counted by "lampsCopy", OFF_LOOK: of the lamp's word at 24 the bits 0x20000 and 0x4000000.)
         lamps_for_people_alone = word(LOOK),

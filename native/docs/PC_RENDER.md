@@ -769,6 +769,9 @@ came from, and a cache of light by place.
   rays of the sun instead (`Role::SunRays`), and with the lists of materials those rays read, which are taken over there too. The probes' structure has every
   simplified tree twice, solid for light that bounces (mask 0x40) and as a card with its picture as the sun sees it (0x20): rays towards the sun from what is
   mirrored or lit by a bounce take the cards (`SUN_SEES`).
+- **The sun behind clouds**: the engine makes a wider disc of it the less of its light they let through, so that thin things cast no shadow any more. Ours takes
+  the width from the constants of the engine's own rays (`sunRecords`, `sunDisc`; `sun_wide` in the log, clear and clouded, and `sun_through`). With both
+  shades that soft, the engine's shadow counts for what it lets through less than ours does in the pixels around (`sunCompose`), or it would be there twice.
 - **What is left out**: the engine's probes, its reflections, its gather of the light and the filter behind it (`LARP_PATH_CUT` takes the sum of 1, 2, 16
   and 4 for these, to compare). The shadow maps stay: the haze reads them, and hair and folds are finer in them than in the structures. The sun's own
   traces run with the engine's filter instead of raw, as ours lays a ray of its own over them.
