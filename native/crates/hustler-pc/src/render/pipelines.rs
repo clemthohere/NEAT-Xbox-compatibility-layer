@@ -878,14 +878,16 @@ impl Programs {
             (None, None, Some(h)) if p.graphics.is_some() => (Stage::Vertex, h),
             _ => return Err("a description that is neither a compute program nor one first program with its graphics state".to_owned()),
         };
+        // (A compute program has no pixels to leave out: there it is the raw version that is asked for.)
+        let raw = quad && stage == Stage::Compute;
         let shader = |stage, hash| pack.program(hash, stage).map(|p| Shader { stage, hash, code: p.code, bindings: p.bindings });
         let pixel = match p.pixel {
             Some(h) => Pixel::Of(shader(if quad { Stage::Quad } else { Stage::Pixel }, h)?),
-            None if quad => Pixel::MaskAlone,
+            None if quad && !raw => Pixel::MaskAlone,
             None => Pixel::None,
         };
         let mut first = shader(stage, hash)?;
-        if quad && stage == Stage::Compute {
+        if raw {
             first.code = pack.raw(hash).ok_or("a compute program without a raw version")?;
         }
         Ok(Self { first, pixel })
@@ -1241,7 +1243,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use super::super::bindings::tests::{Data, MESH, PIXEL, VERTEX};
+    use super::super::bindings::tests::{COMPUTE, Data, MESH, PIXEL, VERTEX};
     use super::super::created::{self, plain as state};
     use super::super::pack::tests::{pack, real};
     use super::super::plan::WordsAt;
@@ -1375,6 +1377,21 @@ pub(crate) mod tests {
         let mut other = base();
         g(&mut other).sample_mask = 0b0110;
         assert_eq!(key(&other, true), key(&base(), true));
+    }
+
+    /// It runs as the program it stands in for: the same bindings, other code, and no pixel program.
+    #[test]
+    fn a_raw_version_is_a_compute_program_alone() {
+        let own = Data::of(COMPUTE).with_words(3).written();
+        let pack = pack("raw", &[(7, 3, 0, own, b"its own".to_vec()), (7, 3, 3, vec![], b"raw".to_vec()), (8, 3, 0, Data::of(COMPUTE).written(), b"alone".to_vec())]);
+        let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
+        for (raw, code) in [(false, &b"its own"[..]), (true, b"raw")] {
+            let programs = Programs::of(&pack, &of(7), raw).unwrap();
+            assert!(matches!(programs.pixel, Pixel::None) && programs.first.bindings.word_count() == 4);
+            let (first, pixel) = programs.code(&pack).unwrap();
+            assert!(&first[..] == code && pixel.is_none());
+        }
+        assert_eq!(Programs::of(&pack, &of(8), true).err().unwrap(), "a compute program without a raw version");
     }
 
     #[test]

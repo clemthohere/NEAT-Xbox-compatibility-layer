@@ -18,7 +18,7 @@
 //! the shadow of their whole triangles.
 //!
 //! (From NEAT's `larp-gpu/src/raw_shadows.rs`.)
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use super::desc::Pipeline;
@@ -189,6 +189,8 @@ pub(crate) struct Raw {
     blurs: AtomicU8,
     chains: [[AtomicU64; 2]; 2],
     left_out: AtomicU64,
+    /// It was said why a group never goes raw.
+    said: [AtomicBool; 2],
 }
 
 /// The raw versions' pipelines, to be compiled before play: no list of the engine's has them.
@@ -227,8 +229,12 @@ impl Raw {
             any = true;
             if !pipelines.want(made) {
                 all = false;
-                if made.failed().is_none() {
-                    pipelines.prepare(&described(*hash), true);
+                match made.failed() {
+                    None => drop(pipelines.prepare(&described(*hash), true)),
+                    Some(why) if !self.said[group as usize].swap(true, Relaxed) => {
+                        tracing::warn!(why, "PC renderer: a raw version cannot be made: the {group:?} shadows stay as they are");
+                    }
+                    Some(_) => {}
                 }
             }
         }
