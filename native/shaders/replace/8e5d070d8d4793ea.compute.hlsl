@@ -504,7 +504,7 @@ void comp_main()
                 float _884 = _881 * clamp(_882, 0.0f, 1.0f);
                 float _885 = _884 + _879;
                 // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
-                mirror_leaves_ray(_65_m0[0u].xy, _189, _659);
+                mirror_leaves_ray(_65_m0[0u].xy, _659);
                 uint _887 = mirror_leaves_holes(uint(ceil(_885)));
                 uint _923;
                 if (!mirror_leaves_on && ((1u == (1u & (_264 >> 27u))) ? (!(0u != _887)) : true))
@@ -516,7 +516,7 @@ void comp_main()
                     uint _896 = asuint(asfloat(table_lists.Load<uint>((_576 >> 2u) * 4 + 0)));
                     bool _898 = (_896 >> 31u) != 0u;
                     uint _902 = min((_898 ? 606783u : _896), 999999u);
-                    _923 = ((((1u << ((_189 & 31u) & 31u)) & asuint(asfloat(uint3(_593, _593, heap_ByteAddressBuffer(_902).Load<uint>(((min(((_898 ? (_896 << 4u) : 0u) + 608u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z)) & 2147483647u) != 0u) ? 4294967295u : 0u;
+                    _923 = (((mirror_leaves_kinds(1u << ((_189 & 31u) & 31u)) & asuint(asfloat(uint3(_593, _593, heap_ByteAddressBuffer(_902).Load<uint>(((min(((_898 ? (_896 << 4u) : 0u) + 608u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z)) & 2147483647u) != 0u) ? 4294967295u : 0u;
                 }
                 uint _990;
                 if (_258)
@@ -1475,7 +1475,7 @@ void comp_main()
                                                                     float _19711 = float(int((((_19640 << 16u) >> 16u) + 1u) >> _19706));
                                                                     float _19713 = float(int((_19685 + 1u) >> _19706));
                                                                     uint _19718 = asuint(_19711) | asuint(_19713);
-                                                                    float _19724 = 7.0f + log2(_19709);
+                                                                    float _19724 = 7.0f + log2(mirror_leaves_width(_18540, _19709));
                                                                     float _19729 = ((asuint(_19724) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _19724);
                                                                     uint _19730 = asuint(_19729);
                                                                     float _19731 = (-1.0f) + log2(((_19718 & 2147483647u) == 0u) ? asfloat(_19718) : min(_19711, _19713));
@@ -1483,10 +1483,10 @@ void comp_main()
                                                                     float _19737 = ((asuint(_19732) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _19732);
                                                                     uint _19740 = _19730 | asuint(_19737);
                                                                     bool _19750 = _18543 && (_18544 && (_18546 && (_18815 && (_18816 && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(_18982).Load<uint>((min(((_18979 < _18978) ? _18965 : _18979), 2147483584u) >> 2u) * 4 + 0)))))))));
-                                                                    float4 _19761 = heap_Texture2D_float4(NonUniformResourceIndex(min(min((_19636 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_19629, _19631), asfloat(_19750 ? 1077936128u : asuint(((_19740 & 2147483647u) == 0u) ? asfloat(_19740) : min(_19729, _19737))));
+                                                                    float4 _19761 = heap_Texture2D_float4(NonUniformResourceIndex(min(min((_19636 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_19629, _19631), asfloat((_19750 && !mirror_leaves_on) ? 1077936128u : asuint(((_19740 & 2147483647u) == 0u) ? asfloat(_19740) : min(_19729, _19737))));
                                                                     float _19763 = _19761.w;
-                                                                    bool _19773 = _18543 && (_18544 && (_18546 && (_18815 && (_18816 && (0.100000001490116119384765625f <= _19763)))));
-                                                                    _19776 = _19773 ? _17563 : ((_19750 ? _887 : 1u) + _17563);
+                                                                    bool _19773 = _18543 && (_18544 && (_18546 && (_18815 && (_18816 && (mirror_leaves_least(0.100000001490116119384765625f, asfloat(heap_ByteAddressBuffer(_18982).Load<uint>((min((((_18979 < _18978) ? _18965 : _18979) + 84u), 2147483584u) >> 2u) * 4 + 0))) <= _19763)))));
+                                                                    _19776 = _19773 ? _17563 : (((_19750 && !mirror_leaves_on) ? _887 : 1u) + _17563);
                                                                     _19777 = uint(_19773);
                                                                     _19778 = asuint(_19763);
                                                                     _19779 = _19730;
@@ -3265,7 +3265,7 @@ void comp_main()
                                                                         float _25444 = float(int((((_25373 << 16u) >> 16u) + 1u) >> _25439));
                                                                         float _25446 = float(int((_25418 + 1u) >> _25439));
                                                                         uint _25451 = asuint(_25444) | asuint(_25446);
-                                                                        float _25457 = 7.0f + log2(_25442);
+                                                                        float _25457 = 7.0f + log2(mirror_leaves_width(_24077, _25442));
                                                                         float _25462 = ((asuint(_25457) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _25457);
                                                                         uint _25463 = asuint(_25462);
                                                                         float _25464 = (-1.0f) + log2(((_25451 & 2147483647u) == 0u) ? asfloat(_25451) : min(_25444, _25446));
@@ -3273,8 +3273,8 @@ void comp_main()
                                                                         float _25470 = ((asuint(_25465) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _25465);
                                                                         uint _25473 = _25463 | asuint(_25470);
                                                                         bool _25483 = _21498 && (_24080 && (_24081 && (_24083 && (_24550 && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(_24715).Load<uint>((min(((_24712 < _24711) ? _24698 : _24712), 2147483584u) >> 2u) * 4 + 0)))))))));
-                                                                        bool _25503 = _21498 && (_24080 && (_24081 && (_24083 && (_24550 && (0.100000001490116119384765625f <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_25369 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_25362, _25364), asfloat(_25483 ? 1077936128u : asuint(((_25473 & 2147483647u) == 0u) ? asfloat(_25473) : min(_25462, _25470)))).w)))));
-                                                                        _25506 = _25503 ? _23086 : ((_25483 ? _21312 : 1u) + _23086);
+                                                                        bool _25503 = _21498 && (_24080 && (_24081 && (_24083 && (_24550 && (mirror_leaves_least(0.100000001490116119384765625f, asfloat(heap_ByteAddressBuffer(_24715).Load<uint>((min((((_24712 < _24711) ? _24698 : _24712) + 84u), 2147483584u) >> 2u) * 4 + 0))) <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_25369 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_25362, _25364), asfloat((_25483 && !mirror_leaves_on) ? 1077936128u : asuint(((_25473 & 2147483647u) == 0u) ? asfloat(_25473) : min(_25462, _25470)))).w)))));
+                                                                        _25506 = _25503 ? _23086 : (((_25483 && !mirror_leaves_on) ? _21312 : 1u) + _23086);
                                                                         _25507 = uint(_25503);
                                                                         _25508 = _25463;
                                                                     }
@@ -4004,15 +4004,15 @@ void comp_main()
                                                                                     float _29579 = float(int((((_29508 << 16u) >> 16u) + 1u) >> _29574));
                                                                                     float _29581 = float(int((_29553 + 1u) >> _29574));
                                                                                     uint _29586 = asuint(_29579) | asuint(_29581);
-                                                                                    float _29592 = 7.0f + log2(_29577);
+                                                                                    float _29592 = 7.0f + log2(mirror_leaves_width(_28406, _29577));
                                                                                     float _29597 = ((asuint(_29592) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _29592);
                                                                                     float _29599 = (-1.0f) + log2(((_29586 & 2147483647u) == 0u) ? asfloat(_29586) : min(_29579, _29581));
                                                                                     float _29600 = (-5.0f) + _29599;
                                                                                     float _29605 = ((asuint(_29600) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _29600);
                                                                                     uint _29608 = asuint(_29597) | asuint(_29605);
                                                                                     bool _29618 = _21498 && (_28409 && (_28410 && (_28412 && (_28685 && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(_28850).Load<uint>((min(((_28847 < _28846) ? _28833 : _28847), 2147483584u) >> 2u) * 4 + 0)))))))));
-                                                                                    bool _29638 = _21498 && (_28409 && (_28410 && (_28412 && (_28685 && (0.100000001490116119384765625f <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_29504 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_29497, _29499), asfloat(_29618 ? 1077936128u : asuint(((_29608 & 2147483647u) == 0u) ? asfloat(_29608) : min(_29597, _29605)))).w)))));
-                                                                                    _29641 = _29638 ? _27426 : ((_29618 ? _21312 : 1u) + _27426);
+                                                                                    bool _29638 = _21498 && (_28409 && (_28410 && (_28412 && (_28685 && (mirror_leaves_least(0.100000001490116119384765625f, asfloat(heap_ByteAddressBuffer(_28850).Load<uint>((min((((_28847 < _28846) ? _28833 : _28847) + 84u), 2147483584u) >> 2u) * 4 + 0))) <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_29504 >> 5u), 606782u), 999999u))).SampleLevel(_68, float2(_29497, _29499), asfloat((_29618 && !mirror_leaves_on) ? 1077936128u : asuint(((_29608 & 2147483647u) == 0u) ? asfloat(_29608) : min(_29597, _29605)))).w)))));
+                                                                                    _29641 = _29638 ? _27426 : (((_29618 && !mirror_leaves_on) ? _21312 : 1u) + _27426);
                                                                                     _29642 = uint(_29638);
                                                                                 }
                                                                                 _41322 = _29641;

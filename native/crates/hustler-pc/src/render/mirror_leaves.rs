@@ -2,7 +2,7 @@
 //! which says why).
 //!
 //! The title lets a ray of its reflections through one hole in the leaves, or a few, takes the next leaf whole, and reads the pictures as
-//! coarse as suits a console's screen: trees in a window are made of clumps. Two words of ours in the place of two of the engine's, which
+//! coarse as suits a console's screen: trees in a window are made of whole cards, others in mirrors of clumps. Two words of ours in the place of two of the engine's, which
 //! these programs do not read, have them look at every leaf, as fine as the finished picture shows it.
 //!
 //! `LARP_MIRROR_LEAVES=0`: as the title has it.
@@ -61,6 +61,10 @@ mod tests {
             let source = std::fs::read_to_string(folder.join(format!("{hash:016x}.compute.hlsl"))).unwrap();
             assert!(source.contains("#include \"mirror_leaves.hlsli\""), "{hash:016x}");
             assert_eq!(source.matches("_m0[0u]").count(), 1, "{hash:016x}");
+            // Every look at a leaf's picture is ours: those of solid things and water, and as many of glass.
+            let looks = source.matches("7.0f + log2(").count();
+            assert_eq!(source.matches("7.0f + log2(mirror_leaves_width(").count(), looks, "{hash:016x}");
+            assert_eq!(source.matches("mirror_leaves_least(").count() * 2, looks, "{hash:016x}");
         }
         assert_eq!(words(0x03e3_e267_83a5_799b), None);
     }
