@@ -246,10 +246,25 @@ twin whole blocks of 128 pixels stayed dark.)
 
 ### What the processor reads
 
-The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles). It lays exactly those out in plain rows
-(word 11 of the description is `0x100`), one level and one slice; 68 at the beach. At the end of a frame in which the card wrote one, its rows
-are copied to where the title expects them, over the bus into its own memory (`Tex::in_place`, `Recorder::rows_in_place`): 9 MB and 0.38 ms a frame. Items
-of the engine's that read a level of any other texture are copied into a block of the title's when the engine asks (`copy_item`). The title reads
+The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles, the water's heights). Those it lays out in
+plain rows (word 11 of the description is `0x100`), one level and one slice; 68 at the beach. At the end of a frame in which the card wrote one, its rows
+are copied to where the title expects them, over the bus into its own memory (`Tex::in_place`, `Recorder::rows_in_place`): 9 MB and 0.38 ms a frame if all are.
+
+But plain rows do not say that the processor reads them. 6.25 of those MiB were the working textures of the water's simulation, which only the card uses. So a
+copy is made only if the title can have the address (`asked.rs`, `resources::Way`; from Tequila): it gave the memory itself, or it asked the texture's object
+where that lies (`0x58`), or it locked the texture (`0x40`). Where the engine takes the memory while it makes the object, the address is written down nowhere, and
+every way to it leads through our object. This is told behind the two calls of the engine's function for it (`0x193de10`), which are compared with the bytes
+expected; if they are others, every texture counts as known, and all are copied.
+
+* The mark lies in the object: it is there before the texture of ours is, and gone with the object, whoever has its place next.
+* The first 64 copies of a texture are made though nobody asked. Who has it made and looks some frames later finds what he always did.
+* What was left out is remembered. If somebody asks later, it is copied at the next frame's end (one more, if it was written on the compute queue).
+* What we ask ourselves to make a view (`resources::lies_at`) does not count.
+
+The log says of each such texture once how the title came by its address, or that it is left out from now on (`rows for the title's processor`),
+and the line `textures:` how many copies there were in a frame, and how many were left out. `LARP_PC_RENDER_ROWS_ALL=1`: all are copied.
+
+Items of the engine's that read a level of any other texture are copied into a block of the title's when the engine asks (`copy_item`). The title reads
 either a frame or more later, without a fence.
 
 Buffers it reads come in rings of three: the card writes one, the engine notes the frame (`+53f1950`), and looks into it some frames later. Where the
@@ -809,6 +824,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |
+| `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
 | `LARP_PC_RENDER_RINGS=0` | the bounds of the particles stay in the title's memory, across the bus |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |

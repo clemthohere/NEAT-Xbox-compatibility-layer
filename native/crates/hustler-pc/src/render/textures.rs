@@ -9,7 +9,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicU8, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed},
+    Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -20,7 +20,7 @@ use windows::core::{HSTRING, Interface};
 
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
-use super::resources::{self, What};
+use super::resources::{self, Name, Way, What};
 use super::space::{Space, Wants};
 use crate::d3d::err;
 
@@ -84,14 +84,32 @@ impl Shape {
     }
 }
 
-/// Where the title's processor reads a texture that the card writes: in the title's memory, row by row, as in a buffer of the card's. (On the
+/// Where the title's processor may read a texture that the card writes: in the title's memory, row by row, as in a buffer of the card's. (On the
 /// console it is the texture itself that lies there. What a frame wrote goes there at its end, `Recorder::rows_in_place`: the title looks a frame
-/// or more later.)
+/// or more later.) It does read there only if it knows where that is, which its object can tell ([`InPlace::wanted`]).
 pub(crate) struct InPlace {
     pub(crate) rows: Rows,
+    /// The title's object.
+    name: Name,
+    /// So many copies were made, and so many were left out.
+    copies: AtomicU32,
+    left: AtomicU32,
+    /// What was written last was left out ([`GRAPHICS`] or [`COMPUTE`]: by which queue; 0: it was not).
+    owed: AtomicU8,
     /// [`InPlace::NOT_YET`], [`InPlace::SHOWN`] or [`InPlace::GIVEN_UP`].
     stage: AtomicU8,
+    /// Frames' ends at which the card still had memory of its own there.
+    waited: AtomicU8,
 }
+
+/// Queues, for [`InPlace::owed`].
+pub(super) const GRAPHICS: u8 = 1;
+pub(super) const COMPUTE: u8 = 2;
+/// So many copies of a texture are made before anybody asks where it lies. (Whoever has it made and drawn into, and looks after some frames, finds
+/// what he would without all this.)
+const UNASKED: u32 = 64;
+/// Of so many textures the log hears how the title came by their address.
+const TOLD: u32 = 300;
 
 /// Rows of a texture in the title's memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +123,13 @@ impl InPlace {
     const NOT_YET: u8 = 0;
     const SHOWN: u8 = 1;
     const GIVEN_UP: u8 = 2;
+    /// So many frames' ends it waits for memory of the card's to go. (What nobody holds any more goes after six frames, see `space.rs`.)
+    const WAITS: u8 = 60;
+
+    /// The card has memory of its own there: whether that may go soon, and the rows are to be brought there at a later frame's end.
+    pub(crate) fn waits(&self) -> bool {
+        self.waited.fetch_update(AcqRel, Acquire, |n| (n < Self::WAITS).then_some(n + 1)).is_ok()
+    }
 
     /// The title's memory there is shown to the card from now on, for as long as the engine has the texture. `Ok(false)`: not now, because the card
     /// has memory of its own there yet.
@@ -122,6 +147,29 @@ impl InPlace {
 
     pub(crate) fn given_up(&self) -> bool {
         self.stage.load(Acquire) == Self::GIVEN_UP
+    }
+
+    /// Somebody has the address, or could have it.
+    pub(super) fn asked(&self) -> bool {
+        self.name.asked().is_some_and(|(way, _)| way != Way::NotSoFar)
+    }
+
+    /// Whether what the card writes is to be there for the title's processor.
+    pub(super) fn wanted(&self) -> bool {
+        self.copies.load(Relaxed) < UNASKED || self.asked()
+    }
+
+    /// How the title came by the address, for the log.
+    fn way(&self) -> String {
+        let Some((way, by)) = self.name.asked() else { return "its object is gone".into() };
+        let way = match way {
+            Way::NotSoFar => return format!("nobody asked for its address so far, and unless somebody does only the first {UNASKED} copies are made"),
+            Way::Made => return "whoever had it made may have its address".into(),
+            Way::Address => "its address was asked for",
+            Way::Lock => "it was locked",
+        };
+        let by: Vec<_> = by.iter().take_while(|&&at| at != 0).map(|at| format!("{at:#x}")).collect();
+        if by.is_empty() { way.into() } else { format!("{way} at title+{}", by.join(" < ")) }
     }
 
     /// The engine gave the texture up. Whether the memory was shown for it.
@@ -423,6 +471,10 @@ pub(crate) struct Textures {
     next: AtomicU32,
     /// Those with a place in the title's memory ([`Tex::in_place`]) that the frame's lists wrote so far.
     wrote: Mutex<Vec<Arc<Tex>>>,
+    /// Those somebody asked for after a copy on the compute queue was left out: whether a frame ended since, and how many copies there were.
+    late: Mutex<Vec<(Arc<Tex>, bool, u32)>>,
+    /// Of how many the log heard ([`TOLD`]).
+    told: AtomicU32,
     pub(crate) counts: Counts,
     /// The last few creations that failed, for the report.
     failed: Mutex<Vec<String>>,
@@ -455,6 +507,13 @@ pub(crate) struct Counts {
     pub(crate) in_place: AtomicU64,
     pub(crate) rows: AtomicU64,
     pub(crate) row_bytes: AtomicU64,
+    /// Copies put off to the next frame's end, because the card had memory of its own there.
+    pub(crate) rows_later: AtomicU64,
+    /// Copies left out, because nobody has the address, and their bytes.
+    pub(crate) rows_left: AtomicU64,
+    pub(crate) left_bytes: AtomicU64,
+    /// The frame, and copies, bytes, copies left out and their bytes until then, when it was last told of them ([`Textures::line`]).
+    said: Mutex<[u64; 5]>,
     /// Bytes given up so far.
     given_up: AtomicU64,
     /// Bytes made and given up until the frame before.
@@ -477,6 +536,8 @@ impl Textures {
             copied: RwLock::default(),
             next: AtomicU32::new(1),
             wrote: Mutex::default(),
+            late: Mutex::default(),
+            told: AtomicU32::new(0),
             counts: Counts::default(),
             failed: Mutex::new(Vec::new()),
             gone: Mutex::new(VecDeque::new()),
@@ -627,7 +688,15 @@ impl Textures {
         // SAFETY: plain questions about a live texture.
         unsafe { self.cards.device.GetCopyableFootprints(&t.resource.GetDesc(), 0, 1, 0, Some(&mut at), Some(&mut rows), None, None) };
         let bytes = u64::from(at.Footprint.RowPitch) * u64::from(rows);
-        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, stage: AtomicU8::new(InPlace::NOT_YET) })
+        Some(InPlace {
+            rows: Rows { address, bytes, footprint: at.Footprint },
+            name: Name::of(object),
+            copies: AtomicU32::new(0),
+            left: AtomicU32::new(0),
+            owed: AtomicU8::new(0),
+            stage: AtomicU8::new(InPlace::NOT_YET),
+            waited: AtomicU8::new(0),
+        })
     }
 
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address
@@ -751,6 +820,83 @@ impl Textures {
     /// All of those since the last time it was asked.
     pub(crate) fn written(&self) -> Vec<Arc<Tex>> {
         std::mem::take(&mut *self.wrote.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The rows of one of them are on their way to the title's memory.
+    pub(super) fn brought(&self, t: &Tex) {
+        if let Some(p) = &t.in_place
+            && p.copies.fetch_add(1, Relaxed) == 0
+        {
+            self.tell(t, "the first copy", p);
+        }
+    }
+
+    /// One that `queue` wrote stays where it is, because nobody has the address of the title's memory for it.
+    pub(super) fn left_out(&self, t: &Arc<Tex>, queue: u8) {
+        let Some(p) = &t.in_place else { return };
+        // (If somebody asks at this moment, either he finds this or it is found below that he did.)
+        p.owed.store(queue, SeqCst);
+        if p.asked() {
+            return self.owed(t, p);
+        }
+        self.counts.rows_left.fetch_add(1, Relaxed);
+        self.counts.left_bytes.fetch_add(p.rows.bytes, Relaxed);
+        if p.left.fetch_add(1, Relaxed) == 0 {
+            self.tell(t, "left out from now on", p);
+        }
+    }
+
+    /// The title has the address of the texture at `object` from now on ([`Way`]). What was left out before goes there at the next frame's end.
+    pub(crate) fn asked(&self, object: usize) {
+        if let Some(t) = self.get(object)
+            && let Some(p) = &t.in_place
+        {
+            if p.left.load(Relaxed) != 0 {
+                self.tell(&t, "copied again", p);
+            }
+            self.owed(&t, p);
+        }
+    }
+
+    fn owed(&self, t: &Arc<Tex>, p: &InPlace) {
+        match p.owed.swap(0, SeqCst) {
+            0 => {}
+            // (A list of that queue may write it at the frame's end, and the copy is on the other one: see `Recorder::put_in_place`.)
+            COMPUTE => self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.copies.load(Relaxed))),
+            _ => self.wrote(vec![t.clone()]),
+        }
+    }
+
+    /// The frame's end: which of those that were written since the last one are copied now. The others are left out.
+    pub(crate) fn choose(&self) {
+        let mut due = Vec::new();
+        self.late.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(t, ended, copies)| {
+            // (One that was written again since, by a list that knew of it, is there; one that was given up is nobody's.)
+            let still = t.in_place.as_ref().is_some_and(|p| !p.given_up() && p.copies.load(Relaxed) == *copies);
+            if still && *ended {
+                due.push(t.clone());
+            }
+            still && !std::mem::replace(ended, true)
+        });
+        self.wrote(due);
+        let mut left = Vec::new();
+        self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| {
+            let wanted = t.in_place.as_ref().is_some_and(InPlace::wanted);
+            if !wanted {
+                left.push(t.clone());
+            }
+            wanted
+        });
+        left.iter().for_each(|t| self.left_out(t, GRAPHICS));
+    }
+
+    fn tell(&self, t: &Tex, what: &str, p: &InPlace) {
+        if self.told.fetch_add(1, Relaxed) < TOLD {
+            tracing::info!(
+                "PC renderer: rows for the title's processor: {what} of tex{} {}x{} format {}, {} KiB at {:#x} ({} copied, {} left out): {}",
+                t.id, t.title.width, t.title.height, t.title.format, p.rows.bytes >> 10, p.rows.address, p.copies.load(Relaxed), p.left.load(Relaxed), p.way()
+            );
+        }
     }
 
     fn retire(&self, t: Arc<Tex>) {
@@ -882,10 +1028,16 @@ impl Textures {
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
+        let now = [self.frame.load(Relaxed), c.rows.load(Relaxed), c.row_bytes.load(Relaxed), c.rows_left.load(Relaxed), c.left_bytes.load(Relaxed)];
+        let before = std::mem::replace(&mut *c.said.lock().unwrap_or_else(|e| e.into_inner()), now);
+        let since: [f64; 5] = std::array::from_fn(|i| now[i].saturating_sub(before[i]) as f64);
+        let a_frame = |i: usize| since[i] / since[0].max(1.0);
+        const MIB: f64 = (1 << 20) as f64;
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
-             reads, for which {} copies carried {} MiB",
+             may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
+             with {:.2} MiB left out)",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -896,7 +1048,15 @@ impl Textures {
             c.bytes.load(Relaxed) >> 20,
             c.in_place.load(Relaxed),
             c.rows.load(Relaxed),
-            c.row_bytes.load(Relaxed) >> 20
+            c.row_bytes.load(Relaxed) >> 20,
+            c.rows_later.load(Relaxed),
+            now[3],
+            now[4] >> 20,
+            since[0],
+            a_frame(1),
+            a_frame(2) / MIB,
+            a_frame(3),
+            a_frame(4) / MIB
         )
     }
 }

@@ -444,7 +444,7 @@ impl Sheets {
         if !unsafe { r.aside(&textures, draw) } {
             return Err("no list for it".into());
         }
-        let in_place = textures.iter().map(|t| t.in_place.as_ref().map(|p| p.rows)).collect();
+        let in_place = textures.iter().map(|t| t.in_place.as_ref().filter(|p| p.wanted()).map(|p| p.rows)).collect();
         Ok(Job { path, frames: 0, _keep: (on_card, heap), back, tiles, whole, listing: None, in_place })
     }
 }

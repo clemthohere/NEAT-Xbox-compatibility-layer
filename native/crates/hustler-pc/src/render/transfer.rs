@@ -374,7 +374,8 @@ impl Recorder {
         Ok(())
     }
 
-    /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through.
+    /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through. (Those of
+    /// which it does not know where they lie stay as they are: `Textures::choose`.)
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -382,6 +383,7 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
+        self.r.textures.choose();
         // SAFETY: the caller's.
         if !self.r.textures.has_written() || !unsafe { self.begin() } {
             return;
@@ -401,13 +403,23 @@ impl Recorder {
     }
 
     /// One of those, in a list that has it at home. Whether a copy was recorded.
-    pub(super) fn put_in_place(&self, list: &List, t: &Tex) -> bool {
+    pub(super) fn put_in_place(&self, list: &List, t: &Arc<Tex>) -> bool {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return false };
-        if let Err(why) = self.rows_to(list, t, 0, p.rows, p.show(&self.r.space)) {
+        let shown = p.show(&self.r.space);
+        // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
+        // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
+        // written once would never get there.
+        if shown == Ok(false) && p.waits() {
+            self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
+            self.r.textures.wrote(vec![t.clone()]);
+            return false;
+        }
+        if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
             return false;
         }
+        self.r.textures.brought(t);
         true
     }
 

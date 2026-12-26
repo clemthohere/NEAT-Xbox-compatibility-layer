@@ -14,7 +14,7 @@
 //!   [`met`]: what it answers and hears.
 //! * [`engine`]: what is read of the engine's state. [`recorder`]: draws, dispatches, clears, copies and queries, made of it; [`layouts`]: the
 //!   barriers between them. [`submit`]: the lists on the card's queues. [`present`]: the end of a frame. [`screen`]: the window.
-//! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
+//! * [`hooks`]: the engine's functions that all this takes the place of, [`asked`]: what its processor can read of what the card wrote, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 //! * [`ngx`]: NVIDIA's NGX loaded, and asked whether DLSS Super Resolution is there. [`dlss`]: DLSS in the title's FidelityFX pass.
 //!   [`hlsl`]: HLSL compiled at run time, for DLSS Ray Reconstruction's guide decode ([`rrdecode`]) and mask combine
@@ -22,6 +22,7 @@
 //! * [`reflex`]: NVIDIA Reflex (the driver's low latency mode) through NVAPI, where the driver has it. [`skodar`]: DLSS frame
 //!   generation through NVIDIA Streamline and its proxy swap chain, where the player asked for it at the start.
 mod ahead;
+mod asked;
 pub mod bindings;
 pub(crate) mod buffers;
 mod cached;
