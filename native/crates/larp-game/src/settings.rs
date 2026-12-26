@@ -818,7 +818,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "path_tracing",
         page: Page::Picture,
         label: "Path tracing",
-        about: "All light, shadows and reflections follow real rays. The best picture there is, for about half more time a frame. Needs an NVIDIA RTX card and DLSS, and turns Ray Reconstruction on.",
+        about: "All light, shadows and reflections follow real rays. The best picture there is, for about a quarter more time a frame. Needs an NVIDIA RTX card and DLSS, and turns Ray Reconstruction on.",
         target: Target::PathTracing,
         choices: &[c("off", 0.0), c("light", 1.0), c("normal", 2.0), c("high", 3.0), c("max", 4.0)],
         when: When::Now,
