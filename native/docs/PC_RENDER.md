@@ -859,6 +859,10 @@ as well as at the frames in a second.
 * **When not.** With generated pictures, which are made of what the engine's queue has at the present; while the renderer takes pictures of its lists; when the window changes; in the
   first eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.
 
+What it brings (RTX 5080 for laptops, the same street by day in turns of one run, `old=end` against `usual`): at 4K 28.8 ms a frame instead of 30.2, but the card is through with a frame
+80 ms after its tick began instead of 75 (the difference is good to 4 ms); at 1440p, where the processor has its share in the time, 22.4 ms instead of 21.6. No more long frames than without. So it
+stays something to ask for.
+
 The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=says`: the log has every reason to wait there is, with the
 list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch. `old=end` in `LARP_PC_TURNS` puts Ray Reconstruction back on
 the engine's queue for as long as the turn lasts; the window keeps the queue it has.
