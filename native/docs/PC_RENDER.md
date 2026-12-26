@@ -349,8 +349,12 @@ whatever the scratch place held last: the sky's light came out orange.)
 `layouts.rs`. Every texture is in the layout `COMMON` at both ends of every list of ours. In a list, three things leave it: what shaders write
 (the engine says so by its barriers and by first uses), targets while they are bound, and depth. A barrier of memory waits for everything before it.
 A texture's change of layout names exactly what is done in the layout it is written in (`Layout::uses`): with "anything by anybody" on both
-sides such a change costs the card 2.6 us, with the use named 0.5 us, whatever else is in the call (`barriers_cost.rs` measures it). With 2,000 to
-3,000 changes a frame that was 1 to 1.6 ms.
+sides such a change costs the card 2.6 us, with the use named 0.5 us (`barriers_cost.rs` measures it).
+
+What single things cost an RTX card in a row of 400, by `tools/card-cost`: a call with a barrier in front of a small dispatch 1.0 us, whether it
+is one for all memory or changes the layouts of 1 or of 32 textures, small or 3840x2160; the same in front of arguments of the card's 1.7 us; a
+draw and a dispatch by turns, with no barrier between them, 0.2 us. Without a barrier a dispatch takes 0.04 us, and arguments of the card's,
+another pipeline or another root signature add nothing to that. So the number of calls with a barrier is what counts, 800 to 1,200 in a frame.
 
 ## The recorder
 
