@@ -82,9 +82,11 @@ engine's settings end at 60 a second: what is as short as that is as short as th
 `reflex.rs`, `tickpace.rs`, `queued.rs`. With the `reflex` setting on, each game tick waits before it reads the pads, for as long as the frame loses
 nothing by it. How long that is, the engine and the card say:
 
-* **The threads.** The update thread's tick ends where it needs the render thread (`sync_render`), and has it as the frame heaps turn; the render
-  thread's frame ends in `await_update`. The heaps turn as soon as the render thread has begun the frame before, so a tick can be over nearly a whole
-  frame before the render thread takes it. By that time, less what the render thread stood for the tick, it could have begun later.
+* **The threads.** The update thread's tick ends in `sync_render`: its first step lets the render thread into the frame, then it waits until that one
+  is through with the frame before, and the frame heaps turn. The render thread's frame ends in `await_update`, where it waits to be let in. So the
+  render thread takes the tick that came to `sync_render` last, whether the heaps have turned by then or not. By the time that tick lay there, less
+  what the render thread stood for it, it could have begun later. (Once it was put down to the tick whose heaps had turned, often the one
+  before: ticks were let go a frame too late, by turns, and in heavy streets one frame in five took twice as long.)
 * **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
   through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still. Lists on a
   queue beside the graphics queue are followed too (`queued::sent_beside`): the frame is over with the last of them, and while the graphics queue waits
@@ -568,6 +570,14 @@ programs of a pair in this form or neither, and only where the card then holds m
 `LARP_MESH_PACK` has the values of `LARP_MESH_TRIM`. The pack has the form only for pairs of its list of pipelines that gain by it (`meshes.rs` of the pack builder, whose log
 says how many): for every program that could have one it would be half as large again.
 
+**Values through memory.** Where even that leaves few groups, a pair may stand in the pack once more (form 8, `emit::translate_through_memory`). The mesh program then writes a record for every vertex
+into one buffer of 128 MiB on the card and hands on the position and where the record lies; the pixel program reads the records of its triangle's three corners and weighs them itself. So the
+card has room for as many groups as with a position alone. Why it may matter: on a street in the evening at 3840x2160 (RTX 5080 for laptops) the surfaces of the picture took 5.70 ms for 14,190 groups with 1.64 million
+triangles and 2.98 million pixels, the shadows and the depth 1.04 ms for 23,925 groups with 2.4 million triangles and more pixels: about 400 ns a group against 43. At 2560x1440 the picture's mesh programs
+took hardly less than at 3840x2160 (7.33 and 7.99 ms). The records follow each other through the buffer and begin anew at its end (about three times in such a frame), so a list needs no wait for them. Bound besides are only the two addresses
+(`u247` and `t247` in the space of what is read through addresses); where the signature has no room for them, and for pairs with a program written by hand or one that writes memory, it stays as it was.
+`through.rs` has the buffer, `meshes.rs` of the pack builder makes the form for the pairs with fewer than eight groups. `LARP_MESH_MEMORY=1` turns it on, for NVIDIA's cards alone.
+
 ### A program both ways
 
 Of a compute or pixel program we wrote ourselves the pack has the translation too (form 7), whole and with its own bindings, unless the program traces rays, reads what such a one wrote in a
@@ -726,6 +736,12 @@ material's own least alpha on. While Ray Reconstruction makes the picture a ray 
 (`shaders/replace/mirror_leaves.hlsli`). Two words of ours say so, in the place of two of the engine's that the programs do not read (`mirror_leaves.rs`).
 `LARP_MIRROR_LEAVES=0`: as the title has it.
 
+A tree some 60 m away and more is none of this: the engine has a simplified one in the rays' scene then, twice, as a card for the sun's rays (mask 0x20) and as a
+solid body of 576 triangles without a picture of its own (0x40), and mirrors show that body. (A window at the motel, which the pass for water draws, `w6=1` in
+the list: without 0x40 the whole tree is gone.) And the programs that shade what a ray hits read its pictures at the level
+`7 + log2(2 * way * width)`, whatever a texture's size: for 128 texels a metre and a ray twice as wide as a pixel that is drawn. `set mirror_levels <n>` in a
+scene gives them a ray `2^n` times narrower, to compare. `docs/scenes/window.txt` tries both.
+
 ### Shadows for Ray Reconstruction
 
 While Ray Reconstruction makes the picture, the traces of the sun's and the lamps' shadows run in raw versions (`shaders/replace/raw`, form 3 of the
@@ -829,7 +845,7 @@ as well as at the frames in a second.
   than that of the lights, where it was one frame newer. It moves slowly, and where the picture changes at once there is no end beside the next frame.
 * **Copies for the title's processor.** The last thing in a frame are copies of textures and buffers to where the processor reads them. A list that does nothing
   else, of things the end was not at, runs in front of the end, on the engine's queue: the next frame may write them early on.
-  The card's clock, read in such a list, stands in one of its own.
+  The card's clock, which the title asks behind the last draws of every frame, is read in a list of its own and runs in front of the end as well.
 * **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
 * **The next frame but one.** The engine's thread for the frames waits until the card is done with the one before the last (`+0x2474740`), and then has little more than
   half a frame's time to get the first lists out. If it waited for the end too, they would come too late and the card would run dry. So it goes
@@ -843,19 +859,6 @@ as well as at the frames in a second.
 The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=says`: the log has every reason to wait there is, with the
 list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch. `old=end` in `LARP_PC_TURNS` puts Ray Reconstruction back on
 the engine's queue for as long as the turn lasts; the window keeps the queue it has.
-
-### Shifts
-
-DLSS makes detail out of pictures that are each shifted by another part of a pixel: 32 shifts for twice the size, from the title's number of the picture.
-In some stretches of a run that number goes on by two at a time. The shifts to the side alternate between the left and the right half of a pixel, so all
-of them were in one half then: every second column of the 4K picture had no samples of its own, edges had steps, and fine texture was gone, with Super
-Resolution as with Ray Reconstruction. It came and went within a run and from run to run.
-
-`shifts.rs` reads how far the number went from the shifts that come back with the pictures, and gives each picture the next one, whatever the step is. With
-every `shot` of a scene the log says how many different shifts the last 64 pictures had and by how much the title's number goes on.
-
-To see it in a picture: the mean step in brightness between neighbours, by the column's place modulo 4. Even columns and odd ones differ by a few hundredths
-in a good picture, by a third and more in one with half the shifts.
 
 ### Sharpening
 
@@ -903,7 +906,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 * Every `LARP_PC_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
 * `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
-  left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
+  left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone; `w6=` the engine's word 6 of a dispatch.
 * `LARP_PC_RENDER_LOOK=<hash>+<hash>` with a `shot`: `<shot>-look.txt` says from where in the engine such a program was called (`called from`), and has
   the buffers it read, word by word; `<shot>-tex<n>.bin` is each
   of our textures it named, whole: `HTEX`, then width, height, depth, format, bytes of a row and rows as words, then the rows.
@@ -917,7 +920,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
   instruction.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
   written down.
-* The scene runner's `shot` also asks for a contact sheet (`sheet.rs`): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
+* The scene runner's `shot` also asks for a contact sheet, once its picture is written (`sheet.rs`; it holds the game up for a second or two, and after
+  more than a second DLSS begins anew: a picture of the first frames after that has every second column without samples of its own): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
   180 with its number, and `<shot>-targets.txt` with size, format, least, greatest and mean value and texels that are no numbers. The first
   tile that is wrong names the pass to look at.
 
@@ -976,6 +980,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_RUNS_ON=0` | with it: the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
+| `LARP_MESH_MEMORY=1` | mesh programs hand on their values through the card's memory where the card holds few of their groups ("Values through memory") |
 | `LARP_PC_RENDER_TITLES=1`, `=<hash>+<hash>` | the translations run in the place of the compute and pixel programs we wrote ourselves, all or these ("A program both ways") |
 | `LARP_NATIVE_MESHES=0` | the translations run in the place of the mesh programs written by hand ("Mesh programs written by hand") |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |

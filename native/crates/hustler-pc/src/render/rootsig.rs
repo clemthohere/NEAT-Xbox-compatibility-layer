@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::bindings::{Bindings, EVERY_ENTRY, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
 use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::through;
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -44,11 +45,17 @@ pub struct Signature {
 /// The root signature for `stages` (their binding data, in the order of the pipeline: compute alone, or the first stage and at most one
 /// pixel program). `inputs`: the vertex program reads vertex buffers. An error for programs whose bindings do not fit, with the reason.
 pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, String> {
+    build_for(stages, inputs, false)
+}
+
+/// [`build`]; `records`: for the form of a mesh and a pixel program whose values go through the card's memory ([`super::through`]), which is an address
+/// for each of the two more.
+pub(super) fn build_for(stages: &[(Stage, &Bindings)], inputs: bool, records: bool) -> Result<Signature, String> {
     let mut params = Params::default();
     let mut plans: Vec<StagePlan> = stages.iter().map(|&(stage, b)| empty(stage, b)).collect();
 
     // One kind of parameter after the other, each for all stages: the order is that of the module's notes.
-    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages)) {
+    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages, records)) {
         let count = b.word_count();
         if count > 0 {
             let at = if behind_view { WordsAt::View { param: params.words_view(stage) } } else { WordsAt::Constants { param: params.constants(stage, count) } };
@@ -89,6 +96,13 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         };
         plan.samplers = b.samplers.iter().map(run).collect();
     }
+    let records = match stages {
+        [(Stage::Mesh, _), (pixel, _)] if records => Some([
+            params.view(Stage::Mesh, D3D12_ROOT_PARAMETER_TYPE_UAV, through::REGISTER),
+            params.view(*pixel, D3D12_ROOT_PARAMETER_TYPE_SRV, through::REGISTER),
+        ]),
+        _ => None,
+    };
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 
     let dwords = params.words();
@@ -102,13 +116,14 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
     let named = stages.iter().all(|s| s.1.named);
     let writes_any = stages.iter().any(|s| !s.1.only_reads && s.1.slot_entries.iter().any(|e| e.1 == EVERY_ENTRY));
-    Ok(Signature { bytes, plan: Plan { slot_entries, writes_any, named, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, writes_any, named, system, records, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
-fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
+fn words_in_views(stages: &[(Stage, &Bindings)], records: bool) -> Vec<bool> {
     let mut views = vec![false; stages.len()];
-    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
+    let shared = if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 } + if records { 2 * VIEW_WORDS } else { 0 };
+    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + shared;
     let mut longest: Vec<usize> = (0..stages.len()).collect();
     longest.sort_by_key(|&i| std::cmp::Reverse(stages[i].1.word_count()));
     for i in longest {
@@ -433,6 +448,10 @@ pub(crate) mod tests {
             }
             wanted_samplers.extend((0..b.static_samplers.len() as u32).map(|n| (seen.0, n)));
         }
+        if let Some([mesh, pixel]) = made.plan.records {
+            is(mesh, D3D12_SHADER_VISIBILITY_MESH, "u", u32::from(through::REGISTER), 1, 1);
+            is(pixel, D3D12_SHADER_VISIBILITY_PIXEL, "t", u32::from(through::REGISTER), 1, 1);
+        }
         assert_eq!(made.plan.system.is_some(), stages.iter().any(|s| s.1.system));
         if let Some(param) = made.plan.system {
             is(param, D3D12_SHADER_VISIBILITY_ALL, "t..", 252, 1, 4);
@@ -460,6 +479,31 @@ pub(crate) mod tests {
         assert_eq!(made.plan.stages[1].halves, [(1, 1), (2, 3)]);
         // One table for the view alone, one for the three that share it.
         assert_eq!(made.plan.stages[1].srvs.iter().map(|r| (r.count, r.views.len())).collect::<Vec<_>>(), [(1, 1), (4, 3)]);
+    }
+
+    /// Values that go through the card's memory: an address for each of the two programs, and nothing else changes.
+    #[test]
+    fn a_pair_with_its_values_in_memory_has_two_addresses_more() {
+        let (mesh, pixel) = (Data::of(MESH).with_words(9).read().unwrap(), full().read().unwrap());
+        let stages = [(Stage::Mesh, &mesh), (Stage::Quad, &pixel)];
+        let (usual, made) = (build(&stages, false).unwrap(), build_for(&stages, false, true).unwrap());
+        assert_agrees(&made, &stages);
+        assert_eq!((usual.plan.records, made.plan.dwords), (None, usual.plan.dwords + 4));
+        assert_eq!(made.plan.stages, usual.plan.stages);
+        // Only a mesh program hands on so.
+        let vertex = Data::of(VERTEX).with_words(9).read().unwrap();
+        assert_eq!(build_for(&[(Stage::Vertex, &vertex), (Stage::Pixel, &pixel)], true, true).unwrap().plan.records, None);
+        // The addresses count where the words have no room.
+        let words = |n| (Data::of(MESH).with_words(n).read().unwrap(), Data::of(PIXEL).with_words(30).read().unwrap());
+        let behind = |n, records| {
+            let (mesh, pixel) = words(n);
+            let stages = [(Stage::Mesh, &mesh), (Stage::Pixel, &pixel)];
+            let made = build_for(&stages, false, records).unwrap();
+            assert_agrees(&made, &stages);
+            made.plan.stages.iter().filter(|s| matches!(s.words.as_ref().unwrap().at, WordsAt::View { .. })).count()
+        };
+        // (Words come in fours: 32 of each program fill the signature.)
+        assert_eq!([(32, false), (32, true), (28, true)].map(|(n, records)| behind(n, records)), [0, 1, 0]);
     }
 
     #[test]

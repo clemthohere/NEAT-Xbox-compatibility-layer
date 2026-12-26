@@ -75,7 +75,7 @@ mod met;
 mod micromaps;
 mod micromaps_bake;
 mod micromaps_work;
-mod mirror_leaves;
+pub(crate) mod mirror_leaves;
 pub(crate) mod ngx;
 mod objects;
 mod overlap;
@@ -87,7 +87,6 @@ mod listing;
 mod looks;
 mod screen;
 mod sheet;
-mod shifts;
 pub(crate) mod places;
 mod prepare;
 mod queued;
@@ -115,6 +114,7 @@ pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
 mod tape;
+pub mod through;
 mod tickpace;
 mod tokens;
 mod trial;
@@ -142,6 +142,11 @@ pub fn card() -> Result<(), String> {
 /// Wants pictures of everything this renderer draws into, at the end of the next frame: files whose names begin with `path`.
 pub fn contact_sheet(path: &std::path::Path) {
     sheet::ask(path);
+}
+
+/// Whether a contact sheet that was asked for is not written yet.
+pub(crate) fn contact_sheet_under_way() -> bool {
+    sheet::under_way()
 }
 
 /// What the picture's detail comes from, for the log: the last pictures as DLSS got them, and how fine the textures are read.

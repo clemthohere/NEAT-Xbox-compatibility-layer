@@ -77,6 +77,10 @@ enum Step {
     Set(String, String),
 }
 
+/// What `set` takes besides the player's settings.
+const MIRRORS: &str = "mirror_levels";
+const TIMECYCLE: &str = "timecycle";
+
 /// The keys a scene can press, by name.
 const KEYS: [(&str, u8); 12] = [
     ("up", 0x26),
@@ -275,6 +279,9 @@ trait Pictures: Send {
     fn ask(&mut self, path: &Path);
     /// `None` while the picture is not written; then how it went, once.
     fn answer(&mut self, path: &Path) -> Option<Result<(), String>>;
+    /// Wants the contact sheet that goes with a picture: files whose names begin with `path`.
+    fn sheet(&mut self, path: &Path);
+    fn sheet_under_way(&self) -> bool;
 }
 
 /// What the window shows ([`crate::render::pictures`]).
@@ -289,6 +296,14 @@ impl Pictures for Screen {
     fn answer(&mut self, path: &Path) -> Option<Result<(), String>> {
         crate::render::pictures::there(path)
     }
+
+    fn sheet(&mut self, path: &Path) {
+        crate::render::contact_sheet(path);
+    }
+
+    fn sheet_under_way(&self) -> bool {
+        crate::render::contact_sheet_under_way()
+    }
 }
 
 enum Doing {
@@ -300,6 +315,8 @@ enum Doing {
     /// Until the PC renderer has every pipeline it asked for, for [`STILL_MS`] together (`since_ms`), or that long.
     Ready { until_ms: u128, since_ms: Option<u128> },
     Shot { name: String, path: PathBuf, since_ms: u128 },
+    /// The picture is there, its contact sheet not yet.
+    Sheet { since_ms: u128 },
     Done,
 }
 
@@ -367,6 +384,8 @@ impl Scene {
         if end.is_some() {
             self.hold.release(world);
             crate::engine::weather::keep_for_a_scene(false);
+            // (What was tried out goes with the scene. Without the engine there was nothing.)
+            let _ = crate::engine::timecycle::try_out("off");
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
             self.doing = Doing::Done;
@@ -425,7 +444,13 @@ impl Scene {
                         Step::Camera(from) => self.hold.set_camera(from),
                         Step::Key(vk, times) => (0..times).for_each(|_| crate::system::window::press(vk)),
                         Step::Set(key, value) => {
-                            if let Err(why) = crate::settings::try_out(&key, &value) {
+                            // (No settings of a player's: what a mirror shows and the engine's numbers for light and weather, for tests.)
+                            let tried = match key.as_str() {
+                                MIRRORS => crate::render::mirror_leaves::try_out(&value),
+                                TIMECYCLE => crate::engine::timecycle::try_out(&value),
+                                _ => crate::settings::try_out(&key, &value),
+                            };
+                            if let Err(why) = tried {
                                 return Some(End::Lost(format!("set {key} {value}: {why}")));
                             }
                         }
@@ -471,7 +496,6 @@ impl Scene {
                             let path = self.shots.join(format!("{name}.png"));
                             tracing::info!("scene: shot {name} asked for {}, {}", path.display(), stamp(frame));
                             self.pictures.ask(&path);
-                            crate::render::contact_sheet(&path.with_extension(""));
                             self.doing = Doing::Shot { name, path, since_ms: now };
                         }
                     }
@@ -512,7 +536,10 @@ impl Scene {
                     Some(Ok(())) => {
                         tracing::info!("scene: shot {name} written to {}, {}", path.display(), stamp(frame));
                         tracing::info!("scene: shot {name}: {}", crate::render::detail());
-                        self.doing = Doing::Next;
+                        // (Not before: the sheet holds the frame up for a second or two. After a second DLSS begins anew, and a picture of the first
+                        // frames after that has half the detail.)
+                        self.pictures.sheet(&path.with_extension(""));
+                        self.doing = Doing::Sheet { since_ms: (self.ms)() };
                     }
                     Some(Err(why)) => return Some(End::Lost(format!("shot {name}: {why}"))),
                     None if (self.ms)().saturating_sub(*since_ms) >= SHOT_MOST_MS => {
@@ -520,6 +547,12 @@ impl Scene {
                     }
                     None => return None,
                 },
+                Doing::Sheet { since_ms } => {
+                    if self.pictures.sheet_under_way() && (self.ms)().saturating_sub(*since_ms) < SHOT_MOST_MS {
+                        return None;
+                    }
+                    self.doing = Doing::Next;
+                }
                 Doing::Done => return None,
             }
         }
@@ -644,6 +677,8 @@ mod tests {
         waited: u32,
         pending: Option<PathBuf>,
         asked: Arc<Mutex<Vec<PathBuf>>>,
+        /// Looks until the contact sheet is written.
+        sheet: Cell<u32>,
     }
 
     impl Pictures for Camera {
@@ -664,13 +699,23 @@ mod tests {
             self.pending = None;
             Some(if self.fails { Err("disk full".into()) } else { Ok(()) })
         }
+
+        fn sheet(&mut self, _: &Path) {
+            assert!(self.pending.is_none(), "a sheet holds the frame up before the picture is taken");
+            self.sheet.set(5);
+        }
+
+        fn sheet_under_way(&self) -> bool {
+            self.sheet.set(self.sheet.get().saturating_sub(1));
+            self.sheet.get() != 0
+        }
     }
 
     fn scene(text: &str, take: u32, fails: bool) -> (Scene, Arc<Mutex<Vec<PathBuf>>>) {
         NOW_MS.with(|c| c.set(0));
         TOUCH_MS.with(|c| c.set(None));
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let camera = Camera { take, fails, waited: 0, pending: None, asked: asked.clone() };
+        let camera = Camera { take, fails, waited: 0, pending: None, asked: asked.clone(), sheet: Cell::new(0) };
         (Scene::new(parse(text).unwrap(), Path::new("/shots"), Box::new(camera), now, touched), asked)
     }
 
@@ -990,6 +1035,8 @@ mod tests {
             match parse(&std::fs::read_to_string(&file).unwrap()) {
                 Err(why) => wrong.push(format!("{}: {why}", file.display())),
                 Ok(steps) => wrong.extend(steps.iter().filter_map(|step| match step {
+                    Step::Set(key, value) if key == MIRRORS => crate::render::mirror_leaves::levels(value).err().map(|why| format!("{}: {why}", file.display())),
+                    Step::Set(key, value) if key == TIMECYCLE => (!crate::engine::timecycle::can_be(value)).then(|| format!("{}: {value}", file.display())),
                     Step::Set(key, value) => Some(format!("{}: {}", file.display(), crate::settings::named(key, value).err()?)),
                     _ => None,
                 })),

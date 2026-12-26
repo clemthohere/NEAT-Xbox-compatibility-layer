@@ -1,0 +1,43 @@
+# What a window of the motel shows: how far real trees go in mirrors, and how fine pictures are read there.
+# The place is that of motel-leaves.txt; the window is at 3340,792 of a 3840 x 2160 picture, 500 x 500.
+#
+# The tree there is a simplified one, flat pieces of 20 to 60 pixels (build 8). Which of the title's own settings has the real one in its place?
+#   trees, stand-ins, detail   look at the tree in the window, and at the frame's time in the last 5 s before each shot. All three keep their
+#                              value until the next line that sets them back
+# And the letters on the lorry beside it, 6 to 8 pixels from dark to light where edges take 2:
+#   finer-1, finer-2           sharper letters? And no more noise in the pavement and on walls that are mirrored: a picture read too fine flickers,
+#                              so two shots one second apart for the finer one
+# Keep the cuts, not the pictures.
+empty on
+go motel -5362.524 3485.619 66.743 -
+clock 17:00
+weather sunny
+wait 15
+freeze on
+ready 60
+wait 35
+shot as-is
+set tree_quality ultra
+wait 15
+shot trees
+set tree_quality default
+set imposter_quality ultra
+wait 15
+shot stand-ins
+set imposter_quality default
+set lod_scale 2
+wait 25
+shot detail
+set lod_scale default
+wait 15
+set mirror_levels 1
+wait 5
+shot finer-1
+set mirror_levels 2
+wait 5
+shot finer-2
+wait 1
+shot finer-2-again
+set mirror_levels 0
+wait 5
+shot as-is-again

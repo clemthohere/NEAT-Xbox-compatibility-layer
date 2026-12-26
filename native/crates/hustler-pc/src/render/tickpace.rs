@@ -2,20 +2,23 @@
 //! frame allows) without the driver's guess at how late that is (`docs/PC_RENDER.md`, "Reflex").
 //!
 //! The engine runs a frame on two threads. The update thread's tick reads the pads, updates the game, waits until the render thread has finished
-//! the frame before, and lets it into this one. While the update thread is the faster of the two, a tick that starts at once only stands at that
-//! hand-over, with its input growing old. The driver's sleep ([`super::reflex`]) removes that standing, but it aims at the card: it starts a tick
+//! the frame before, and writes down this one's draws for it. While the update thread is the faster of the two, a tick that starts at once only
+//! stands at that hand-over, with its input growing old. The driver's sleep ([`super::reflex`]) removes that standing, but it aims at the card: it starts a tick
 //! for when the card has finished the frame before, where the engine gives the card its lists all through the render thread's frame. The render
 //! thread then stands without work, and so does the card.
 //!
 //! Three places of the engine's say how a hand-over went ([`super::hooks`]):
 //!
-//! * `sync_render`: the update thread has done its tick and now needs the render thread. From there to the frame heaps' turn it waits for it.
-//! * `await_update`: the render thread has finished its frame. In that function it waits for the update thread.
+//! * `sync_render`: the update thread has done its tick. Its first step lets the render thread into the frame; then it waits until that one has
+//!   finished the frame before, and the frame heaps turn.
+//! * `await_update`: the render thread has finished its frame. In that function it waits to be let into the next.
 //!
-//! What the update thread stands for there is not all: the engine lets it on as soon as the render thread has *begun* the frame before, so a tick
-//! can be over nearly a whole frame before the render thread takes it. What counts is when the tick was over and when the render thread began its
-//! frame. That, less what the render thread stood for the tick, is how much later (or sooner) the tick could have begun with the render thread none
-//! the wiser: it gives a time of the day at which the tick was due.
+//! So the render thread is let in, and takes the frame, before the heaps turn: always where the update thread was first, and now and then where it
+//! was not, by who is quicker by a few microseconds. What it takes is the tick that came to `sync_render` last. (Once it was the one whose heaps had
+//! turned. That was the frame before's then, or none: ticks were let go a frame too late, the render thread stood for the next, that one was let go
+//! at once, and every few frames one took twice as long.) From the end of a tick until the render thread takes it, less what the render thread stood
+//! for it, is how much later (or sooner) the tick could have begun with the render thread none the wiser: it gives a time of the day at which the
+//! tick was due.
 //!
 //! Where the card is the slowest of the three, the render thread's frames pile up before it instead: it runs each on time, and the card begins it a
 //! frame later. The input is then younger if the render thread stands a while too, for as long as the card still has something to run when the next
@@ -181,7 +184,7 @@ struct Sums {
     /// Frames the card is through with, and how long before that their ticks began: the age of their input.
     aged: u32,
     age: i64,
-    /// For [`trace`]: every hand-over (the wait before the tick, what the update thread stood, what the render thread stood); every frame the card
+    /// For [`trace`]: every hand-over (the wait before the tick, how long that lay until the render thread took it, what that one stood); every frame the card
     /// was looked at for (its number, when its tick began, how long that had been over as the render thread began the frame, `left`, `room`, what the
     /// card stood, the forecast and when the render thread began it); every submission the card has run (its frame, when it came and when the card
     /// had run it).
@@ -206,11 +209,10 @@ struct Under {
     forecasts: [Option<i64>; 2],
     /// The tick being run.
     tick: Option<Tick>,
-    /// When the update thread came to the hand-over.
-    ready: Option<Instant>,
-    /// The update thread's half, until the render thread's is known: the tick, when it was over and how long the update thread then stood. (The next
-    /// tick may have begun by the time the render thread takes this one.)
-    half: Option<(Tick, i64, i64)>,
+    /// The tick that is over and when it was, until the render thread takes it. (The next may have begun by then.)
+    over: Option<(Tick, i64)>,
+    /// Since when the update thread stands at the hand-over.
+    stands: Option<Instant>,
 }
 
 /// A frame from its hand-over until the card has begun all of it.
@@ -273,7 +275,7 @@ impl State {
         Self {
             threads: Dues::new(),
             card: Dues::new(),
-            under: Under { forecasts: [None; 2], tick: None, ready: None, half: None },
+            under: Under { forecasts: [None; 2], tick: None, over: None, stands: None },
             epoch: None,
             frames: VecDeque::new(),
             number: 0,
@@ -308,7 +310,7 @@ impl State {
     fn next(&mut self, now: Instant) -> i64 {
         let now = self.at(now);
         // It is the next frame's, if it has one. (The render thread may not have begun the one before yet.)
-        let number = self.number + 1 + u64::from(self.under.half.is_some());
+        let number = self.number + 1 + u64::from(self.under.over.is_some());
         let (threads, card) = (self.threads.next(number), self.card.next(number));
         self.under.forecasts = [threads.0, card.0];
         // (Before enough is known, as in the engine's first frames, a tick begins at once.)
@@ -318,37 +320,37 @@ impl State {
     /// A tick begins at `now`, after `waited`.
     fn tick(&mut self, waited: i64, now: Instant) {
         self.under.tick = Some(Tick { waited, began: self.at(now), forecasts: std::mem::take(&mut self.under.forecasts) });
-        self.under.ready = None;
+        self.under.stands = None;
     }
 
-    /// The update thread needs the render thread now.
+    /// The tick is over: the update thread lets the render thread into the frame, and needs it to be through with the one before.
     fn ready(&mut self, now: Instant) {
-        if self.under.tick.is_some() {
-            self.under.ready = Some(now);
+        if let Some(tick) = self.under.tick.take() {
+            self.under.over = Some((tick, self.at(now)));
+            self.under.stands = Some(now);
         }
     }
 
-    /// The update thread has the render thread (the heaps' flip).
+    /// The update thread has stood for the render thread (the heaps' flip): before or after that one took the tick.
     fn met(&mut self, now: Instant) {
-        if let (Some(tick), Some(ready)) = (self.under.tick.take(), self.under.ready.take()) {
-            self.under.half = Some((tick, self.at(ready), us(now.saturating_duration_since(ready))));
+        if let Some(since) = self.under.stands.take() {
+            self.sums.update_stood += us(now.saturating_duration_since(since));
         }
     }
 
     /// The render thread has stood for `stood` and begins the frame at `now`. The card is looked at for it with `card`.
     fn render_begins(&mut self, stood: i64, card: bool, now: Instant) {
-        let Some((tick, ready, update_stood)) = self.under.half.take() else { return };
+        let Some((tick, over)) = self.under.over.take() else { return };
         let now = self.at(now);
+        let lay = now - over;
         self.sums.frames += 1;
         self.sums.waited += tick.waited;
-        self.sums.update_stood += update_stood;
         self.sums.render_stood += stood;
         self.sums.starved += u32::from(stood > 1_000);
         if trace() {
-            self.sums.each.push([tick.waited, update_stood, stood]);
+            self.sums.each.push([tick.waited, lay, stood]);
         }
         self.number += 1;
-        let lay = now - ready;
         self.threads.know(Known { number: self.number, due: tick.began + lay - stood, stood }, tick.forecasts[0]);
         if !card {
             self.frames.clear();
@@ -568,7 +570,7 @@ pub(super) fn driver_waited(waited: Duration) {
     state().tick(us(waited), Instant::now());
 }
 
-/// `sync_render` begins, on the update thread.
+/// `sync_render` begins, on the update thread. (Before anything in it: the render thread may take the tick at once.)
 pub(super) fn sync_begins() {
     state().ready(Instant::now());
 }
@@ -639,7 +641,7 @@ pub(super) fn line() -> Option<String> {
         );
     }
     if trace() {
-        line += &format!("\nhand-overs, us waited, update stood, render stood: {:?}", sums.each);
+        line += &format!("\nhand-overs, us waited, lay before the render thread took it, render stood: {:?}", sums.each);
         line += &format!("\nframes, us: number, tick, lay before the render thread took it, left, room, card stood, forecast, render began: {:?}", sums.known);
         line += &format!("\nsubmissions, us: frame, sent, run by the card: {:?}", sums.sent);
     }
@@ -677,27 +679,27 @@ mod tests {
         Ends(usize),
         /// The render thread is through with the frame before this one, and with standing for the card since `.1`.
         Free(usize, i64),
-        /// The render thread has what it needs of the frame: the update thread may flip the heaps.
-        Taken(usize),
+        /// The frame heaps turn.
+        Met,
         Ready(usize),
         Begins(usize),
         Next(usize),
     }
 
-    /// The engine's two threads and the card, everything in the order it happens. The render thread takes a frame from the update thread, gives the
-    /// card lists all through it, and ends it when the card is through with the frame before the last. The update thread is let on as soon as the
-    /// render thread has begun the frame before: it can be a whole frame ahead. Returns when the card was through with each frame, and how old its
-    /// input was then.
+    /// The engine's two threads and the card, everything in the order it happens. At the end of a tick the render thread is let into the frame, and
+    /// the update thread needs it to be through with the one before; with that the heaps turn and the update thread writes down the frame's draws,
+    /// from which the render thread gives the card lists all through its frame, and it ends that when the card is through with the frame before the
+    /// last. Returns when the card was through with each frame, and how old its input was then.
     fn engine(frames: usize, e: Engine) -> Vec<(i64, i64)> {
-        const TAKES: i64 = 2_000;
+        const DRAWS: i64 = 1_100;
         let mut s = State::new();
         let start = Instant::now();
         s.at(start);
         let at = |us: i64| start + Duration::from_micros(us as u64);
         let mut events = std::collections::BTreeSet::from([(0, 0, Does::Next(0)), (0, 1, Does::Free(0, 0))]);
         let mut order = 2;
-        let (mut began, mut done, mut number, mut met) = (vec![0; frames], vec![0; frames], vec![0; frames], vec![false; frames]);
-        let (mut ready, mut taken, mut free) = (None, Some(0), None::<(usize, i64)>);
+        let (mut began, mut done, mut number) = (vec![0; frames], vec![0; frames], vec![0; frames]);
+        let (mut ready, mut free) = (None, None);
         let mut card_done = 0i64;
         while let Some((now, _, does)) = events.pop_first() {
             let mut then = |time: i64, does| {
@@ -719,7 +721,7 @@ mod tests {
                     s.ready(at(now));
                     ready = Some(i);
                 }
-                Does::Taken(i) => taken = Some(i + 1),
+                Does::Met => s.met(at(now)),
                 Does::Free(i, since) => {
                     s.card_waited(at(since), at(now));
                     free = Some((i, now));
@@ -745,34 +747,28 @@ mod tests {
                     then(i.checked_sub(1).map_or(0, |before| done[before]), Does::Free(i + 1, now));
                 }
             }
-            if let (Some(i), Some(t)) = (ready, taken)
-                && i == t
+            if let (Some(i), Some((next, since))) = (ready, free)
+                && i == next
             {
-                (ready, taken) = (None, None);
-                s.met(at(now));
-                met[i] = true;
-                if i + 1 < frames {
-                    events.insert((now, order, Does::Next(i + 1)));
-                    order += 1;
+                (ready, free) = (None, None);
+                // A render thread that stood has to wake first: the heaps may have turned by then.
+                let woken = if since < now { noise(i * 3 + 2, 40) } else { 0 };
+                if woken > 20 {
+                    s.met(at(now + 20));
+                } else {
+                    then(now + 20, Does::Met);
                 }
-            }
-            if let Some((i, since)) = free
-                && i < frames
-                && met[i]
-            {
-                free = None;
-                s.render_begins(now - since, e.looked_at, at(now));
+                s.render_begins(now + woken - since, e.looked_at, at(now + woken));
                 number[i] = s.number;
                 let long = e.render + noise(i * 7 + 3, e.render / 10) + e.stall.map_or(0, |(at, long)| if at == i { long } else { 0 });
-                let mut then = |time, does| {
-                    events.insert((time, order, does));
-                    order += 1;
-                };
-                then(now + TAKES, Does::Taken(i));
-                for (n, part) in [5, 50, 80, 99].into_iter().enumerate() {
-                    then(now + long * part / 100, Does::Submits(i, n));
+                let begins = now + DRAWS;
+                if i + 1 < frames {
+                    then(begins, Does::Next(i + 1));
                 }
-                then(now + long, Does::Ends(i));
+                for (n, part) in [5, 50, 80, 99].into_iter().enumerate() {
+                    then(begins + long * part / 100, Does::Submits(i, n));
+                }
+                then(begins + long, Does::Ends(i));
             }
         }
         (0..frames).map(|i| (done[i], done[i] - began[i])).collect()
@@ -785,6 +781,13 @@ mod tests {
         ((frames[these.end - 1].0 - frames[these.start - 1].0) as f64 / n, age as f64 / n)
     }
 
+    /// The time from frame to frame, the middle one and the one that 95 of 100 stay within.
+    fn even(frames: &[(i64, i64)], these: std::ops::Range<usize>) -> (i64, i64) {
+        let mut all: Vec<_> = these.map(|i| frames[i].0 - frames[i - 1].0).collect();
+        all.sort_unstable();
+        (all[all.len() / 2], all[all.len() * 95 / 100])
+    }
+
     /// A title that the card limits, as this one is at 3840x2160.
     const CARD: Engine =
         Engine { tick: 8_000, render: 8_500, card: 27_000, stall: None, more: (0, 0), paced: true, looked_at: true };
@@ -792,13 +795,25 @@ mod tests {
     #[test]
     fn whoever_is_the_slowest_the_input_is_younger_at_nearly_the_same_rate() {
         for (tick, render, card, younger) in
-            [(8_000, 8_500, 27_000, 60_000.0), (11_000, 18_000, 45_000, 80_000.0), (8_000, 24_000, 15_000, 30_000.0), (20_000, 20_000, 20_000, 3_000.0)]
+            [(8_000, 8_500, 27_000, 40_000.0), (11_000, 18_000, 45_000, 70_000.0), (8_000, 24_000, 15_000, 14_000.0), (20_000, 20_000, 20_000, -500.0)]
         {
             let e = Engine { tick, render, card, ..CARD };
             let (free, old) = over(&engine(3_000, Engine { paced: false, ..e }), 1_000..3_000);
             let (paced, new) = over(&engine(3_000, e), 1_000..3_000);
             assert!(paced < free * 1.02, "{tick} {render} {card}: {free} -> {paced}");
             assert!(new < old - younger, "{tick} {render} {card}: {old} -> {new}");
+        }
+    }
+
+    /// Whoever is the slowest, and where two or all three are nearly as slow, which is where a wait that is a little off shows. (With each hand-over
+    /// put down to the tick before it, 95 of 100 frames of the first came within 39.8 ms, not 21.1, and the mean one took 24.5, not 20.7.)
+    #[test]
+    fn frames_come_evenly() {
+        let titles = [(8_700, 11_400, 20_000), (8_700, 11_400, 13_000), (8_700, 9_000, 14_500), (10_000, 11_400, 11_000), (11_000, 10_000, 12_000), (8_000, 24_000, 15_000)];
+        for (tick, render, card) in titles {
+            let e = Engine { tick, render, card, ..CARD };
+            let (free, paced) = (even(&engine(3_000, Engine { paced: false, ..e }), 200..3_000), even(&engine(3_000, e), 200..3_000));
+            assert!(paced.1 < paced.0 * 23 / 20 && paced.0 < free.0 * 103 / 100, "{tick} {render} {card}: {free:?} -> {paced:?}");
         }
     }
 
@@ -853,7 +868,7 @@ mod tests {
         let start = Instant::now();
         s.at(start);
         let hand_over = |s: &mut State, began| {
-            s.under.half = Some((Tick { began, ..Default::default() }, began, 0));
+            s.under.over = Some((Tick { began, ..Default::default() }, began));
             s.render_begins(0, true, start + Duration::from_micros(began as u64));
         };
         hand_over(&mut s, 1_000);
@@ -909,7 +924,7 @@ mod tests {
         s.number = AVERAGED as u64 + 1;
         s.next(now);
         let next = s.under.forecasts[1].unwrap();
-        s.under.half = Some(Default::default());
+        s.under.over = Some(Default::default());
         s.next(now);
         assert_eq!(s.under.forecasts[1], Some(next + 1_000));
     }
@@ -935,6 +950,31 @@ mod tests {
         // The render thread took it 6 ms after it was over, having stood for 20 us.
         let began = s.at(at(5));
         assert_eq!(s.threads.known[0].due, began + 6_000 - 20);
+    }
+
+    /// The render thread is let in before the heaps turn.
+    #[test]
+    fn a_tick_is_the_one_taken_whether_the_heaps_have_turned_or_not() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        for turned_first in [false, true] {
+            let mut s = State::new();
+            s.at(t);
+            for n in 0..3 {
+                let from = n * 30;
+                s.tick(0, at(from));
+                s.ready(at(from + 10));
+                if turned_first {
+                    s.met(at(from + 14));
+                }
+                s.render_begins(0, false, at(from + 14));
+                if !turned_first {
+                    s.met(at(from + 14));
+                }
+            }
+            assert_eq!((s.sums.frames, s.sums.update_stood), (3, 12_000));
+            assert_eq!(s.threads.known.iter().map(|k| (k.number, k.due)).collect::<Vec<_>>(), [(1, 4_000), (2, 34_000), (3, 64_000)]);
+        }
     }
 
     #[test]

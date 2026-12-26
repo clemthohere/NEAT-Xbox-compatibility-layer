@@ -18,6 +18,9 @@
 #   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, f9,
 #                               f10): for the panels over the picture, which alone hear of it while a scene runs
 #   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
+#   set timecycle ADDRESS VALUE one of the engine's numbers for the light, the sky, the weather and its clouds, by its address in build 1.0.2.1, is
+#                               VALUE from now on, or with xVALUE so many times what the engine has (0xAB49F74 0, 0xAB49F74 x0.3);
+#                               `set timecycle off` ends all of them
 #   empty [on|off]              no new pedestrians or traffic. Those who are there stay: put it in front of the first `go`, and the place it goes to
 #                               is empty
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to

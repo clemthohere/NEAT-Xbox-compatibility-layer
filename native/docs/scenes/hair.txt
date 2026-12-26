@@ -1,0 +1,44 @@
+# Hair under a grey sky, in the street of the test route. In the sun it is dark brown with clear strands, under clouds an even grey: whose doing is it?
+#   LARP_PC_RENDER_LOOK=scene  LARP_SCENE_END=quit
+# Once as it is and once with LARP_PC_RENDER_TITLES=1 (all of the title's own programs, none written by hand).
+#
+#   sun, clouds        what the sky alone does
+#   clouds-no-rr       is it Ray Reconstruction that takes the strands away
+#   clouds-paths       every strand lit by real rays: what it should look like
+#   rain, rain-as-was  the wet surfaces, and without our rain
+empty on
+go street -652.87 -182.82 2.39 0
+clock 12:00
+weather sunny
+wait 15
+camera -652.87 -184.2 4.1 -4 0
+wait 4
+freeze on
+ready 60
+wait 10
+shot sun
+freeze off
+weather overcast
+wait 45
+freeze on
+wait 10
+shot clouds
+set ray_reconstruction off
+wait 8
+shot clouds-no-rr
+set ray_reconstruction on
+set path_tracing normal
+wait 40
+ready 60
+wait 10
+shot clouds-paths
+set path_tracing off
+freeze off
+weather rain
+wait 60
+freeze on
+wait 10
+shot rain
+set rain_fix off
+wait 15
+shot rain-as-was

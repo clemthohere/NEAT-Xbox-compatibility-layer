@@ -41,7 +41,7 @@ fn window_protected(compute: Option<u64>, pixel: Option<u64>) -> bool {
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
-    of: Pipeline,
+    pub(super) of: Pipeline,
     /// The engine's words for it.
     words: Arc<[u8]>,
     /// As drawn as a rule, and the form that leaves out pixels of each four ([`super::engine::quad_pixels`]).
@@ -278,7 +278,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good, {} whole meanwhile; waited {} ms, and {} were made with one that was missed; {} root signatures; {}; {} drawn with so far, in all runs; {}; {}",
+             {} draws left out until theirs is there, {} for good, {} whole meanwhile; waited {} ms, and {} were made with one that was missed; {} root signatures; {}; {} drawn with so far, in all runs; {}; {}, {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -300,6 +300,7 @@ impl Programs {
             self.drawn.as_ref().map_or(0, Drawn::len),
             self.raw.line(),
             super::meshtrim::line(),
+            super::through::line(),
         )
     }
 }

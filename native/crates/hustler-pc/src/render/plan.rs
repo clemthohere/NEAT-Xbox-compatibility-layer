@@ -153,6 +153,8 @@ pub struct Plan {
     pub named: bool,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
+    /// The two parameters of the memory the values between the programs go through, the mesh program's and the pixel program's ([`super::through`]).
+    pub records: Option<[u32; 2]>,
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,

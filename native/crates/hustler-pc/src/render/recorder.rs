@@ -694,6 +694,8 @@ pub(crate) struct Recorder {
     frame: u64,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
     beside: Map<(u64, u32), (u64, u64)>,
+    /// The last of [`Self::narrower`] in this list: whose they are, with which width, and where.
+    narrow: Option<(u64, u32, u64)>,
     /// Queries that have begun in this list.
     asking: Vec<Asking>,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
@@ -808,6 +810,7 @@ impl Recorder {
             went: 0,
             frame: 0,
             beside: Map::default(),
+            narrow: None,
             asking: Vec::new(),
             piece: (0, PIECE),
             ring: (0, BLOCK),
@@ -889,26 +892,17 @@ impl Recorder {
     /// into it.
     pub(crate) unsafe fn begin(&mut self) -> bool {
         let r = self.shared();
-        let list = self.block + block::LIST;
-        let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
-        // SAFETY: the caller's; the engine's own functions for a block of a context of its.
-        unsafe {
-            let token = get::<usize>(list);
-            if self.open.is_some() {
-                if token == self.token {
-                    return true;
-                }
-                // (The engine closed its list without telling us: a way out we do not know.)
-                r.why("a list of the engine's went before ours was ended");
-                self.end();
+        if self.open.is_some() {
+            // SAFETY: the caller's.
+            if unsafe { get::<usize>(self.block + block::LIST) } == self.token {
+                return true;
             }
-            if get::<usize>(list) == 0 {
-                take(self.block);
-            }
-            self.token = get::<usize>(list);
+            // (The engine closed its list without telling us: a way out we do not know.)
+            r.why("a list of the engine's went before ours was ended");
+            self.end();
         }
-        if self.token == 0 {
-            r.why("no list of the engine's to run ours in front of");
+        // SAFETY: the caller's.
+        if !unsafe { self.finds_its_list() } {
             return false;
         }
         match r.lists.open(self.compute_queue) {
@@ -943,6 +937,7 @@ impl Recorder {
         self.targets_of = None;
         self.runs.clear();
         self.beside.clear();
+        self.narrow = None;
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
         // view was then.)
         let frame = r.ends.all();
@@ -956,6 +951,27 @@ impl Recorder {
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter(!self.compute_queue && lean());
         true
+    }
+
+    /// The engine's list that what comes runs in front of; the engine begins one if it has none. `false`: there is none to be had.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn finds_its_list(&mut self) -> bool {
+        let r = self.shared();
+        let list = self.block + block::LIST;
+        let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
+        // SAFETY: the caller's; the engine's own functions for a block of a context of its.
+        unsafe {
+            if get::<usize>(list) == 0 {
+                take(self.block);
+            }
+            self.token = get::<usize>(list);
+        }
+        if self.token == 0 {
+            r.why("no list of the engine's to run ours in front of");
+        }
+        self.token != 0
     }
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for. Every texture is at home behind it.
@@ -1097,8 +1113,36 @@ impl Recorder {
     /// See [`Self::begin`].
     pub(super) unsafe fn alone(&mut self, reads: &[u32], writes: &[u32], copied: Vec<Arc<overlap::Twin>>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
+        let mut touch = Box::<Touch>::default();
+        reads.iter().for_each(|&t| touch.reads(t, By::View(overlap::RAYS)));
+        touch.writes.extend(writes);
+        touch.copied = copied;
+        // SAFETY: the caller's.
+        unsafe { self.by_itself(true, touch, f, |lists, open, token| lists.send_alone(open, token)) }
+    }
+
+    /// The card writes what its clock says to `to` in the title's memory, in a list that does nothing else. While the end of a frame runs beside the next
+    /// one that list may run in front of it ([`overlap::End::leaves_alone`]). In a list of the end the engine's thread for the frames would wait for the
+    /// whole end ([`overlap::End::is_apart`]), and the title asks the clock at the end of every frame. `false`: there is no list to be had.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn time_by_itself(&mut self, to: u64, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        self.end();
+        let mut touch = Box::new(Touch { asks: true, ..Default::default() });
+        touch.bytes(self.r.space.va(to), 8, true);
+        // SAFETY: the caller's.
+        unsafe { self.finds_its_list() && self.by_itself(false, touch, f, |lists, open, token| lists.send(open, token)) }
+    }
+
+    /// `f` records into a list of our own that touches what `touch` says, and `send` gives it away. No other list is open. `false`: there is none to be
+    /// had, and nothing was recorded.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn by_itself(&mut self, compute: bool, touch: Box<Touch>, f: impl FnOnce(&ID3D12GraphicsCommandList7), send: impl FnOnce(&dyn Lists, Open, usize)) -> bool {
         let r = self.shared();
-        let mut open = match r.lists.open(true) {
+        let mut open = match r.lists.open(compute) {
             Ok(open) => open,
             Err(why) => {
                 r.why(&why);
@@ -1106,10 +1150,6 @@ impl Recorder {
             }
         };
         open.name = listing::number();
-        let mut touch = Box::<Touch>::default();
-        reads.iter().for_each(|&t| touch.reads(t, By::View(overlap::RAYS)));
-        touch.writes.extend(writes);
-        touch.copied = copied;
         open.touch = Some(touch);
         let api = open.list.clone();
         let list = List::from(&api);
@@ -1127,7 +1167,7 @@ impl Recorder {
             return true;
         }
         crash::sent(&mut open);
-        r.lists.send_alone(open, self.token);
+        send(&*r.lists, open, self.token);
         true
     }
 
@@ -1485,6 +1525,9 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            if super::mirror_leaves::finer() && super::mirror_leaves::traces(hash) {
+                self.widths(pipe, &made.plan);
+            }
             if super::rrhit::notes(hash)
                 && super::dlss::watching()
                 && let Some(roots) = pipe.roots(self.ctx)
@@ -1681,13 +1724,13 @@ impl Recorder {
         self.open.as_ref().and_then(|o| o.touch.as_deref()).is_some_and(|t| t.is_all(asks))
     }
 
-    /// While the end of a frame runs beside the next one copies and the card's clock (`asks`) do not come into one list, and one of copies goes on from
-    /// no other: [`overlap::Touch::is_all`].
+    /// [`Self::begin`] for copies. While the end of a frame runs beside the next one they do not come into a list with the card's answers, nor into one that
+    /// goes on from another: [`overlap::Touch::is_all`].
     ///
     /// # Safety
     /// See [`Self::begin`].
-    pub(super) unsafe fn begin_apart(&mut self, asks: bool) -> bool {
-        if overlap::live() && (self.is_all(!asks) || !asks && self.open.is_none() && self.tracker.carried()) {
+    pub(super) unsafe fn begin_apart(&mut self) -> bool {
+        if overlap::live() && (self.is_all(true) || self.open.is_none() && self.tracker.carried()) {
             self.end();
         }
         // SAFETY: the caller's.
@@ -1736,9 +1779,10 @@ impl Recorder {
                     what.push_str(&format!(" QUAD {quad:x}"));
                 }
                 let n = usize::from(pipe != Pipe::Graphics);
-                let (_, _, shader, unordered) = pipe.values();
+                let (_, constants, shader, unordered) = pipe.values();
                 let plan = made.plan.clone();
                 let looked = self.program.as_ref().is_some_and(|(_, p)| listing::wanted(&p.names()));
+                let mirrors = self.program.as_ref().and_then(|(_, p)| p.of.compute).is_some_and(super::mirror_leaves::traces);
                 let mut bytes = String::new();
                 if looked {
                     for stage in &plan.stages {
@@ -1785,6 +1829,22 @@ impl Recorder {
                     for s in &stage.structures {
                         let at = roots.table_at(s.slot).and_then(|i| self.structure_named(n, i, s.entry)).unwrap_or(0);
                         what.push_str(&format!(" S{}.{}={at:#x}", s.slot, s.entry));
+                    }
+                    // (The engine's own words for this dispatch, by the numbers the program knows them by.)
+                    if let Some(w) = stage.words.as_ref().filter(|_| n == 1) {
+                        for &(i, from) in &w.from {
+                            if let Source::Constant { dword, .. } = from {
+                                let word: u32 = ctx!(self, constants + 4 * dword as usize);
+                                what.push_str(&format!(" w{i}={word:x}"));
+                            }
+                            if let (4, Source::Table { slot, .. }, true) = (i, from, mirrors) {
+                                let (entry, places) = super::mirror_leaves::CONSTANTS;
+                                let mut look = Look { recorder: self, roots };
+                                let read: Vec<_> = places.iter().map(|&at| super::rrhit::Given::constants(&mut look, slot, entry, at).map(|w| w[0])).collect();
+                                let said = |i: usize| read[i].map_or(0, f32::to_bits);
+                                what.push_str(&format!(" MIRRORS width by way {:?} leaves {:x} most {:x}", &read[..3], said(3), said(4)));
+                            }
+                        }
                     }
                 }
                 // (What a program takes by its number alone, which hand-written ones do: whether it reads or writes there only it knows.)
@@ -2155,6 +2215,11 @@ impl Recorder {
             let value = self.r.views.card(SYSTEM).ptr;
             self.set(list, n, param, Kind::Views, value);
         }
+        if let Some([mesh, pixel]) = plan.records {
+            let records = super::through::address();
+            self.set(list, n, mesh, Kind::Unordered, records);
+            self.set(list, n, pixel, Kind::Shader, records);
+        }
         for stage in &plan.stages {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, roots, plan, stage, quad) };
@@ -2401,6 +2466,60 @@ impl Recorder {
         Some(found)
     }
 
+    /// How wide the rays get that the program of this dispatch traces for mirrors ([`super::mirror_leaves`]).
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`].
+    unsafe fn widths(&mut self, pipe: Pipe, plan: &Plan) {
+        let by = plan.stages.iter().filter_map(|s| s.words.as_ref()).flat_map(|w| &w.from).find_map(|&(i, from)| match from {
+            Source::Table { slot, .. } if i == 4 => Some(slot),
+            _ => None,
+        });
+        // SAFETY: the caller's.
+        let (Some(slot), Some(roots)) = (by, unsafe { pipe.roots(self.ctx) }) else { return };
+        let (entry, places) = super::mirror_leaves::CONSTANTS;
+        let mut look = Look { recorder: self, roots };
+        super::mirror_leaves::as_wide_as([0, 1, 2].map(|i| super::rrhit::Given::constants(&mut look, slot, entry, places[i]).map_or(0.0, |w| w[0])));
+    }
+
+    /// An entry's constants once more with a narrower ray, if they are those that say how wide the rays for mirrors get: their address on the card.
+    ///
+    /// # Safety
+    /// As [`Self::stage`], for a dispatch.
+    unsafe fn narrower(&mut self, i: usize, entry: u32) -> Option<u64> {
+        use super::mirror_leaves::WIDTH_AT;
+        // SAFETY: the caller's: a record the engine wrote, and bytes the card would read; the room is as long as they are.
+        unsafe {
+            let record = self.cell(1, i, entry).record;
+            if record == 0 {
+                return None;
+            }
+            let (address, size) = Views::constants_at(record)?;
+            let (address, size) = (self.r.space.title_address(address), size.min(65536));
+            let mut width = 0f32;
+            if (size as usize) < WIDTH_AT + 4 || !self.r.space.read(address + WIDTH_AT as u64, (&raw mut width).cast(), 4) {
+                return None;
+            }
+            let ours = super::mirror_leaves::narrower(width)?;
+            // (Hundreds of programs in a row have the same.)
+            if let Some((for_address, for_width, va)) = self.narrow
+                && (for_address, for_width) == (address, ours.to_bits())
+            {
+                return Some(va);
+            }
+            let (at, to) = self.room(u64::from(size), 256);
+            if !self.r.space.read(address, to.cast(), u64::from(size)) {
+                return None;
+            }
+            to.byte_add(WIDTH_AT).write(ours.to_bits());
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("mirrors: entry {entry} of a program's table {i} says how wide the rays get: {width}, and {ours} from us"));
+            let va = self.r.views.tables.va + at;
+            self.narrow = Some((address, ours.to_bits(), va));
+            Some(va)
+        }
+    }
+
     /// `count` slots of the ring in a row.
     fn ring_slots(&mut self, count: u32) -> u32 {
         debug_assert!(count <= BLOCK);
@@ -2635,6 +2754,8 @@ impl Recorder {
                     },
                     None => 0,
                 };
+                // (A test: the pictures on what mirrors show, finer than the title has them.)
+                let va = if n == 1 && super::mirror_leaves::finer() { roots.table_at(v.slot).and_then(|i| self.narrower(i, v.entry)).unwrap_or(va) } else { va };
                 if va == 0 {
                     let c = roots.table_at(v.slot).map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
                     let says = c.and_then(|c| Views::constants_at(c.record));
