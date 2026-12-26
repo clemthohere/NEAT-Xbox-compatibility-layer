@@ -40,6 +40,8 @@ const RAW_SHIFTS: u32 = FROM_US + 0x10b;
 const WINDOW_NIGHT: u32 = FROM_US + 0x113;
 /// The bit of the flags that says [`Bindings::named`].
 const NAMED: u32 = 4;
+/// The bit of the flags that says [`Bindings::only_reads`].
+const ONLY_READS: u32 = 8;
 /// Stands for "every entry of the table" where the data names an entry whose word is taken as a place in the view heap.
 pub(super) const EVERY_ENTRY: u32 = u32::MAX;
 
@@ -123,6 +125,8 @@ pub struct Bindings {
     /// Every view it reads is one of its tables' or a root view. Else it takes views at numbers of the heap it finds in memory, or the pack
     /// does not say, and nothing bound for it tells what it touches.
     pub named: bool,
+    /// Written by hand, and it writes nowhere: of the views in its tables, which it does not name, it can only read.
+    pub only_reads: bool,
 }
 
 impl Bindings {
@@ -174,7 +178,7 @@ impl Bindings {
             return Err(format!("{} bytes behind the binding data", r.0.len()));
         }
         // Bit 1: it decodes the engine's own records itself, which nothing of ours lays out for it.
-        if flags & !(1 | NAMED) != 0 {
+        if flags & !(1 | NAMED | ONLY_READS) != 0 {
             return Err(format!("flags {flags:#x}"));
         }
 
@@ -250,7 +254,7 @@ impl Bindings {
             // the table a word of its own; ported from LarpSandwich_Native's reader.)
             Ok((byte(slot, "a table")?, entry))
         }))?;
-        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries, named: flags & NAMED != 0 })
+        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries, named: flags & NAMED != 0, only_reads: flags & ONLY_READS != 0 })
     }
 }
 
@@ -499,6 +503,7 @@ pub(crate) mod tests {
         assert_eq!(b.slot_entries, [(2, 1), (2, 4)]);
         assert!(!b.named);
         assert!(Data { flags: 1 | NAMED, ..full() }.read().unwrap().named);
+        assert!(!b.only_reads && Data { flags: 1 | ONLY_READS, ..full() }.read().unwrap().only_reads);
     }
 
     #[test]

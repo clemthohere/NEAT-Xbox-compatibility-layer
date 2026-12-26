@@ -238,6 +238,7 @@ impl Reads<'_> {
             halves: Vec::new(),
             slot_entries: self.numbers.to_vec(),
             named: false,
+            only_reads: false,
         }
     }
 }

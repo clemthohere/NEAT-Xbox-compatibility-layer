@@ -66,6 +66,7 @@ static QUAD_MASK_BINDINGS: LazyLock<Bindings> = LazyLock::new(|| Bindings {
     halves: Vec::new(),
     slot_entries: Vec::new(),
     named: true,
+    only_reads: false,
 });
 
 /// How a pipeline draws a list of rectangles (three corners each, the fourth follows from them).
@@ -275,7 +276,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), named: false, system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), writes_any: false, named: false, system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }

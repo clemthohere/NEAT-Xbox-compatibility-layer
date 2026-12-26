@@ -147,6 +147,8 @@ pub struct Plan {
     /// binding data, all stages together, sorted, each once): the recorder gives these a descriptor and never the short form that names
     /// bytes of the constants' ring.
     pub slot_entries: Vec<(u8, u32)>,
+    /// A stage may write to any view of the tables it is given whole: it names none, and it writes ([`super::bindings::Bindings::only_reads`]).
+    pub writes_any: bool,
     /// All stages read only views of their tables and root views ([`super::bindings::Bindings::named`]).
     pub named: bool,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
