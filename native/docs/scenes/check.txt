@@ -1,0 +1,85 @@
+# All pictures of a new version in one start of the title, in some four minutes: a window that mirrors trees, the street of the test route at night, by
+# day and in rain, with and without path traced light. The other scenes here answer one question each: run one only for a change to its subject.
+#   LARP_PC_RENDER_LOOK=scene  LARP_SCENE_END=quit
+#
+# Its waits are as short as they can be, because three things need not be waited for:
+#   path tracing's programs    take half a minute the first time. It is on for a moment here, so they are made during the first pictures
+#   wet ground                 takes minutes of rain: "set wet" has it at once. It dries slowly, so all that is dry comes first, then the least rain
+#   the exposure               is at rest 10 to 15 seconds after the light has changed, with the world running. It rests while the world stands still
+#
+#   motel-window               the window at 3340,792 of a 3840 x 2160 picture, 500 x 500: the trees in it are real ones
+#   night, night-paths         the lamps, and the room behind the glass door: with path tracing it is as light as without. (The world stands still
+#                              between the two, as between all with and without "-paths".)
+#   day, day-paths             the player and the street in the sun
+#   day-quality                as "day" at the upscaler's Quality: finer, and the log says "the engine draws at 0.6666667 of each side"
+#   drizzle, rain, hurricane   a closed sky with clouds that can be told apart, no white opening; wet ground, puddles; drops, larger from one to the next
+#   rain-night, -paths         the lamps in wet ground and puddles, and the room once more
+empty on
+go motel -5362.524 3485.619 66.743 -
+set path_tracing normal
+wait 2
+set path_tracing off
+clock 17:00
+weather sunny
+wait 10
+freeze on
+ready 60
+wait 4
+shot motel-window
+freeze off
+go street -652.87 -182.82 2.39 0
+clock 20:30
+camera -652.87 -185.7 3.9 -6 0
+wait 15
+freeze on
+ready 60
+wait 4
+shot night
+set path_tracing normal
+ready 60
+wait 6
+shot night-paths
+set path_tracing off
+freeze off
+clock 12:00
+wait 12
+freeze on
+ready 60
+wait 4
+shot day
+set path_tracing normal
+ready 60
+wait 6
+shot day-paths
+set path_tracing off
+set upscaler_mode quality
+ready 60
+wait 5
+shot day-quality
+set upscaler_mode performance   # the player's own mode here
+freeze off
+weather drizzle
+set wet 0.15
+wait 15
+ready 60
+shot drizzle
+weather rain
+set wet 1
+wait 15
+ready 60
+shot rain
+weather hurricane
+wait 15
+ready 60
+shot hurricane
+weather rain
+clock 20:30
+wait 15
+freeze on
+ready 60
+wait 4
+shot rain-night
+set path_tracing normal
+ready 60
+wait 6
+shot rain-night-paths

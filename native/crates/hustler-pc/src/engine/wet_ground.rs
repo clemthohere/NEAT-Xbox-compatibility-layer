@@ -41,6 +41,20 @@ pub(super) fn share(of: [f32; 2]) {
     }
 }
 
+/// How wet a scene wants the world to be from the next frame on (the bits of a float), and that it wants nothing.
+static ASKED: AtomicU32 = AtomicU32::new(NOTHING);
+const NOTHING: u32 = u32::MAX;
+
+/// A scene's `set wet`, from 0 (dry) to 1: the ground and its puddles at once, where rain takes minutes. The engine counts on from there.
+pub(crate) fn try_out(value: &str) -> Result<(), String> {
+    ASKED.store(wet(value).ok_or("it is 0 to 1")?.to_bits(), Relaxed);
+    Ok(())
+}
+
+pub(crate) fn wet(value: &str) -> Option<f32> {
+    value.trim().parse().ok().filter(|wet| (0.0..=1.0).contains(wet))
+}
+
 /// The least for a frame: the timecycle's own, or our share of how wet the world is if that is more, but never above the timecycle's most.
 fn least(own: f32, most: f32, share: f32, world: f32) -> f32 {
     if world > 0.0 { own.max((share * (world * SOONER).min(1.0)).min(most)) } else { own }
@@ -51,6 +65,14 @@ fn least(own: f32, most: f32, share: f32, world: f32) -> f32 {
 /// # Safety
 /// The program is mapped at `base`, and the timecycle's numbers belong to the calling thread.
 pub(super) unsafe fn raise(base: usize) {
+    if ASKED.load(Relaxed) != NOTHING {
+        let wet = f32::from_bits(ASKED.swap(NOTHING, Relaxed));
+        for world in WORLD {
+            // SAFETY: by contract.
+            unsafe { ((base + world) as *mut f32).write_volatile(wet) };
+        }
+        tracing::info!(wet, "the engine: the wet ground: a scene has it so");
+    }
     let mut leasts = [0.0; 2];
     for (((share, world), at), least_now) in SHARES.iter().zip(WORLD).zip(LEAST).zip(&mut leasts) {
         let ours = f32::from_bits(share.load(Relaxed));
@@ -208,6 +230,17 @@ mod tests {
         unsafe { raise(base) };
         assert_eq!(LEAST.map(|rva| numbers[at(rva)]), [0.0, 0.25]);
         assert_eq!(SHARES.each_ref().map(|s| f32::from_bits(s.load(Relaxed))), [0.0, 0.5]);
+        // A scene has the world wet, once: the engine counts on from there.
+        for wrong in ["", "wet", "-0.1", "1.1", "nan"] {
+            assert!(try_out(wrong).is_err(), "{wrong}");
+        }
+        try_out("1").unwrap();
+        for next in [0.75, 0.5] {
+            // SAFETY: as above.
+            unsafe { raise(base) };
+            assert_eq!(WORLD.map(|rva| numbers[at(rva)]), if next == 0.75 { [1.0; 2] } else { [0.75; 2] });
+            WORLD.iter().for_each(|&rva| numbers[at(rva)] = next);
+        }
     }
 
     #[test]
