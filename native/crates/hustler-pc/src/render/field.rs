@@ -5,11 +5,17 @@
 //! goes again some seconds after the last piece did. So the span can be as long as anybody ever wants, and a program that reads past a piece
 //! reads nothing or something else of the same buffer, but never an address that is nobody's. Pieces are dealt out from the front, where
 //! there is memory already if they fit, so what is used stays together and the blocks behind it run empty.
+//!
+//! The engine has one kind of address for its own memory and for structures, and we tell by the number which it is. But the card deals out its
+//! addresses and Windows the program's, and neither knows of the other: once the pool of what is streamed lay where the structures did, and the
+//! structures of the game's files in it were taken for ours that are there already, so rays went through buildings. So the numbers of the
+//! structures' field are taken from the program as well ([`Numbers`]).
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
 use windows::core::w;
 
 use super::card;
@@ -28,6 +34,30 @@ pub(super) const FRAMES: u64 = 6;
 /// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]). (Whoever drives through a town comes for it
 /// again at once.)
 const KEPT: u64 = 300;
+/// Addresses of a program's lie below this.
+const PROGRAMS: u64 = 1 << 47;
+/// So often the card is asked for other addresses until the program has none of them.
+const TRIES: usize = 32;
+
+/// Addresses of the program's that nobody else is given as long as it lives. (Nothing lies there: they are kept for being the card's elsewhere.)
+struct Numbers(u64);
+
+impl Numbers {
+    /// `None`: somebody has some of them.
+    fn take(from: u64, bytes: u64) -> Option<Numbers> {
+        // SAFETY: a plain reservation, which takes nothing that is anybody's.
+        let at = unsafe { VirtualAlloc(Some(from as *const _), bytes as usize, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        // (One that begins in the middle of 64 KiB is moved to their beginning. The card's do not.)
+        (at != 0).then_some(Numbers(at)).filter(|_| at == from)
+    }
+}
+
+impl Drop for Numbers {
+    fn drop(&mut self) {
+        // SAFETY: our own reservation, with nothing committed in it.
+        let _ = unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+    }
+}
 
 /// See the module. Places are counted from its beginning.
 pub(super) struct Field {
@@ -36,6 +66,7 @@ pub(super) struct Field {
     resource: ID3D12Resource,
     pub(super) va: u64,
     books: Mutex<Books>,
+    _numbers: Option<Numbers>,
 }
 
 #[derive(Default)]
@@ -117,15 +148,40 @@ impl Books {
 
 impl Field {
     /// `span` bytes of addresses, of which the last tile is never dealt out. `structures`: rays are traced through what lies in it. Memory is
-    /// put behind it through `mapper`, for which queues that run lists wait.
+    /// put behind it through `mapper`, for which queues that run lists wait. (With `structures` no address of the program's is one of them, too.)
     pub(super) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>, span: u64, structures: bool) -> Result<Field, String> {
         let desc = buffer_desc(span, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let state = if structures { D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE } else { D3D12_RESOURCE_STATE_COMMON };
-        let mut resource: Option<ID3D12Resource> = None;
-        // SAFETY: plain creations and a query.
+        let made = || {
+            let mut resource: Option<ID3D12Resource> = None;
+            // SAFETY: a plain creation and a query.
+            unsafe {
+                device.CreateReservedResource(&desc, state, None, &mut resource).map_err(err("a field's addresses"))?;
+                let resource = resource.ok_or("no addresses for a field")?;
+                Ok::<_, String>((resource.GetGPUVirtualAddress(), resource))
+            }
+        };
+        let (mut va, mut resource) = made()?;
+        let mut numbers = None;
+        if structures {
+            // (Those that are the program's stay taken until there are others: the card would give the same again.)
+            let mut others = Vec::new();
+            while va < PROGRAMS && others.len() < TRIES {
+                numbers = Numbers::take(va, span);
+                if numbers.is_some() {
+                    break;
+                }
+                let next = made()?;
+                others.push(std::mem::replace(&mut resource, next.1));
+                va = next.0;
+            }
+            if va < PROGRAMS && numbers.is_none() {
+                tracing::warn!("PC renderer: the program has addresses that are the structures' as well, from {va:#x} on: some may be missing for rays");
+            }
+            tracing::info!("PC renderer: structures for rays lie from {va:#x} on, of {} places the card had", others.len() + 1);
+        }
+        // SAFETY: a name.
         unsafe {
-            device.CreateReservedResource(&desc, state, None, &mut resource).map_err(err("a field's addresses"))?;
-            let resource = resource.ok_or("no addresses for a field")?;
             // (For whoever looks at a capture.)
             let _ = resource.SetName(if structures { w!("structures for rays") } else { w!("beside the structures") });
             let books = Books {
@@ -137,7 +193,7 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
-            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
+            Ok(Field { device: device.clone(), mapper: mapper.clone(), va, resource, books: Mutex::new(books), _numbers: numbers })
         }
     }
 
@@ -306,6 +362,24 @@ mod tests {
         f.back(rest + (20 << 20), 4096).unwrap();
         gpu.write_buffer(f.resource(), rest + (20 << 20), &[7; 16]);
         assert_eq!(gpu.read_buffer(f.resource(), rest + (20 << 20), 16), [7; 16]);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn no_address_of_structures_is_the_programs_too() {
+        let Some(gpu) = Gpu::get() else { return };
+        let field = || Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, true).expect("a field");
+        let first = field();
+        let va = first.va;
+        assert!(va < PROGRAMS, "the card's addresses are numbers a program can have");
+        assert!(Numbers::take(va, TILE).is_none() && Numbers::take(va + (64 << 20) - TILE, TILE).is_none());
+        drop(first);
+        // Somebody in the program has the last of them: whatever the card gives, it is not these.
+        let theirs = Numbers::take(va + (64 << 20) - TILE, TILE).expect("free again");
+        let second = field();
+        assert!(second.va + (64 << 20) <= theirs.0 || second.va >= theirs.0 + TILE, "{:#x} with {:#x} in it", second.va, theirs.0);
+        assert!(Numbers::take(second.va, TILE).is_none());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
     }
