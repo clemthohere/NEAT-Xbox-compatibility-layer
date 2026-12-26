@@ -107,8 +107,8 @@ pub(crate) enum Said {
     First { object: usize, range: [u16; 3], written: bool },
     /// A barrier: the layouts before and after, the texture, the part.
     Texture { layouts: [u32; 2], object: usize, sub: [u32; 6] },
-    /// Buffers, or all memory: what was written must be seen.
-    Memory,
+    /// A buffer, or all memory: what was written must be seen. The stages before and after, the uses before and after, and the buffer (0: all memory).
+    Memory { uses: [u32; 4], object: usize },
 }
 
 /// What the engine says outside a draw or dispatch of ours, from inside functions of its own that a recorder calls or that call one: it is
@@ -142,7 +142,11 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
             if kind != 1 {
-                said.push(Said::Memory);
+                let (step, buffer) = if kind == 0 { (16, false) } else { (40, true) };
+                said.extend((0..(count as usize).max(1)).map(|i| {
+                    let record = records + step * i;
+                    if count == 0 { Said::Memory { uses: [0; 4], object: 0 } } else { Said::Memory { uses: get(record), object: if buffer { get(record + 16) } else { 0 } } }
+                }));
                 continue;
             }
             said.extend((0..count as usize).map(|i| {
@@ -1054,7 +1058,12 @@ impl Recorder {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
                 Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
-                Said::Memory => self.tracker.memory(),
+                Said::Memory { uses, object } => {
+                    if listing::on() {
+                        self.tracker.told.push_str(&format!(" ASKS[{uses:x?} {}]", if object == 0 { "all".to_owned() } else { format!("{:x?}", resources::what(object)) }));
+                    }
+                    self.tracker.memory();
+                }
             }
         }
     }
@@ -1063,6 +1072,9 @@ impl Recorder {
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
+        if listing::on() {
+            self.tracker.told.push_str(&format!(" ASKS[{before}>{after} {}]", self.r.texture(object, after == WRITTEN).map_or_else(|| "?".to_owned(), |t| format!("tex{}", t.id))));
+        }
         // What a copy or shaders wrote, without a change of our layout to wait for it.
         if matches!(before, WRITTEN | 8 | 10) {
             self.tracker.memory();

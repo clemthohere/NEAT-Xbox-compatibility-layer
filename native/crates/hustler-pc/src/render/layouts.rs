@@ -9,9 +9,10 @@
 //!   what the engine said of it. So the engine's own barriers for its targets are not needed, and neither is its book-keeping of them.
 //!
 //! What a barrier waits for is everything in front of it: the engine's own lists do that too where it counts (its caches are flushed whole),
-//! and it is right for every case. It costs this card 1 us, and no less with fewer stages. What does count is that a texture's barrier says
-//! exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both sides took 2.6 us instead of a half
-//! (measured in `barriers_cost.rs`), and there are some hundred in a frame.
+//! and it is right for every case. It costs this card 1 us, and no less with fewer stages; 1.7 us in front of arguments of the card's. What does
+//! count is that a texture's barrier says exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both
+//! sides took 2.6 us instead of a half (measured in `barriers_cost.rs`). How many textures one call has makes no difference, 32 cost what one does
+//! (`tools/card-cost`): it is the calls that count, and there are 800 to 1,200 in a frame.
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
