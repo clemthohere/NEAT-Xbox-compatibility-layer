@@ -1526,6 +1526,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         larp_loader::call_site(base + place::DESCRIBE_DRAW_CALLED, &place::DESCRIBE_DRAW_CALL, draw_described as *const () as usize)
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
+        super::written::install(base)?;
         on256::install(base)?;
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());

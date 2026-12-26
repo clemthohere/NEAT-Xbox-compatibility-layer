@@ -113,6 +113,7 @@ mod tickpace;
 mod tokens;
 mod trial;
 mod turns;
+mod written;
 pub(crate) mod views;
 #[cfg(test)]
 pub(crate) mod testgpu;

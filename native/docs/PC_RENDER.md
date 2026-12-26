@@ -83,13 +83,15 @@ engine's settings end at 60 a second: what is as short as that is as short as th
 nothing by it. How long that is, the engine and the card say:
 
 * **The threads.** The update thread's tick ends where it needs the render thread (`sync_render`), and has it as the frame heaps turn; the render
-  thread's frame ends in `await_update`. Whichever is there first stands. The wait is the shortest of the last twelve that would have had the update
-  thread there just in time, less 1.5 ms.
+  thread's frame ends in `await_update`. The heaps turn as soon as the render thread has begun the frame before, so a tick can be over nearly a whole
+  frame before the render thread takes it. By that time, less what the render thread stood for the tick, it could have begun later.
 * **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
-  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later. From that a tick has its
-  time of the day, some frames ahead, and is let go so much sooner that the card stands no more than 0.4 ms a frame.
+  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later still.
 
-The longer of the two waits is given. The driver's own (`NvAPI_D3D_Sleep`) begins a tick for when the card is through with the frame before, which
+From that each frame's tick has a time of the day at which it was due for the render thread, and one for the card. The next tick's are forecast from
+the last twelve, a frame apart, and it is let go so much sooner than them that nobody stands for more than 0.4 ms a frame, going by how far off the
+last forecasts were. The later of the two counts. Both have to be put down to the tick they were made for: the next one may have begun before the
+render thread takes this one. The driver's own (`NvAPI_D3D_Sleep`) begins a tick for when the card is through with the frame before, which
 is too late for an engine that sends its lists all through a frame: threads and card then stand. It is used where NVIDIA's frame generation makes
 frames, and with `LARP_REFLEX_PACE=driver`. While ours is used the driver's mode is off (without its sleep it would hold frames back in the present)
 and the markers go on. With the rate, every five seconds, the log has a line of the ticks: the waits, who stood for whom, and how old the input was
@@ -183,6 +185,8 @@ six frames after the last one went (frames that count, see below). It is card me
 * A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`). From 256 KiB on a thread of ours (`pc-copies`) copies
   what was unlocked while the engine's goes on, and whoever hands lists to the card, or gives such memory back, first sees to it that it is done (`copies.rs`).
   An unlock all but never says which part was written: 36 MiB a frame in the city. `LARP_PC_RENDER_COPIES=0` copies on the engine's threads.
+* Most of that were the buffers of the rays' scene, each as large as a scene may get, with a few hundred entries in it. Where the engine unlocks one of these it has
+  just counted what it wrote, so the call goes over a function of ours that looks at the count (`written.rs`). `LARP_PC_RENDER_WRITTEN=0` copies them whole.
 * Memory both read and write at any time is shown to the card where it lies (a placed cross-adapter buffer over it). That takes whole granules of
   64 KiB that Windows gave in one piece. The title commits its heap for both processors page by page, so for this mode it is laid out larger and
   committed in granules, and those the card sees are not given back (`system/memory.rs`).
@@ -424,7 +428,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   | started again without the driver's own file (`NVIDIA\DXCache`) | 0.9 s | 1.4 s |
   | started again without Windows' folder | 27.3 s | 158 s |
   | started again without blobs | 118.5 s | 1.3 s |
-* **`ahead.rs`: what was drawn with** is written down in `drawn.bin` when a draw first wants it, and every two minutes which of them were drawn with
+* **`ahead.rs`: what was drawn with** is written down in `drawn.bin` when a draw first wants it, and every half minute which of them were drawn with
   since. The next start makes them, three quarters of what may stay (below), behind what draws wait for: what was drawn with last first, because that is
   where the player goes on.
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
@@ -749,7 +753,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_VSYNC=1` | every present waits for the screen's refresh |
 | `LARP_REFLEX_PACE=driver`, `=none` | with Reflex on: the driver's sleep before a game tick, or none, in the place of our own wait ("Reflex") |
 | `LARP_REFLEX_LEAD=0` | our wait goes by the engine's threads alone, not by the card |
-| `LARP_REFLEX_STANDS_US=<n>` | how long the card may stand in a frame for the input to be younger (400) |
+| `LARP_REFLEX_STANDS_US=<n>` | how long the card, or the render thread, may stand in a frame for the input to be younger (400) |
 | `LARP_REFLEX_TRACE=1` | every frame's numbers in the log, and the card is looked at whoever paces |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F9) are there from the start |
@@ -763,6 +767,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_MICROMAPS=0` | the card is not told where leaves and fences have holes: rays ask the program at each |
 | `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, takes the next leaf whole, and reads the pictures as coarse |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
+| `LARP_PC_RENDER_WRITTEN=0` | the buffers of the rays' scene are copied whole, not only what the engine wrote of them (`written.rs`) |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
 | `LARP_PC_JOB_WORKERS=8x8` | how many workers the engine's two pools have, 8 and 5 of its own (`engine/jobs.rs`) |
 | `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>` | ways to spread the engine's threads over the processor, by turns: `usual`, `workers=8x8`, `chips=one`, `two`, `swapped`, `barriers=draws`, `dispatches`, `every` (each of these waits on the card for all before it); the log tells what the frames of each took (`engine/turns.rs`) |

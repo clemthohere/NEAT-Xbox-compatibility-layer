@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
-use super::{copies, files};
+use super::{copies, files, written};
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
 use crate::system::pieces;
@@ -91,6 +91,8 @@ pub(crate) struct Buffers {
     moved: Box<dyn Fn(u64, u64) + Send + Sync>,
     counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
+    /// Since the last line, by the size of the buffer: unlocks, and bytes that were to be copied.
+    sizes: Mutex<HashMap<u64, (u64, u64)>>,
 }
 
 #[derive(Default)]
@@ -108,6 +110,8 @@ struct Counts {
     nowhere: AtomicU64,
     unlocks: AtomicU64,
     parts: AtomicU64,
+    /// Bytes of those parts' buffers that were not written, and not copied.
+    left: AtomicU64,
     bytes: AtomicU64,
     filled: AtomicU64,
     microseconds: AtomicU64,
@@ -124,7 +128,7 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), whys: Mutex::default() }
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), whys: Mutex::default(), sizes: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -183,6 +187,21 @@ impl Buffers {
             tracing::info!("PC renderer: a buffer the processor and the card both use lies in streamed memory, and gets copies: {s:x?}");
         }
         yes
+    }
+
+    fn by_size(&self, size: u64, copied: u64) {
+        let mut sizes = self.sizes.lock().unwrap_or_else(|e| e.into_inner());
+        let (unlocks, bytes) = sizes.entry(size).or_default();
+        (*unlocks, *bytes) = (*unlocks + 1, *bytes + copied);
+    }
+
+    /// The sizes that most was copied of since the last line.
+    fn most(&self) -> String {
+        const TOLD: usize = 8;
+        let mut all: Vec<_> = std::mem::take(&mut *self.sizes.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+        all.sort_unstable_by_key(|&(_, (_, bytes))| std::cmp::Reverse(bytes));
+        let told: Vec<_> = all.iter().take(TOLD).map(|(size, (unlocks, bytes))| format!("{unlocks} of {size:#x}: {:.1} MiB", *bytes as f64 / f64::from(1 << 20))).collect();
+        told.join(", ")
     }
 
     fn took(&self, began: Instant) {
@@ -264,6 +283,7 @@ impl Buffers {
     /// `lock` is a lock of the engine's (64 bytes), its object and the memory it hands out alive for the call.
     pub(crate) unsafe fn unlocked(&self, lock: usize) {
         const TO_READ: u8 = 1;
+        let said = written::said();
         // SAFETY: the caller's.
         let (from, object, mode) = unsafe { (get::<usize>(lock), get::<usize>(lock + 0x30), get::<u8>(lock + 0x3c)) };
         if from == 0 || object == 0 || mode == TO_READ {
@@ -292,10 +312,15 @@ impl Buffers {
         // SAFETY: the caller's: what was written, if the engine says it (from the first byte of the whole).
         let [begin, end] = unsafe { get::<[u64; 2]>(lock + 0x20) };
         let inside = s.flags & INSIDE != 0;
-        let part = !inside && begin < end && end <= s.len;
-        let (at, len) = if part { (begin, end - begin) } else { (0, s.len) };
+        let (at, len) = match said {
+            Some(bytes) => (0, bytes.min(s.len)),
+            None if !inside && begin < end && end <= s.len => (begin, end - begin),
+            None => (0, s.len),
+        };
         self.counts.unlocks.fetch_add(1, Relaxed);
-        self.counts.parts.fetch_add(u64::from(part), Relaxed);
+        self.counts.parts.fetch_add(u64::from(len != s.len), Relaxed);
+        self.counts.left.fetch_add(s.len - len, Relaxed);
+        self.by_size(s.len, len);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
         // SAFETY: the memory of the lock, or the part of it that was written; and what the thread is given are bytes of the title's that the console's card
@@ -394,8 +419,8 @@ impl Buffers {
         let n = |v: &AtomicU64| v.load(Relaxed);
         let held = self.books().by_object.len();
         format!(
-            "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part), \
-             {} filled; {} MiB copied, {:.1} ms; {}; {:?}",
+            "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part, {} MiB less), \
+             {} filled; {} MiB copied, {:.1} ms (most since the last line: {}); {}; {:?}",
             n(&c.made),
             n(&c.shown),
             n(&c.beside),
@@ -405,9 +430,11 @@ impl Buffers {
             n(&c.streamed_out),
             n(&c.unlocks),
             n(&c.parts),
+            n(&c.left) >> 20,
             n(&c.filled),
             n(&c.bytes) >> 20,
             n(&c.microseconds) as f64 / 1000.0,
+            self.most(),
             copies::line(),
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
         )
@@ -520,6 +547,13 @@ mod tests {
         assert_eq!(on_card(m + 0x100), 1);
         unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
         assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), [11, 21, 30]);
+        // The engine's code knows how much it wrote, for the one unlock it is said of.
+        put(m + 0x100, [13u32, 23, 33]);
+        written::say(8);
+        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), [13, 23, 30]);
+        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!(on_card(m + 0x108), 33);
         // Without a lock.
         put(m + 0x100, 12u32);
         unsafe { buffers.filled(at(&a)) };

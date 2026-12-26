@@ -16,8 +16,9 @@ use super::pipelines::{Made, Pipelines};
 use super::raw_shadows::Raw;
 use super::slow::{self, On};
 
-/// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
-const LATELY: u32 = 120;
+/// After so many turns (seconds) what was drawn with in them is written down ([`Drawn::lately`]). What a session draws with after the last time is not
+/// made ahead in the next one: where the player stopped, a frame then waited a fifth of a second for some fifty pipelines from disk.
+const LATELY: u32 = 30;
 
 /// Whether a compute/pixel pair is one of the night-window programs of
 /// larp-more-better #437: the distance culling
