@@ -137,6 +137,8 @@ void rt_count(uint i, bool lanes)
     }
 #endif
 }
+#include "mirror_leaves.hlsli"
+
 cbuffer _63_65 : register(b0, space0)
 {
     float4 _65_m0[5] : packoffset(c0);
@@ -445,9 +447,11 @@ void comp_main()
                 float _874 = _657 * _872;
                 float _876 = _873 * clamp(_874, 0.0f, 1.0f);
                 float _877 = _876 + _871;
-                uint _879 = uint(ceil(_877));
+                // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
+                mirror_leaves_ray(_65_m0[0u].xy, _189, _657);
+                uint _879 = mirror_leaves_holes(uint(ceil(_877)));
                 uint _915;
-                if ((1u == (1u & (_262 >> 27u))) ? (!(0u != _879)) : true)
+                if (!mirror_leaves_on && ((1u == (1u & (_262 >> 27u))) ? (!(0u != _879)) : true))
                 {
                     _915 = 0u;
                 }
@@ -2725,7 +2729,7 @@ void comp_main()
                                                                 float _4776 = _4691 + _4691;
                                                                 float _4779 = (-1.0f) + log2(((_4771 & 2147483647u) == 0u) ? asfloat(_4771) : min(_4768, _4766));
                                                                 float _4780 = (-5.0f) + _4779;
-                                                                float _4783 = 7.0f + log2(_4776);
+                                                                float _4783 = 7.0f + log2(mirror_leaves_width(_3791, _4776));
                                                                 float _4789 = ((asuint(_4780) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4780);
                                                                 float _4794 = ((asuint(_4783) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4783);
                                                                 uint _4797 = asuint(_4794) | asuint(_4789);

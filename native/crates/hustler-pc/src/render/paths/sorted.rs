@@ -28,7 +28,7 @@ pub(super) struct Sorted {
 }
 
 /// Whether this card really does it, and its driver takes such programs.
-fn sorts(device: &ID3D12Device) -> bool {
+pub(super) fn sorts(device: &ID3D12Device) -> bool {
     /// `D3D12_FEATURE_D3D12_OPTIONS22`
     #[repr(C)]
     #[derive(Default)]
@@ -94,7 +94,7 @@ impl Sorted {
         Sorted::made(device, root, size).inspect_err(|why| tracing::warn!(why, "path tracing: the card sorts, but not our rays")).ok()
     }
 
-    fn made(device: &ID3D12Device, root: &ID3D12RootSignature, size: Size) -> Result<Sorted, String> {
+    pub(super) fn made(device: &ID3D12Device, root: &ID3D12RootSignature, size: Size) -> Result<Sorted, String> {
         const RECORD: usize = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT as usize;
         let rays: ID3D12Device5 = device.cast().map_err(err("the device is no ID3D12Device5"))?;
         let objects = [object(&rays, root, library(size, false))?, object(&rays, root, library(size, true))?];

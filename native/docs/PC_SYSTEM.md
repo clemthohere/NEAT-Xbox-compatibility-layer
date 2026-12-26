@@ -355,6 +355,7 @@ have to stay as they are. Everything else in the log says it in its own.
 
 | | |
 |---|---|
+| Render tests on the card | `HUSTLER_D3D12=<the program's folder D3D12>`, `cargo test -p hustler-pc --lib render:: -- --test-threads=1`: side by side the devices take each other's low addresses. Without the folder's full name the tests run on the Direct3D Windows has, which may refuse what the program's own takes. For the debug layer (`HUSTLER_D3D_DEBUG=1`) `d3d12SDKLayers.dll` of the same version has to lie in the folder too |
 | Unit tests | `cargo test -p hustler-pc --lib system::`, `settings::`, `engine::`, `start::`; `cargo test -p hustler-input -p hustler-sound` |
 | Input's places against the exe | `HUSTLER_TEST_PROGRAM=<exe>`, `cargo test -p hustler-input program_tests -- --ignored` |
 | The table against the exe | `HUSTLER_TEST_PROGRAM=<exe>`, `--ignored the_table_is_the_programs` |

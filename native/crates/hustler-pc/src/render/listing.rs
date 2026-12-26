@@ -167,6 +167,13 @@ pub(super) fn rays() -> bool {
     on() && follows_rays()
 }
 
+/// Whether it is wanted of this frame what stands where for rays, and of how many triangles: `LARP_PC_RENDER_LOOK` says `scene`, or `rays` for all of it.
+pub(super) fn scene() -> bool {
+    static NAMED: OnceLock<bool> = OnceLock::new();
+    let named = || std::env::var("LARP_PC_RENDER_LOOK").is_ok_and(|v| v.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "scene"));
+    rays() || on() && *NAMED.get_or_init(named)
+}
+
 /// Keeps bytes of a buffer as they are at this point of a list, for a file whose name ends in `end`.
 ///
 /// # Safety

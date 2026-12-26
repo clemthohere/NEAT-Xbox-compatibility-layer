@@ -149,7 +149,7 @@ mod tests {
         // of the platform, so the sources here are held to compile.)
         #[cfg(windows)]
         {
-            let source = "[numthreads(1,1,1)] void probe() {}\n";
+            let source = "[numthreads(1,1,1)] void hustler_hlsl_probe() {}\n";
             // (A name no pass uses: the cache must not serve another's blob.)
             match compile(source, "hustler_hlsl_probe", "cs_5_1") {
                 Ok(code) => assert!(!code.is_empty()),

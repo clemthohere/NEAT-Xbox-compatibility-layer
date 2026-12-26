@@ -247,12 +247,15 @@ fn tell(o: &Opt) {
         Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
         Target::Hdr => crate::render::hdr::ask(value),
         Target::HdrTonemap { field } => crate::render::hdr::ask_word(field, value),
+        Target::Sharpening => crate::render::sharpen::ask(value),
+        Target::Sharpener => crate::render::sharpen::ask_filter(value),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        Target::RainFix => engine::rain::set(value.map(|v| v != 0.0)),
         Target::ExitGameMenu => engine::exit_game::set(value != Some(0.0)),
         Target::ReflectionRays => engine::reflections::ask(value),
         // (Beer RR composes at read time in `effective`; nothing's file value is rewritten for it.)
@@ -626,7 +629,7 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
     use Target::*;
-    let later = [FrameWarp, Sharpening, Sharpener, NeuralRendering, NeuralRenderingScale];
+    let later = [FrameWarp, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
     // (`ray_reconstruction` and Beer RR do something now: with DLSS wanted, the guide decode, the title's camera
     // and the masks are handed to NGX Ray Reconstruction at a dispatch, in `render::dlss`, falling back to Super
@@ -1048,15 +1051,13 @@ mod tests {
 
     #[test]
     fn the_log_names_what_cannot_be_done_yet() {
-        let text = "reflex = on\nhdr = off\nupscaler_sharpening = 0.2\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
+        let text = "reflex = on\nhdr = off\nupscaler_sharpening = 0.2\nframe_warp = on\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
         // (`frame_generation`/`frame_generator` are not missing any more:
         // Skodar's Streamline frame generation takes them, see `idle`.)
         // (`hdr` does something now: it gates `render::hdr`, see `tell`/`idle`.)
-        let mut want = vec!["upscaler_sharpening"];
         // (`ray_reconstruction` does something now too: it evaluates in `render::dlss`, see `idle`.)
-        want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
-        assert_eq!(missing, want);
+        assert_eq!(missing, ["frame_warp"]);
     }
 
     #[test]

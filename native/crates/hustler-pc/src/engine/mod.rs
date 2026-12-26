@@ -14,6 +14,7 @@ pub mod effects;
 pub mod exit_game;
 pub mod first_person;
 mod hair;
+pub(crate) mod job_trace;
 pub(crate) mod jobs;
 mod occlusion;
 pub(crate) mod order;
@@ -29,6 +30,7 @@ mod tables;
 mod textures;
 pub mod threads;
 mod title_pools;
+pub(crate) mod turns;
 pub mod view_angle;
 mod water_order;
 pub(crate) mod weather;
@@ -103,7 +105,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         textures::install(base)?;
         small::install(base, hooks)?;
         reflections::install(base)?;
+        turns::install();
         jobs::install(base)?;
+        job_trace::install(base)?;
         order::install(base, hooks)?;
         ray_scene::install(base)?;
         effects::install(base)?;
@@ -124,8 +128,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         occlusion::install(base);
         water_order::install(base, image_bytes(base));
     }
-    // (Weather is on by default unless `LARP_WEATHER_FIX=0`; rain only if asked for:
-    // `LARP_RAIN_FIX=1` or the setting.)
+    // (Both are on unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0` or the setting `rain_fix` say otherwise.)
     weather::install(base);
     rain::install(base, weather::installed());
     tracing::info!("the engine: every change is in place");

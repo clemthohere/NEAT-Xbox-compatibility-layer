@@ -10,6 +10,8 @@
 //!
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
+//!
+//! `LARP_PC_JOB_WORKERS=<first>x<second>` gives the two pools other numbers of workers than the engine's 8 and 5, up to [`WORKERS_MOST`] each.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -32,6 +34,20 @@ const WAKES: Call = Call { at: 0x04DA_42B1, is: [0xE8, 0x7A, 0x16, 0x26, 0xFB], 
 /// The two pools that have more than one worker. They stand one behind the other, and each takes from the other when it has nothing itself.
 const POOLS: usize = 0x071B_FD00;
 
+/// What the engine makes those two from: the last queue's number, how many workers, and how the system is to prefer them.
+const MADE_FROM: [(usize, [u32; 3]); 2] = [(0x0618_8D28, [6, 8, 2]), (0x0618_8D40, [6, 5, 2])];
+/// Some of the engine's jobs keep things by their worker's number in its pool, in tables of eight places that both pools share.
+const WORKERS_MOST: u32 = 8;
+
+pub(super) const WORKERS_USUAL: [u32; 2] = [MADE_FROM[0].1[1], MADE_FROM[1].1[1]];
+
+/// Two numbers of workers, as written.
+pub(super) fn workers(text: &str) -> Option<[u32; 2]> {
+    let (first, second) = text.trim().split_once('x')?;
+    let one = |n: &str| n.trim().parse().ok().filter(|n| (1..=WORKERS_MOST).contains(n));
+    Some([one(first)?, one(second)?])
+}
+
 /// The engine's functions behind those calls.
 static TAKE: AtomicUsize = AtomicUsize::new(0);
 static SLEEP: AtomicUsize = AtomicUsize::new(0);
@@ -45,7 +61,7 @@ struct Pool {
     _workers: usize,
     queues: *const Queue,
     _number: u32,
-    count: u32,
+    count: AtomicU32,
     /// The last queue's number, which is also the one it takes from first.
     last: i32,
     /// What is not done yet, in sixteenths of what keeps a worker busy.
@@ -149,24 +165,24 @@ impl Counts {
 }
 
 /// How long the frames of a turn took: how many there were for each tenth of a millisecond.
-struct Frames {
+pub(super) struct Frames {
     took: [AtomicU32; 2048],
     micros: AtomicU64,
     jobs: AtomicU64,
 }
 
 impl Frames {
-    const fn new() -> Frames {
+    pub(super) const fn new() -> Frames {
         Frames { took: [const { AtomicU32::new(0) }; 2048], micros: AtomicU64::new(0), jobs: AtomicU64::new(0) }
     }
 
-    fn one(&self, took: Duration) {
+    pub(super) fn one(&self, took: Duration) {
         let micros = took.as_micros() as u64;
         self.took[(micros / 100).min(2047) as usize].fetch_add(1, Relaxed);
         self.micros.fetch_add(micros, Relaxed);
     }
 
-    fn count(&self) -> u64 {
+    pub(super) fn count(&self) -> u64 {
         self.took.iter().map(|n| u64::from(n.load(Relaxed))).sum()
     }
 
@@ -179,6 +195,12 @@ impl Frames {
             seen >= wanted
         });
         at.map_or(0.0, |at| at as f32 / 10.0)
+    }
+
+    pub(super) fn line(&self) -> String {
+        let (frames, micros) = (self.count(), self.micros.load(Relaxed));
+        let (half, most, nearly) = (self.no_longer(500), self.no_longer(990), self.no_longer(999));
+        format!("{frames} frames of {:.2} ms, half within {half:.1}, 99 of 100 within {most:.1}, 999 of 1000 within {nearly:.1}", micros as f64 / 1000.0 / frames.max(1) as f64)
     }
 }
 
@@ -274,8 +296,7 @@ impl State {
                 if turn == LOADING {
                     "until the world was there, all of it as one frame, ".to_string()
                 } else {
-                    let (half, most, nearly) = (f.no_longer(500), f.no_longer(990), f.no_longer(999));
-                    format!("{frames} frames of {:.2} ms, half within {half:.1}, 99 of 100 within {most:.1}, 999 of 1000 within {nearly:.1}, ", f.micros.load(Relaxed) as f64 / 1000.0 / frames as f64)
+                    f.line() + ", "
                 },
                 each(f.jobs.load(Relaxed)),
                 each(of(What::Found)),
@@ -306,15 +327,29 @@ pub(crate) fn lines() -> Vec<String> {
     (0..state.looks.len()).chain([LOADING]).filter_map(|turn| state.line(turn, &counts)).collect()
 }
 
+/// How many workers each of the two pools wakes from now on, no more than were made. (One too many finishes what it has, and sleeps.)
+pub(super) fn have_workers(counts: [u32; 2]) {
+    let Some(state) = STATE.get().filter(|state| state.base != 0) else { return };
+    // SAFETY: the engine's own two pools, which are there once the world is drawn.
+    let pools = unsafe { std::slice::from_raw_parts((state.base + POOLS) as *const Pool, 2) };
+    for ((pool, count), made) in pools.iter().zip(counts).zip(MADE.each_ref()) {
+        pool.count.store(count.min(made.load(Relaxed)), Relaxed);
+    }
+}
+
+/// How many each was made with.
+static MADE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
 /// In place of the engine's function where a worker asks its own pool.
 unsafe extern "system" fn next(pool: *const Pool) -> usize {
+    super::turns::along();
     // SAFETY: the function this stands in for, and the pool it was called with.
     let (take, pool) = unsafe { (std::mem::transmute::<usize, Take>(TAKE.load(Relaxed)), &*pool) };
     // SAFETY: as above.
     let job = unsafe { take(pool) };
     match STATE.get() {
         // (A pool with one worker has work now and then: that one sleeps.)
-        Some(state) if job == 0 && pool.count > 1 => {
+        Some(state) if job == 0 && pool.count.load(Relaxed) > 1 => {
             let turn = state.now.load(Relaxed);
             // SAFETY: as above.
             MINE.with(|mine| unsafe { look_on(state, state.look(turn), pool, take, |what, n| mine.add(turn, what, n)) })
@@ -407,6 +442,23 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         vec![USUAL]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
+    let wanted = std::env::var("LARP_PC_JOB_WORKERS").ok().and_then(|asked| {
+        let wanted = workers(&asked);
+        if wanted.is_none() {
+            tracing::warn!("the engine: LARP_PC_JOB_WORKERS={asked} says nothing: <first>x<second>, 1 to {WORKERS_MOST} each");
+        }
+        wanted
+    });
+    let made = super::turns::most_workers().or(wanted).unwrap_or(WORKERS_USUAL);
+    if made != WORKERS_USUAL {
+        for ((at, is), count) in MADE_FROM.into_iter().zip(made) {
+            let bytes = |words: [u32; 3]| words.map(u32::to_le_bytes).concat();
+            // SAFETY: by contract; the bytes are compared, and nothing has been made from them yet.
+            unsafe { super::change(base, at, &bytes(is), &bytes([is[0], count, is[2]]), "how many workers a pool has")? };
+        }
+        tracing::info!("the engine: its two pools have {made:?} workers");
+    }
+    MADE.iter().zip(made).for_each(|(at, count)| at.store(count, Relaxed));
     let _ = STATE.set(State::new(base, looks));
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
         engines.store(base + call.to, Release);
@@ -429,6 +481,14 @@ mod tests {
     }
 
     #[test]
+    fn how_many_workers() {
+        assert_eq!((workers("8x5"), workers(" 8 x 8 ")), (Some([8, 5]), Some([8, 8])));
+        for not in ["", "8", "9x5", "8x0", "8x5x1", "ax5"] {
+            assert_eq!(workers(not), None, "{not}");
+        }
+    }
+
+    #[test]
     fn how_long_and_how_many() {
         let look = |micros, at_once| Look { micros, at_once };
         assert_eq!(looks("30"), Some(vec![look(30, ALL)]));
@@ -445,7 +505,7 @@ mod tests {
             _workers: 0,
             queues: queues().as_ptr(),
             _number: 0,
-            count,
+            count: AtomicU32::new(count),
             last: 6,
             _left: AtomicU32::new(0),
             runs: AtomicU32::new(1),

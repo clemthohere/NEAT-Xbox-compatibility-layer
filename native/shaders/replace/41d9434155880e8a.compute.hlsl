@@ -200,6 +200,8 @@ void rt_count(uint i, bool lanes)
     }
 #endif
 }
+#include "mirror_leaves.hlsli"
+
 cbuffer _63_65 : register(b0, space0)
 {
     float4 _65_m0[5] : packoffset(c0);
@@ -504,9 +506,11 @@ void comp_main()
                 float _877 = _657 * _875;
                 float _879 = _876 * clamp(_877, 0.0f, 1.0f);
                 float _880 = _879 + _874;
-                uint _882 = uint(ceil(_880));
+                // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
+                mirror_leaves_ray(_65_m0[0u].xy, _201, _657);
+                uint _882 = mirror_leaves_holes(uint(ceil(_880)));
                 uint _918;
-                if ((1u == (1u & (_262 >> 27u))) ? (!(0u != _882)) : true)
+                if (!mirror_leaves_on && ((1u == (1u & (_262 >> 27u))) ? (!(0u != _882)) : true))
                 {
                     _918 = 0u;
                 }
@@ -4302,7 +4306,7 @@ void comp_main()
                                                                 float _4031 = _3944 + _3944;
                                                                 float _4034 = (-1.0f) + log2(min(_4023, _4021));
                                                                 float _4035 = (-5.0f) + _4034;
-                                                                float _4038 = 7.0f + log2(_4031);
+                                                                float _4038 = 7.0f + log2(mirror_leaves_width(_3067, _4031));
                                                                 float _4044 = max(0.0f, _4035);
                                                                 float _4049 = max(0.0f, _4038);
                                                                 float4 _4065 = heap_Texture2D_float4(NonUniformResourceIndex((min((_3945 >> 5u), 606782u)))).SampleLevel(_68, float2(_3939, _3942), min(_4049, _4044));

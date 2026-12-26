@@ -12,6 +12,7 @@ use super::sorted::Sorted;
 use super::tables::Kit;
 use super::{CACHE, CELLS, CELLS_LIT, GRID, HAZE, HINTED, HINTS, RAYS, Size, World};
 use crate::d3d::err;
+use crate::render::micromaps;
 use crate::render::plan::Plan;
 use crate::render::rootsig;
 use crate::render::tape::List;
@@ -198,7 +199,17 @@ impl Own {
                 });
             }
         });
-        let states = made.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err("a program nobody made".into()))).collect::<Result<_, _>>()?;
+        let (mut states, mut refused) = (Vec::with_capacity(made.len()), Vec::new());
+        for one in made {
+            match one.into_inner() {
+                Some(Ok(state)) => states.push(state),
+                Some(Err(why)) => refused.push(why),
+                None => refused.push("a program nobody made".into()),
+            }
+        }
+        if !refused.is_empty() {
+            return Err(format!("{} of {}: {}", refused.len(), Program::ALL.len(), refused.join("; ")));
+        }
         let sorted = Sorted::new(device, &root, size);
         tracing::info!(by_the_card = sorted.is_some(), "path tracing: how its hits are sorted");
         Ok(Own { root, kits, states, sorted })
@@ -215,14 +226,13 @@ impl Own {
 }
 
 fn state(device: &ID3D12Device, root: &ID3D12RootSignature, program: Program, size: Size) -> Result<ID3D12PipelineState, String> {
-    /// `D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS`: the structures may have opacity micromaps.
-    const MICROMAPS: D3D12_PIPELINE_STATE_FLAGS = D3D12_PIPELINE_STATE_FLAGS(0x80);
     let code = program.code(size);
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: the same pointer without another count of it, for the time of the call.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-        Flags: if program.kit().is_none() { MICROMAPS } else { D3D12_PIPELINE_STATE_FLAG_NONE },
+        // (The structures may have opacity micromaps.)
+        Flags: if program.kit().is_none() && micromaps::usable(device) { micromaps::TRACES_THEM } else { D3D12_PIPELINE_STATE_FLAG_NONE },
         ..Default::default()
     };
     // SAFETY: a description on our stack; the code is the program's own.
@@ -545,8 +555,19 @@ mod tests {
     #[ignore = "takes the driver half a minute the first time"]
     fn the_card_takes_them_all() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut refused = Vec::new();
         for size in [Size::Usual, Size::Large] {
-            Own::new(&gpu.device, size).map(drop).unwrap();
+            match Own::new(&gpu.device, size) {
+                Ok(own) => {
+                    let sorts = super::super::sorted::sorts(&gpu.device);
+                    println!("{size:?}: all {} there; the card sorts: {sorts}, by programs of ours: {}", own.states.len(), own.sorted.is_some());
+                    if sorts && own.sorted.is_none() {
+                        refused.push(format!("{size:?}: the sorted ones: {}", Sorted::made(&gpu.device, &own.root, size).err().unwrap_or_default()));
+                    }
+                }
+                Err(why) => refused.push(format!("{size:?}: {why}")),
+            }
         }
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
     }
 }

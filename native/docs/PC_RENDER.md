@@ -557,8 +557,9 @@ picture and say whether something is there. RTX cards from the 40 series on can 
 * **Only "nothing here" or "ask the program" is said**, never "something is here". Every test of the programs (which side, whose leaf, how far) goes
   on as before for whatever may be there, so a ray that asks for each leaf hits the same with and without. A small triangle is "nothing" if no
   sample in it can reach the alpha the programs ask for: in any of the first four levels, however it is filtered, with a margin.
-* **One picture changes, to the better**: rays that take every triangle as solid (`FORCE_OPAQUE`, the far part of the sun's raw trace) go through holes a
-  micromap says are there. Before, such leaves threw the shadow of whole triangles.
+* **Two pictures change, to the better**: rays that take every triangle as solid (`FORCE_OPAQUE`, the far part of the sun's raw trace) go through holes a
+  micromap says are there. Before, such leaves threw the shadow of whole triangles. And the title's reflections go through a few holes at the most
+  and take the next leaf whole ("Leaves in mirrors"): a hole a micromap knows of is not counted.
 * **What a triangle's picture is** stands in the records of the materials (116 bytes each), which only an instance leads to. So a structure is built
   as always, its geometry is kept, and `instances` of `rays.hlsl` notes which records it is used with. Then the card looks at the pictures and the
   places in them, a thread makes the micromap, and the card builds the structure a second time with it, its *double*, and makes that smaller. All
@@ -567,11 +568,21 @@ picture and say whether something is there. RTX cards from the 40 series on can 
   materials, or a texture that came anew, it gets the plain one, and the double is made again.
 * **Without**: structures that are brought up to date each frame (their micromaps would have to be linked anew), the solid, water and panes, cards
   before tier 1.2. The line `rays:` of the log ends with the counts.
-* **Every program that traces has to be told** when it is made (`TRACES_THEM`, a flag of the pipeline from Agility SDK 1.619 on, valid for programs of before shader
+* **Every program that traces has to be told** when it is made (`TRACES_THEM`, a flag of the pipeline from Agility SDK 1.620 on, valid for programs of before shader
   model 6.9): one that is not may do anything where it meets a micromap. So these pipelines have other names among the kept ones, and are compiled
-  once more.
+  once more. An older Direct3D refuses the flag, though it may speak of tier 1.2: with one, rays go without micromaps, and the log says so.
 
 `LARP_PC_RENDER_MICROMAPS=0` does without. The test on the card (`micromaps_tests.rs`) compares 4,096 rays in every frame from the first build to the double.
+It needs the program's own Direct3D (`HUSTLER_D3D12`, [Checks](PC_SYSTEM.md#checks)).
+
+### Leaves in mirrors
+
+The title saves twice where a ray of its reflections meets leaves. It counts the holes the ray goes through (none for some pixels, one for others, a few
+for the best, by a word of the pass before and by its constants) and takes the next leaf whole. And it reads the leaves' pictures at a level that fits a
+ray as wide as one of its constants says, for every size of the screen. So trees in a window are ragged clumps, while solid things beside them have clean
+edges. Here the six programs that trace the reflections go through 24 holes, and while Ray Reconstruction makes the picture a ray is no wider at a leaf than
+a pixel of the finished picture (`shaders/replace/mirror_leaves.hlsli`). Two words of ours say so, in the place of two of the engine's that the programs do
+not read (`mirror_leaves.rs`). `LARP_MIRROR_LEAVES=0`: as the title has it.
 
 ### Shadows for Ray Reconstruction
 
@@ -638,6 +649,14 @@ What this brought: the frames of a still camera follow each other within 0.1 ms 
 draws a triangle into the next buffer of the window: the engine's picture, its interface over it, the panels, and for a test scene a copy to read back.
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
+
+### Sharpening
+
+What DLSS makes is sharpened before the engine goes on with it (`sharpen.rs`; the player's `upscaler_sharpening`, 0.2 where nothing is said, and
+`upscaler_sharpener`: AMD's RCAS, or its CAS). DLSS writes a texture of ours then, and the filter (`shaders/sharpen.hlsl`) writes from there into the
+engine's, so no picture is copied. The engine's picture is linear light at that point: the filter works on a scale that is even to the eye, and holds what
+comes out to a little over the brightest of its neighbours. The programs are compiled on a thread when they are first wanted; until then, and where they
+cannot be made, DLSS writes where the engine wants it.
 
 ### Panels
 
@@ -729,14 +748,19 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_MICROMAPS=0` | the card is not told where leaves and fences have holes: rays ask the program at each |
+| `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, takes the next leaf whole, and reads the pictures as coarse |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
+| `LARP_PC_JOB_WORKERS=8x8` | how many workers the engine's two pools have, 8 and 5 of its own (`engine/jobs.rs`) |
+| `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>` | ways to spread the engine's threads over the processor, by turns: `usual`, `workers=8x8`, `chips=one`, `two`, `swapped`; the log tells what the frames of each took (`engine/turns.rs`) |
+| `LARP_PC_JOB_TRACE=<file>[,<seconds>[,<frames>]]` | every job, wait and wake of the engine's threads for so many frames (40), so long (90) after the world was first drawn, in a file (`engine/job_trace.rs`; about 0.5 MB a frame) |
 | `LARP_PC_RENDER_BARRIERS=draws`, `dispatches`, `every` | each of these waits for all before it, to see what waiting costs the card (a frame written down says at each call what it waited for: `WAITS`) |
 | `LARP_PC_RENDER_TAPE=0`, `=2` | whoever records a job makes the driver's calls (and asks it for the size of each update of a structure); every list goes over a tape, for tests |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
+| `LARP_PC_RENDER_LOOK=scene` | with a `shot`: which structures there are for rays, of how many triangles (`-structures.txt`), and the lists of what stands where (`-top-….bin`): some hundred KiB, where `rays` keeps all of their memory |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow) |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |

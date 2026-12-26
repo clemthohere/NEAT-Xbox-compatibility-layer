@@ -372,12 +372,15 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     let mask_tex = |object: usize| (object != 0).then(|| renderer.texture(object, true)).flatten();
     let (reactive, transparency) = (mask_tex(ask.reactive), mask_tex(ask.transparency));
     let depth_format = depth.view(None, false).map_or(0, |(words, _)| words[0]);
+    // (Where it is sharpened, DLSS writes a texture of ours, and the title's gets what the filter makes of it.)
+    let format = output.view(None, true).map(|(words, _)| words[0]);
+    let first = format.and_then(|f| super::sharpen::instead(ask.upscale, f, ask.flags & super::dlss::FFX_HDR != 0));
     let input = super::dlss::Inputs {
         color: color.viewed(false, 0).as_raw(),
         depth: depth.viewed(false, 0).as_raw(),
         vectors: vectors.viewed(false, 0).as_raw(),
         exposure: exposure.as_ref().map_or(std::ptr::null_mut(), |t| t.viewed(false, 0).as_raw()),
-        output: output.resource.as_raw(),
+        output: first.as_ref().map_or(&output.resource, |f| &f.texture).as_raw(),
         jitter: ask.jitter,
         mv_scale: ask.mv_scale,
         render: ask.render,
@@ -400,7 +403,7 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         color_tex: Some(color.clone()),
         extras,
     };
-    let mut textures = vec![color, depth.clone(), vectors.clone(), output];
+    let mut textures = vec![color, depth.clone(), vectors.clone(), output.clone()];
     textures.extend(exposure);
     if let Some(g) = &input.guides {
         textures.extend(g.targets.iter().cloned());
@@ -415,6 +418,9 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     let ran = unsafe {
         r.aside(&textures, |list| {
             evaluated = super::dlss::run(list, &input);
+            if let Some(first) = first.as_ref().filter(|_| evaluated.is_ok()) {
+                super::sharpen::record(list, first, &output.resource);
+            }
         })
     };
     let done = if ran { evaluated } else { Err("DLSS: no list of ours could be had for it".into()) };
@@ -1249,8 +1255,13 @@ extern "system" fn ingame_tick(state: usize) -> usize {
             }
         }));
     }
+    use crate::engine::job_trace::{Mark, mark};
+    crate::engine::turns::along();
+    mark(Mark::Waits);
     super::reflex::tick_begin();
+    mark(Mark::Tick);
     let result = original!(O_INGAME_TICK, fn(usize) -> usize, state);
+    mark(Mark::Ticked);
     super::reflex::tick_end();
     result
 }
@@ -1300,7 +1311,7 @@ impl State {
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
         }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::ray_scene::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
+        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::ray_scene::line()].into_iter().flatten().chain(crate::engine::jobs::lines()).chain(crate::engine::turns::lines()) {
             tracing::info!("{line}");
         }
         if let Some(clock) = clock::running() {

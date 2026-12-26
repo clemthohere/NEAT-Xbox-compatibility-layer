@@ -17,7 +17,7 @@ pub const START: &str = "hustler_start";
 const OURS: [&str; 3] = ["ws2_32.dll", "winhttp.dll", "gameinput.dll"];
 
 /// Microsoft's Direct3D 12 runtime beside the program: the system's Direct3D asks the program's exports for its version and folder.
-const D3D12_VERSION: u32 = 620;
+pub(crate) const D3D12_VERSION: u32 = 620;
 const D3D12_FOLDER: &str = ".\\D3D12\\";
 
 const DATA: &[u8; 8] = b".pcdata\0";
