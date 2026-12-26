@@ -68,6 +68,9 @@ about to make current, the first one included. Some are ours: `frame_rate` also 
 window, `texture_detail`, `first_person` (F7), the people and cars in the streets, and the four effects of the screen that the engine has no setting
 for. The rest belong to things this program does not have yet: reflex, upscalers, frame generation, the high range. The log names those that are set.
 
+One of the engine's is better than its own where the player says nothing, if the card has 16 GB: `imposter_quality` is `ultra`, so trees far off have finer
+leaves and twigs (465 MB on the card, no time that could be measured).
+
 **While the game runs** the player changes them in the menu (F10, `src/panels/`). Ours change by themselves. For the engine's own, the function its
 keeper of settings is asked by once a frame, whether there is anything to do (+0x4F6C90), gets a step before it: a copy of what is current with the
 new values in it goes to the keeper's own function for that, the way the console's menus would do it, and it makes them current when it is time. It is

@@ -27,7 +27,7 @@ struct Opt {
     pick: Option<usize>,
     /// What an environment variable says.
     env: Option<f64>,
-    /// The engine's own value, as its first settings have it.
+    /// What it is where nobody says anything ([`usual`]): the engine's own value as its first settings have it, or a better one.
     own: Option<f64>,
 }
 
@@ -814,6 +814,17 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     })
 }
 
+/// What an option of the engine's is where nobody says anything: its own value, or a better one if a card with so many bytes has the room.
+fn usual(key: &str, own: f64, card: u64) -> f64 {
+    // (What is sold as 16 GB.)
+    const LARGE: u64 = 15 << 30;
+    match key {
+        // Trees far off are pictures of trees. With `ultra` their leaves and twigs are finer: 465 MB on the card, and no time that could be measured.
+        "imposter_quality" if card >= LARGE => own.max(3.0),
+        _ => own,
+    }
+}
+
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
 ///
 /// # Safety
@@ -821,13 +832,15 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let card = crate::render::card_memory();
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
-            let own = *o.own.get_or_insert(was);
-            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?));
+            let usual = usual(o.def.key, was, card);
+            let own = *o.own.get_or_insert(usual);
+            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| (usual != was).then_some(usual));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -1146,6 +1159,15 @@ mod tests {
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
         }
         assert_eq!([(2560, 1600), (3440, 1440), (1680, 1050), (800, 600)].map(|(w, h)| listed(w, h)), [(2560, 1440), (2560, 1440), (1664, 936), (1280, 720)]);
+    }
+
+    #[test]
+    fn a_large_card_has_finer_trees_far_off() {
+        let ultra = choice(setting("imposter_quality"), "ultra").unwrap().map(|i| setting("imposter_quality").choices[i].value);
+        // (As Windows says it of cards with 16 and with 12 GB.)
+        let [large, small] = [16303u64, 12282].map(|mib| mib << 20);
+        assert_eq!(Some(usual("imposter_quality", 1.0, large)), ultra);
+        assert_eq!([usual("imposter_quality", 1.0, small), usual("imposter_quality", 1.0, 0), usual("tree_quality", 1.0, large)], [1.0; 3]);
     }
 
     #[test]
