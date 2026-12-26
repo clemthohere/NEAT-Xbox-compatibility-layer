@@ -437,6 +437,12 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   where the player goes on.
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
   file anew in the order they say.)
+* **What stands beside a missed one is made with it.** More has been drawn with than is made ahead, and who comes into a street none of the last
+  runs saw misses fifty pipelines in one frame. The recorder came to them one after the other, each took 3.5 ms from disk, and the frame 145. Now the first
+  draw that has to wait also asks for the 64 before and the 64 after its pipeline in the list of what was drawn with (`ahead::Beside`), because
+  what came into the picture together stands together there. They are made by the threads that have nothing to do, before all that is made
+  ahead, behind all that a draw waits for; and when a draw comes to one of them, that goes to the front. `LARP_PC_RENDER_BESIDE=0` turns it off.
+  The log counts them ("were made with one that was missed").
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
   that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB and 16,384 on one with more
   (`LARP_PC_RENDER_PIPELINES=<n>`): once a second
@@ -757,6 +763,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
+| `LARP_PC_RENDER_BESIDE=0` | a draw that misses a pipeline has only that one made, not those it was drawn with side by side in earlier runs |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`); unset is 1, every pixel (the title's own number is two thirds) |

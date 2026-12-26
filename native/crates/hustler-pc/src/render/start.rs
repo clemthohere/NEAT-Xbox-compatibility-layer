@@ -191,6 +191,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             drop(all);
             let now = r.programs.ahead(&others, there);
             tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that others drew with", now - there, others.len());
+            if !std::env::var("LARP_PC_RENDER_BESIDE").is_ok_and(|v| v.trim() == "0") {
+                r.programs.were_beside(before.iter().chain(&others));
+            }
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");

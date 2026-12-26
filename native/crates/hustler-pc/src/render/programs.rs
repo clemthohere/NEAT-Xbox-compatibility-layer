@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use super::ahead::{Drawn, Wanted};
+use super::ahead::{Beside, Drawn, Wanted};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
@@ -65,6 +65,7 @@ pub(crate) struct Programs {
     wait: Duration,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
+    beside: OnceLock<Beside>,
     pub(crate) counts: Counts,
     failed: Mutex<Vec<String>>,
 }
@@ -80,6 +81,8 @@ pub(crate) struct Counts {
     /// Draws without their quad mask, because the pipeline for that was not there yet.
     whole: AtomicU64,
     waited_us: AtomicU64,
+    /// Asked for because they were drawn with beside one that a draw missed.
+    beside: AtomicU64,
 }
 
 impl Program {
@@ -107,7 +110,7 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { raw: Raw::of(&pipelines), pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { raw: Raw::of(&pipelines), pipelines, describe, by_object: RwLock::default(), wait, drawn: None, beside: OnceLock::new(), counts: Counts::default(), failed: Mutex::default() }
     }
 
     /// Writes down from now on what is drawn with.
@@ -121,6 +124,11 @@ impl Programs {
         let room = (self.pipelines.most() * 3 / 4).saturating_sub(there);
         before.iter().take(room).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
         there + before.len().min(room)
+    }
+
+    /// What was drawn with in earlier runs, side by side: a draw that misses one of them has those beside it made too.
+    pub(crate) fn were_beside<'a>(&self, all: impl Iterator<Item = &'a Wanted>) {
+        let _ = self.beside.set(Beside::new(all, &self.pipelines));
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -207,6 +215,10 @@ impl Programs {
             return Some(&p.whole);
         }
         let began = Instant::now();
+        // The draws behind this one miss what was drawn with beside it, as a rule, and would wait for one after the other.
+        if let Some(beside) = self.beside.get() {
+            self.counts.beside.fetch_add(beside.ask(made, &self.pipelines), Relaxed);
+        }
         let there = if p.window_protected() {
             // Waited for outright, in slices so a failed making still ends
             // the wait (its maker always finishes, failed or not).
@@ -261,7 +273,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good, {} whole meanwhile; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {}",
+             {} draws left out until theirs is there, {} for good, {} whole meanwhile; waited {} ms, and {} were made with one that was missed; {} root signatures; {}; {} drawn with so far, in all runs; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -277,6 +289,7 @@ impl Programs {
             n(&c.without),
             n(&c.whole),
             n(&c.waited_us) / 1000,
+            n(&c.beside),
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len),

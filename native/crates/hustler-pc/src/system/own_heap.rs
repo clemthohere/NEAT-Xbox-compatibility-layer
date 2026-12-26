@@ -250,7 +250,8 @@ mod tests {
             assert!(small(100)[1].load(Relaxed) >= 1);
             let mut said = Vec::new();
             aside(|| said = told());
-            assert!(said[0].starts_with("our own heap: ") && said.iter().any(|l| l.contains(" 5 MiB in 1 blocks")), "{said:#?}");
+            // (Whether they are one taker's or two's is the compiler's to say.)
+            assert!(said[0].starts_with("our own heap: 9 MiB out, 9 of them in 2 blocks") && said.len() > 1, "{said:#?}");
             assert!(from_windows([a as usize, b as usize].into_iter()).values().sum::<usize>() >= 9 << 20);
             heap.dealloc(a, of(4 << 20));
             heap.dealloc(b, of(5 << 20));

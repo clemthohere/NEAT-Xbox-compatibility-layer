@@ -95,7 +95,7 @@ pub struct Made {
     /// For [`Self::wait`]: whether there is the one or the other. Whoever takes the state away holds this meanwhile.
     done: Mutex<bool>,
     told: Condvar,
-    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
+    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`], [`SOON`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
     asked: AtomicU8,
     /// What its state is made of. None: there will be none.
     recipe: Option<Recipe>,
@@ -116,8 +116,9 @@ struct State {
 
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
-const NOW: u8 = 2;
-const BEGUN: u8 = 3;
+const SOON: u8 = 2;
+const NOW: u8 = 3;
+const BEGUN: u8 = 4;
 
 /// So many states stay at the most, but for those wanted lately. (In the game the driver has 0.3 MB for each. A long trip through all of the map's
 /// kinds of places draws with some 4,500, one place with 1,500.)
@@ -194,6 +195,15 @@ impl Made {
         true
     }
 
+    pub(super) fn name(&self) -> Name {
+        self.name
+    }
+
+    /// There is no state of it, and nobody asked for one since it went.
+    fn is_idle(&self) -> bool {
+        self.failed().is_none() && self.asked.load(Ordering::Acquire) == NOT_ASKED
+    }
+
     /// The programs, and what became of the state so far.
     pub(super) fn past(&self) -> String {
         let programs = self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default();
@@ -231,7 +241,7 @@ impl Made {
 
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
     fn begin(&self) -> bool {
-        self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok()
+        self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | SOON | NOW).then_some(BEGUN)).is_ok()
     }
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
@@ -360,8 +370,9 @@ struct Shared {
 #[derive(Default)]
 struct Queues {
     now: VecDeque<Arc<Made>>,
+    soon: VecDeque<Arc<Made>>,
     ahead: VecDeque<Arc<Made>>,
-    /// Threads that make something ahead now.
+    /// Threads that make something no draw waits for now.
     at_ahead: usize,
     over: bool,
 }
@@ -433,12 +444,23 @@ impl Pipelines {
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
     /// the quad mask; of a compute program its raw version, if it has one ([`super::raw_shadows`]). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
-        self.shared.ask(of, quad, NOW)
+        self.shared.get(of, quad, NOW)
     }
 
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
-        self.shared.ask(of, quad, AHEAD)
+        self.shared.get(of, quad, AHEAD)
+    }
+
+    /// [`Self::get`] without having it made: everything about it but its state.
+    pub(super) fn known(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        self.shared.known(of, quad)
+    }
+
+    /// Has one made that is likely to be wanted in this very frame: before all that is made ahead, behind all that a draw waits for. False: that is not
+    /// needed, or somebody asked for it before.
+    pub(super) fn soon(&self, made: &Arc<Made>) -> bool {
+        made.is_idle() && self.shared.ask(made, SOON)
     }
 
     /// Whether compute program `hash` has a raw version.
@@ -617,16 +639,26 @@ impl Drop for Made {
 }
 
 impl Shared {
-    fn ask(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
+    fn get(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
+        let made = self.known(of, quad);
+        self.ask(&made, urgency);
+        made
+    }
+
+    fn known(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         let quad = quad && of.compute.is_none_or(|h| self.pack.raw(h).is_some());
         let key = key(of, quad);
         let known = lock(&self.all).get(&key).cloned();
-        let made = known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let name = compiled::name(NAMELESS, &key);
             let fresh = Arc::new(self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name)));
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
             lock(&self.all).entry(key).or_insert(fresh).clone()
-        });
+        })
+    }
+
+    /// Whether nobody had asked for it.
+    fn ask(&self, made: &Arc<Made>, urgency: u8) -> bool {
         let before = {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
             let _whole = lock(&made.done);
@@ -640,14 +672,19 @@ impl Shared {
                 }
             }
             if made.failed().is_none() {
-                // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
+                // One that was less urgent so far stands in another queue too: whoever comes to it second finds it begun.
                 let mut q = lock(&self.queues);
-                if urgency == NOW { q.now.push_back(made.clone()) } else { q.ahead.push_back(made.clone()) }
+                match urgency {
+                    NOW => &mut q.now,
+                    SOON => &mut q.soon,
+                    _ => &mut q.ahead,
+                }
+                .push_back(made.clone());
                 drop(q);
                 self.work.notify_one();
             }
         }
-        made
+        before == NOT_ASKED
     }
 
     /// Everything but the pipeline state.
@@ -719,7 +756,8 @@ impl Shared {
     /// A thread's work, until it is over.
     fn make_all(&self) {
         let mut behind = None;
-        while let Some((made, ahead)) = self.next() {
+        while let Some((made, urgency)) = self.next() {
+            let ahead = urgency == AHEAD;
             if behind != Some(ahead) {
                 behind = Some(ahead);
                 // The game's own threads go before work nobody waits for. What a frame stands still for goes before them.
@@ -727,7 +765,7 @@ impl Shared {
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), if ahead { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL }) };
             }
             self.make_one(&made);
-            if ahead {
+            if urgency != NOW {
                 lock(&self.queues).at_ahead -= 1;
                 // (Whoever left the next one to others because too many were at it.)
                 self.work.notify_one();
@@ -735,21 +773,23 @@ impl Shared {
         }
     }
 
-    /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
-    fn next(&self) -> Option<(Arc<Made>, bool)> {
+    /// The first of what draws want, else the first of what they may want soon, else of what is made ahead, and how urgent it is. Waits for one; none
+    /// when it is over.
+    fn next(&self) -> Option<(Arc<Made>, u8)> {
         let mut q = lock(&self.queues);
         loop {
             if q.over {
                 return None;
             }
             if let Some(made) = q.now.pop_front() {
-                return Some((made, false));
+                return Some((made, NOW));
             }
-            if q.at_ahead < self.most_ahead
-                && let Some(made) = q.ahead.pop_front()
-            {
-                q.at_ahead += 1;
-                return Some((made, true));
+            if q.at_ahead < self.most_ahead {
+                let soon = q.soon.pop_front().map(|made| (made, SOON));
+                if let Some(found) = soon.or_else(|| q.ahead.pop_front().map(|made| (made, AHEAD))) {
+                    q.at_ahead += 1;
+                    return Some(found);
+                }
             }
             q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
         }
@@ -1506,9 +1546,9 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&pipelines.get(&with_mask(3), false), &ahead[2]));
         pipelines.get(&with_mask(3), false);
         pipelines.prepare(&with_mask(9), false);
-        let order: Vec<(Arc<Made>, bool)> = (0..5).map(|_| pipelines.shared.next().unwrap()).collect();
-        for ((made, was_ahead), (want, ahead_too)) in order.iter().zip([(&wanted, false), (&ahead[2], false), (&ahead[0], true), (&ahead[1], true), (&ahead[2], true)]) {
-            assert!(Arc::ptr_eq(made, want) && *was_ahead == ahead_too);
+        let order: Vec<(Arc<Made>, u8)> = (0..5).map(|_| pipelines.shared.next().unwrap()).collect();
+        for ((made, how), (want, urgency)) in order.iter().zip([(&wanted, NOW), (&ahead[2], NOW), (&ahead[0], AHEAD), (&ahead[1], AHEAD), (&ahead[2], AHEAD)]) {
+            assert!(Arc::ptr_eq(made, want) && *how == urgency);
             pipelines.shared.make_one(made);
         }
         // Made once though it came twice.
@@ -1642,6 +1682,44 @@ pub(crate) mod tests {
         assert_eq!(how.recv().unwrap(), (false, true));
         let s = pipelines.stats();
         assert_eq!((s.made, s.gone, s.waiting, going()), (2, 1, 0, 1));
+    }
+
+    /// What a draw waits for comes first, then what the draws behind it may want, then what is made ahead; and one that a draw comes to meanwhile goes to
+    /// the front.
+    #[test]
+    fn what_may_be_wanted_soon_stands_between() {
+        let (Some(device), Some(pack)) = (device(), small_pack("soon")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let of = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let ahead = pipelines.prepare(&of(1), false);
+        let soon = [2, 3].map(|m| pipelines.known(&of(m), false));
+        assert_eq!(pipelines.stats().waiting, 1);
+        assert_eq!([&soon[0], &soon[1], &soon[0], &ahead].map(|m| pipelines.soon(m)), [true, true, false, false]);
+        let now = pipelines.get(&of(4), false);
+        assert!(Arc::ptr_eq(&pipelines.get(&of(3), false), &soon[1]));
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            // (One that stands in two queues is begun once.)
+            let (made, urgency) = pipelines.shared.next().unwrap();
+            order.extend(made.begin().then_some((made.name(), urgency)));
+        }
+        assert_eq!(order, [(now.name(), NOW), (soon[1].name(), NOW), (soon[0].name(), SOON), (ahead.name(), AHEAD)]);
+    }
+
+    /// Who misses one asks for those that were drawn with beside it in earlier runs, each once, and for no others.
+    #[test]
+    fn what_was_drawn_with_beside_a_missed_one_is_asked_for_with_it() {
+        use super::super::ahead::{BESIDE, Beside};
+        let (Some(device), Some(pack)) = (device(), small_pack("beside")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let of = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let all: Vec<_> = (1..=4 * BESIDE as u32).map(|m| (of(m), false)).collect();
+        let beside = Beside::new(all.iter(), &pipelines);
+        assert_eq!(pipelines.stats().waiting, 0);
+        let missed = |mask: usize| beside.ask(&pipelines.get(&of(mask as u32), false), &pipelines) as usize;
+        assert_eq!([2 * BESIDE, 2 * BESIDE, 2 * BESIDE + 1].map(missed), [2 * BESIDE, 0, 1]);
+        // The last has neighbours on one side, and the first two of them were asked for; one that is not in the list has none.
+        assert_eq!([4 * BESIDE, 4 * BESIDE + 1].map(missed), [BESIDE - 2, 0]);
     }
 
     /// Draws on several threads want pipelines while others go: none is left out, and none has a state that is gone.
