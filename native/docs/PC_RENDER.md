@@ -760,6 +760,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
+| `LARP_PC_RENDER_LOOK=scene` | with a `shot`: which structures there are for rays, of how many triangles (`-structures.txt`), and the lists of what stands where (`-top-….bin`): some hundred KiB, where `rays` keeps all of their memory |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow) |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |

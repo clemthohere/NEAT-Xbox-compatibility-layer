@@ -235,7 +235,7 @@ impl Recorder {
                 self.micromaps();
             }
             r.rays.counts.recording.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
-            if listing::rays() {
+            if listing::scene() {
                 for job in jobs.iter().filter(|j| j.of.kind == TOP) {
                     let mut instances = vec![0u8; 64 * job.of.count as usize];
                     if r.space.read(r.space.title_address(job.of.at), instances.as_mut_ptr(), instances.len() as u64) {
@@ -258,7 +258,11 @@ impl Recorder {
     pub(crate) unsafe fn keep_rays(&mut self) {
         // SAFETY: the caller's; buffers that live as long as the renderer.
         unsafe {
-            if !listing::rays() || !self.begin() {
+            if !listing::scene() || !self.begin() {
+                return;
+            }
+            listing::lay("-structures.txt".into(), self.shared().rays.text().into_bytes());
+            if !listing::rays() {
                 return;
             }
             self.barriers();
@@ -268,7 +272,6 @@ impl Recorder {
             for (end, buffer, bytes) in r.rays.all() {
                 listing::keep(&list, &r.device, end.into(), buffer, 0, bytes);
             }
-            listing::lay("-structures.txt".into(), r.rays.text().into_bytes());
             listing::lay("-past.txt".into(), r.rays.past().into_bytes());
             self.tracker.memory();
             self.worked = true;
@@ -356,7 +359,8 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         // (The word behind the triangles is the entry of the leaves.)
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 3) + 4 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, sizes, small: again && before.is_some_and(|b| b.small) };
+        let leafy = geometries.iter().filter(|g| !g.solid()).map(Geometry::triangles).sum();
+        let is = Built { flags: job.of.wanted(), sum, sizes, small: again && before.is_some_and(|b| b.small), of: [job.of.count, triangles, leafy], file: job.of_file };
         // SAFETY: the caller's.
         let leaf = all.micromaps().filter(|_| !top && !again).and_then(|m| unsafe { m.wants(&job.of, &geometries) });
         let entry = if again { all.leaf_of(job.to) } else { leaf.as_ref().map(|l| l.entry) };

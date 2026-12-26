@@ -161,6 +161,10 @@ impl Geometry {
     pub(super) fn turned(&self) -> bool {
         self.of_triangles() && self.0[6] & 0x8000 != 0
     }
+    /// Rays stop at its triangles without asking the program.
+    pub(super) fn solid(&self) -> bool {
+        self.0[0] >> 32 & 1 != 0
+    }
     pub(super) fn packed(&self) -> bool {
         self.of_triangles() && self.formats().0 == PACKED
     }
@@ -249,6 +253,10 @@ pub(super) struct Built {
     pub(super) sizes: [u64; 3],
     /// Made smaller since.
     pub(super) small: bool,
+    /// How many geometries (or instances) it is of, how many triangles, and how many of those are not solid.
+    pub(super) of: [u32; 3],
+    /// Its geometry came with one of the game's files.
+    pub(super) file: bool,
 }
 
 /// Memory of one structure.
@@ -745,7 +753,11 @@ impl Rays {
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
-            let built = t.built.map_or("not built".into(), |b| format!("flags {:#x}{}", b.flags, if b.small { " made smaller" } else { "" }));
+            let built = t.built.map_or("not built".into(), |b| {
+                let [parts, triangles, leafy] = b.of;
+                let from = if b.file { " of a file" } else { "" };
+                format!("flags {:#x}{}{from} of {parts}: {triangles} triangles, {leafy} not solid", b.flags, if b.small { " made smaller" } else { "" })
+            });
             let beside = t.beside.map_or("nothing beside".into(), |(place, bytes)| format!("beside {place:#x}+{bytes:#x}"));
             text.push_str(&format!("{:#x} {:#x} {built} {beside}\n", self.structures.va + at, t.len));
         }
