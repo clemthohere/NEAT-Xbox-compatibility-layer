@@ -57,7 +57,6 @@ programs! {
     // The rays, one bounce of all of them after the other.
     Tally "tally" None,
     TallyMore "tallyMore" None,
-    TallyNone "tallyNone" None,
     Aim "aim" None,
     Shoot "shoot" None,
     Shade "shade" None,
@@ -311,13 +310,19 @@ impl<'a> Run<'a> {
         unsafe { self.list.SetComputeRoot32BitConstants(0, &[word], at) };
     }
 
-    /// Runs one, and lets nothing after it begin before it is done.
-    unsafe fn go(&self, program: Program, [x, y, z]: [u32; 3]) {
+    /// Runs one beside what comes next: neither reads what the other writes.
+    unsafe fn beside(&self, program: Program, [x, y, z]: [u32; 3]) {
         // SAFETY: the root signature is the program's.
         unsafe {
             self.list.SetPipelineState(self.own.state(program));
             self.list.Dispatch(x, y, z);
         }
+    }
+
+    /// Runs one, and lets nothing after it begin before it is done.
+    unsafe fn go(&self, program: Program, groups: [u32; 3]) {
+        // SAFETY: as in `beside`.
+        unsafe { self.beside(program, groups) };
         done(self.list);
     }
 
@@ -362,22 +367,22 @@ impl<'a> Run<'a> {
     }
 
     /// Everything that waits in the row of rays goes its way: what each meets, its colour, the sun behind leaves, and on from there.
-    unsafe fn rays(&mut self, names: [&'static str; 4]) {
+    unsafe fn rays(&mut self) {
         // SAFETY: as in `go`.
         unsafe {
-            (self.mark)(names[0]);
+            (self.mark)("paths: shoot");
             self.count(Program::Tally);
             self.as_counted(Program::Shoot, Orders::Rays, 0);
-            (self.mark)(names[1]);
+            (self.mark)("paths: shade");
             self.shade(false);
             counted(self.list, false);
             self.count(Program::TallyMore);
             self.shade(true);
             counted(self.list, false);
-            (self.mark)(names[2]);
+            (self.mark)("paths: leaf sun");
             self.count(Program::TallyMore);
             self.as_counted(Program::LeafSun, Orders::Rays, 16);
-            (self.mark)(names[3]);
+            (self.mark)("paths: go on");
             self.as_counted(Program::GoOn, Orders::Rays, 32);
             counted(self.list, false);
         }
@@ -397,32 +402,34 @@ impl<'a> Run<'a> {
             }
             self.go(Program::Settings, [1; 3]);
             self.go(Program::Ready, [1; 3]);
-            if words[14] & HINTED != 0 {
-                (self.mark)("paths: hints");
-                self.go(Program::Hints, [256, (HINTS / 256) as u32, 1]);
+            // None of these three needs another: from where light comes, the lamps near each place, the cells whose turn it is.
+            let (hinted, cells) = (words[14] & HINTED != 0, words[14] & CACHE != 0);
+            (self.mark)("paths: hints, lamps, cells");
+            if hinted {
+                self.beside(Program::Hints, [256, (HINTS / 256) as u32, 1]);
             }
             if words[14] & GRID != 0 {
-                (self.mark)("paths: grid of lamps");
-                self.go(Program::Grid, GRID_GROUPS);
+                self.beside(Program::Grid, GRID_GROUPS);
             }
-            if words[14] & CACHE != 0 {
-                (self.mark)("paths: cells find");
-                self.go(Program::CellsFind, [(CELLS / 64) as u32, 1, 1]);
-                (self.mark)("paths: cells aim");
-                self.go(Program::CellsAim, LIT);
-                self.rays(["paths: cells shoot", "paths: cells shade", "paths: cells leaf sun", "paths: cells go on"]);
-                (self.mark)("paths: cells settle");
-                self.go(Program::CellsSettle, LIT);
-                self.go(Program::TallyNone, [1; 3]);
+            if cells {
+                self.beside(Program::CellsFind, [(CELLS / 64) as u32, 1, 1]);
             }
+            done(self.list);
+            // The cells' rays and the picture's have places of their own in one row.
             (self.mark)("paths: aim");
+            if cells {
+                self.beside(Program::CellsAim, LIT);
+            }
             self.picture(Program::Aim);
             for part in 0..RAYS as u32 {
                 self.word(6, words[6] | part << 24);
-                self.rays(["paths: shoot", "paths: shade", "paths: leaf sun", "paths: go on"]);
+                self.rays();
             }
             self.word(6, words[6]);
             (self.mark)("paths: settle");
+            if cells {
+                self.beside(Program::CellsSettle, LIT);
+            }
             self.picture(Program::Settle);
             (self.mark)("paths: choose");
             self.picture(Program::Choose);
@@ -432,8 +439,7 @@ impl<'a> Run<'a> {
             (self.mark)("paths: haze and mix");
             self.word(0, words[0].min(2));
             self.word(11, HAZE.to_bits());
-            self.list.SetPipelineState(self.own.state(Program::Fog));
-            self.list.Dispatch(16, 9, 6);
+            self.beside(Program::Fog, [16, 9, 6]);
             self.word(0, words[0]);
             self.word(11, words[11]);
             self.picture(Program::Mix);

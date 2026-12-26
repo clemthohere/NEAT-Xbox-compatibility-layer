@@ -129,8 +129,9 @@ uint heldAt(uint index, uint side) { return OFF_HELD + (side * PIXELS + index) *
 #define OFF_LIT (OFF_PLACE + CELLS * 16u)
 #define OFF_TODO (OFF_LIT + CELLS * 32u)
 #define TODO_MAX 131072u
-// The rays of the picture, all in one row for the small programs that follow
-// each other (stages.hlsl): a header of 64 bytes (how many; from 16 how many
+// The rays of the frame, all in one row for the small programs that follow each
+// other (stages.hlsl), those of the light cache's cells first: a header of 64 bytes
+// (how many of the picture; from 16 how many
 // leaves ask for the sun, how many ways go on, how many rays all pixels asked
 // for with every way they should have, the same of the last frame), then 8 bytes each: pixel (23
 // bits), kind (2), which of its kind (3), 1 << 28 if its light is known; the
@@ -212,7 +213,11 @@ uint fitAt(uint2 tile, uint width) { return OFF_FIT + (tile.y * ((width + 7u) >>
 // then twice 8 bytes a pixel that are kept.
 // This frame's half holds the title's surface until "waterMix" is done with it.
 #define OFF_WATER (OFF_RISE + 16u + PIXELS / 4u + 16384u)
-#define OFF_END (OFF_WATER + 256u + PIXELS * 16u)
+// For each cell that gets light in this frame: the place its rays start from (what
+// they meet moves the cells' own), 16 bytes, and the hint they went by, 4.
+#define OFF_FROM (OFF_WATER + 256u + PIXELS * 16u)
+#define OFF_WENT (OFF_FROM + TODO_MAX * 16u)
+#define OFF_END (OFF_WENT + TODO_MAX * 4u)
 float fogDepth(float k) { return FOG_NEAR * pow(FOG_FAR / FOG_NEAR, k / float(FOG_Z)); }
 float fogSlice(float z) { return float(FOG_Z) * log2(max(z, FOG_NEAR) / FOG_NEAR) / log2(FOG_FAR / FOG_NEAR); }
 // 9216: 32 dwords, the title's lamps taken over; 9344 count and 64 marks of the

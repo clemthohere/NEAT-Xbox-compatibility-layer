@@ -17,7 +17,6 @@ path skin skin
 path fog fog
 stages tally tally
 stages tallyMore tallyMore
-stages tallyNone tallyNone
 stages cellsAim cellsAim
 stages cellsSettle cellsSettle
 stages hints hints

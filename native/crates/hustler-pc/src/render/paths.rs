@@ -58,7 +58,7 @@ impl Size {
         let glass = seen + 256 + n / 4 * 16 + 16384 * 16 + n / 4 * 3 + 49152 + 17664 + 133120;
         let rise = glass + 256 + n * 20 + n / 8 + 8192 + 4096;
         let sea = rise + 16 + n / 4 + 16384;
-        Areas { face: FACE, light: FACE + n * 16, mirrored: FACE + n * 24, sun: FACE + n * 36, stuff, glass, rise, sea, end: sea + 256 + n * 16 }
+        Areas { face: FACE, light: FACE + n * 16, mirrored: FACE + n * 24, sun: FACE + n * 36, stuff, glass, rise, sea, end: sea + 256 + n * 16 + CELLS_LIT * 20 }
     }
 }
 
@@ -538,7 +538,7 @@ mod tests {
             let water = rise + 16 + n / 4 + 16384;
             let a = size.areas();
             assert_eq!([a.face, a.light, a.mirrored, a.sun, a.stuff], [65536, light, glow, sun, stuff]);
-            assert_eq!([a.glass, a.rise, a.sea, a.end], [glass, rise, water, water + 256 + n * 16]);
+            assert_eq!([a.glass, a.rise, a.sea, a.end], [glass, rise, water, water + 256 + n * 16 + 131072 * 20]);
             assert!(a.end < 1 << 32, "the programs count its bytes in 32 bits");
         }
     }
