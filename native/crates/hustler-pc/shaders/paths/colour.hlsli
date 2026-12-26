@@ -439,6 +439,24 @@ float3 person(uint record, uint instance, uint how)
     if (third != 255u) colour = lerp(colour, p.SampleLevel(wrapLinear, float2(along, step_ * (0.5 + float(third))), 0.0).rgb, m.z);
     return colour;
 }
+// Things without pictures: each part has a colour of its own, in rows of 64 bytes that the thing
+// brings along. Those of things that bring none lie in a table of the title's we do not have.
+bool said(uint number, uint instance, out float3 colour)
+{
+    colour = 0.0;
+    uint rows = rawWord(gLists.zw, ((instance >> 10) & 8191u) * 68u + 56u), at = (instance & 1023u) * 64u + 52u;
+    if (rows == 0xffffffffu) { unruled(number); return false; }
+    if (rows >> 31)
+    {
+        uint slot = rows & 0x7ffffffu;
+        if (slot == 0u || slot >= 606782u) return false;
+        ByteAddressBuffer own = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+        rows = own.Load(at + shiftOf(slot));
+    }
+    else rows = matWord(rows + at);
+    colour = bytes4(rows).rgb / 255.0;
+    return true;
+}
 // False where the material's program is not one of those known.
 bool titleColour(uint4 head, uint record, uint instance, float u, out float3 colour)
 {
@@ -473,7 +491,14 @@ bool titleColour(uint4 head, uint record, uint instance, float u, out float3 col
     if (kind == 6u) { colour = person(record, instance, rule >> 3); return true; }
     if (kind == 3u) { colour = walls(list, constants, uv0, u, rule >> 3); return true; }
 #endif
-    if (kind == 7u) { colour = tap(matWord(list), uv0, float4(0.3, 0.3, 0.3, 1)).rgb; return true; }
+    if (kind == 7u)
+    {
+        if (rule & 128u) return said(number, instance, colour);
+        colour = tap(matWord(list + ((rule >> 3) & 7u) * 4u), uv0, float4(0.3, 0.3, 0.3, 1)).rgb;
+        // Ground of two sorts: how much of the second, the vertices' green says.
+        if (rule & 64u) colour = lerp(colour, tap(matWord(list + 28u), coordinates(16u), float4(0.3, 0.3, 0.3, 1)).rgb, vertexColour(48u).g);
+        return true;
+    }
     uint row = tintRow(instance, constants);
 #ifndef LIGHT_ONES
     if (kind == 2u) { colour = layered(list, constants, uv0, row, rule >> 3); return true; }

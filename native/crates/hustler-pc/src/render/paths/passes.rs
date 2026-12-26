@@ -79,7 +79,6 @@ programs! {
     GlassFind "glassFind" None,
     GlassTally "glassTally" None,
     GlassTrace "glassTrace" None,
-    GlassMix "glassMix" None,
     WaterFind "waterFind" None,
     WaterTally "waterTally" None,
     WaterTrace "waterTrace" None,
@@ -479,8 +478,7 @@ impl<'a> Run<'a> {
     /// What the engine's pass over them reads was taken over.
     pub(crate) unsafe fn panes(self, wet: bool, words: &[u32; 16]) {
         use Program::*;
-        let (orders, [find, tally, trace, mix]) =
-            if wet { (Orders::Water, [WaterFind, WaterTally, WaterTrace, WaterMix]) } else { (Orders::Glass, [GlassFind, GlassTally, GlassTrace, GlassMix]) };
+        let (orders, [find, tally, trace]) = if wet { (Orders::Water, [WaterFind, WaterTally, WaterTrace]) } else { (Orders::Glass, [GlassFind, GlassTally, GlassTrace]) };
         // SAFETY: the caller's.
         unsafe {
             (self.mark)(if wet { "paths: water" } else { "paths: glass" });
@@ -493,7 +491,9 @@ impl<'a> Run<'a> {
             self.count(tally);
             self.as_counted(trace, orders, 0);
             // (Of water not every pixel has a ray, but each is mixed.)
-            self.as_counted(mix, orders, if wet { 16 } else { 0 });
+            if wet {
+                self.as_counted(WaterMix, orders, 16);
+            }
             counted(self.list, false);
         }
     }

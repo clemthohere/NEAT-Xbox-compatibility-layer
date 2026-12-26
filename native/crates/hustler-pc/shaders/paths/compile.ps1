@@ -79,7 +79,6 @@ pane waterPut waterPut -DPUT -DWATER
 glass glassFind glassFind
 glass glassTally glassTally
 glass glassTrace glassTrace
-glass glassMix glassMix
 glass waterFind waterFind -DWATER
 glass waterTally waterTally -DWATER
 glass waterTrace waterTrace -DWATER

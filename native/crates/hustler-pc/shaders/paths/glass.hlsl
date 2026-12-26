@@ -7,8 +7,8 @@
 //  glassFind   the pixels that show glass, in one row (and "grid", trace.hlsl)
 //  glassTally  how many groups those are
 //  glassTrace  what each mirrors
-//  glassMix    that with the last few frames', for the title's picture
-// With -DWATER the same for the sea, rivers and pools (waterFind and so on):
+// With -DWATER the same for the sea, rivers and pools (waterFind and so on), and
+//  waterMix    that with the last few frames', for the title's picture:
 // the low two bits of "samples" are then 1 for a way out of every pixel in every
 // frame, 2 for one out of every other, in turn; the next six say how much of what
 // lies under it is ours (in 63rds), the eight after them how much stronger it mirrors
@@ -20,7 +20,6 @@
 #define glassFind waterFind
 #define glassTally waterTally
 #define glassTrace waterTrace
-#define glassMix waterMix
 #ifndef WATER_MORE
 #define WATER_MORE (float((samples >> 8) & 255u) / 16.0)
 #endif
@@ -66,24 +65,15 @@
 #define G_PANE (G_LIST + PIXELS * 4u)
 #define G_RAW (G_PANE + PIXELS * 8u)
 #define NO_GLASS 0xffffffffu
-// How many frames a pane that rests remembers, and how much further than its
-// neighbours of this frame what it remembers may be off.
-#ifndef GLASS_TURNS
-#define GLASS_TURNS 14u
-#endif
-#ifndef GLASS_LOOSE
-#define GLASS_LOOSE 1.0
-#endif
 uint rawAt(uint i) { return G_RAW + i * 8u; }
 #ifdef WATER
+// How many frames rough water remembers.
+#define WATER_TURNS 14.0
 // How far away what it mirrors is; above it, for rr_decode.hlsl, how much of the
 // light in the water itself the sun's shadow leaves (8 bits), 1 if known, and the
 // root of its mirror's share (7 bits).
 float awayOf(uint v) { return f16tof32(v); }
 uint oldAt(uint i, uint side) { return G(256u) + (side * PIXELS + i) * 8u; }
-#else
-float awayOf(uint v) { return asfloat(v); }
-uint oldAt(uint i, uint side) { return G_RAW + PIXELS * 8u + (side * PIXELS + i) * 8u; }
 #endif
 static uint2 gOut;
 static uint gTurn;
@@ -144,9 +134,8 @@ void glassFind(uint3 id : SV_DispatchThreadID)
     world.Store(rawAt(index), NO_GLASS);
 #ifdef WATER
     if (waits) world.Store(G_LIST + (PIXELS - 1u - last) * 4u, index);
-    if (!here && !waits)
+    if (!here && !waits) world.Store(oldAt(index, gTurn & 1u) + 4u, 0u);
 #endif
-    world.Store(oldAt(index, gTurn & 1u) + 4u, 0u);
     if (here) world.Store(G_LIST + first * 4u, index);
 }
 [RootSignature(RS)]
@@ -331,33 +320,25 @@ void glassTrace(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (rays && WaveIsFirstLane()) world.InterlockedAdd(OFF_CNT, rays, unused);
 }
 
+#ifdef WATER
 // Into a few steps of brightness, so that one bright dot does not rule.
 float3 even_(float3 c) { return c / (1.0 + lum(c) / gLevel); }
 float3 uneven(float3 c) { return c / max(1.0 - lum(c) / gLevel, 1e-3); }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void glassMix(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void waterMix(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     glassHeader();
     uint k = (group.y * 256u + group.x) * 64u + lane;
     uint firsts = min(world.Load(G(176)), PIXELS);
-#ifdef WATER
     if (k >= min(firsts + world.Load(G(180)), PIXELS)) return;
     uint index = world.Load(G_LIST + (k < firsts ? k : PIXELS - 1u - (k - firsts)) * 4u), side = gTurn & 1u;
-#else
-    if (k >= firsts) return;
-    uint index = world.Load(G_LIST + k * 4u), side = gTurn & 1u;
-#endif
     int2 id = int2(index % gOut.x, index / gOut.x);
     uint2 raw = world.Load2(rawAt(index));
     float z, rough; float3 n;
     if (!pane(uint2(id), z, n, rough)) return;
     bool own = raw.x != NO_GLASS;
-#ifdef WATER
     if (!own) raw.y = 0x7bffu;
-#else
-    if (!own) return;
-#endif
     float3 now = own ? even_(unpack9(raw.x)) : 0.0, sum = 0.0, squares = 0.0;
     float many = 0.0;
     [loop] for (int y = -1; y <= 1; y++) [loop] for (int x = -1; x <= 1; x++)
@@ -368,17 +349,13 @@ void glassMix(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         if (v.x == NO_GLASS) continue;
         float3 c = even_(unpack9(v.x));
         sum += c; squares += c * c; many += 1.0;
-#ifdef WATER
         if (!own) raw.y = f32tof16(min(awayOf(raw.y), awayOf(v.y)));
-#endif
     }
-#ifdef WATER
     // No ray of its own, nor beside it: it waits for the next frame.
     if (many < 1.0) { world.Store2(oldAt(index, side), 0u); return; }
     if (!own) now = sum / many;
-#endif
     float3 mean = sum / many, wide = sqrt(max(squares / many - mean * mean, 0.0)) * 1.5 + 0.01 * mean;
-    // What a pane mirrors lies as far behind it as it is before it: there the
+    // What water mirrors lies as far behind it as it is before it: there the
     // last frame saw it as well.
     float3 p = outRay(uint2(id)) * z, v = normalize(p);
     Camera old = seenFrom(G(96));
@@ -394,27 +371,16 @@ void glassMix(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         {
             uint2 had = world.Load2(oldAt(uint(q.y) * gOut.x + uint(q.x), side ^ 1u));
             float2 uv = (float2(q) + 0.5) / float2(gOut);
-            // The same pane?
+            // The same water?
             float3 there = (old.x * (uv.x * 2.0 - 1.0) + old.y * (1.0 - 2.0 * uv.y) + old.z) * f16tof32(had.y) - step_;
             uint few = had.y >> 26;
             float3 m = unpackNormal(((had.y >> 16) & 31u) << 11 | 1024u | ((had.y >> 21) & 31u) << 27 | 0x4000000u);
             if (few > 0u && abs(dot(there - p, n)) < 0.02 + 0.01 * z && abs(dot(m, n)) > 0.9)
             {
-                turns = float(min(few, GLASS_TURNS));
-#ifdef WATER
+                turns = min(float(few), WATER_TURNS);
                 // Waves never stay: with the last frames' in it, ripples run into one
                 // another. Only what spreads so far that its rays differ needs them.
                 if (own) turns *= smoothstep(0.2, 0.45, rough);
-#endif
-#ifndef WATER
-                // A lamp far away is smaller than a pixel: one frame's ray meets it, the
-                // next one's does not. What was there stays then, as long as the pane's
-                // rays lead to the same place: else such lamps blink.
-                float still_ = 1.0 - smoothstep(0.25, 1.5, length((float2(dot(far, yz), -dot(far, zx)) * det / c * 0.5 + 0.5) * float2(gOut) - (float2(id) + 0.5)));
-                wide *= 1.0 + GLASS_LOOSE * still_;
-                wide += GLASS_LOOSE * still_ * 0.25 * even_(unpack9(had.x));
-                turns = min(turns, lerp(5.0, float(GLASS_TURNS), still_));
-#endif
                 light = lerp(clamp(even_(unpack9(had.x)), mean - wide, mean + wide), now, (own ? 1.0 : 0.35) / (turns + 1.0));
             }
         }
@@ -424,3 +390,4 @@ void glassMix(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint e = packNormal(n);
     world.Store2(oldAt(index, side), uint2(pack9(light), f32tof16(min(z, 65000.0)) | ((e >> 11) & 31u) << 16 | ((e >> 27) & 31u) << 21 | uint(turns + 1.0) << 26));
 }
+#endif

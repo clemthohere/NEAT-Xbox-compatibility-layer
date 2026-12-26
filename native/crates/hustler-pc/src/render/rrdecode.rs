@@ -147,6 +147,8 @@ fn paths_source(size: Size) -> String {
         ("RAISE_FROM", at.rise),
         ("SEA_AT", at.sea),
         ("SEA_PIXELS", size.pixels()),
+        ("PANES_AT", at.glass),
+        ("PANE_PIXELS", size.pixels()),
     ];
     let mut source = format!("#define PATHS 1\n#define {ENTRY} {}\n", PATHS_ENTRIES[size as usize]);
     numbers.iter().for_each(|(name, at)| source += &format!("#define {name} {at}u\n"));

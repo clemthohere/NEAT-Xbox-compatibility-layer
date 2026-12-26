@@ -74,6 +74,33 @@ RWByteAddressBuffer paths : register(u7);
 #define RAISE paths
 #define RAISE_FACE FACE_AT
 #include "paths/raise.hlsli"
+
+uint index_of(uint2 pixel)
+{
+    return pixel.y * width + pixel.x;
+}
+
+// Whether the glass of this frame mirrors what rays of ours found (paths/glass.hlsl): the engine's pass
+// that rrhit.rs knows glass by does not run then. The glass may come before the frame is counted.
+static bool own_panes = false;
+bool find_panes()
+{
+    return paths.Load(0) - paths.Load(PANES_AT + 184u) <= 1u && all(paths.Load2(PANES_AT + 16u) == uint2(width, height));
+}
+
+// The pane there, as glass_in has it.
+uint2 pane_at(uint2 pixel)
+{
+    return paths.Load2(PANES_AT + 256u + PANE_PIXELS * 4u + index_of(pixel) * 8u);
+}
+
+// How far its ray went; FAR if it left the scene, 0 for none.
+float pane_distance(uint2 pixel)
+{
+    uint2 found = paths.Load2(PANES_AT + 256u + PANE_PIXELS * 12u + index_of(pixel) * 8u);
+    float away = asfloat(found.y);
+    return found.x == 0xffffffffu ? 0.0 : away > 5000.0 ? FAR : max(away, 1e-3);
+}
 #endif
 
 // Depth as rz: 1 at the near plane, 0 at the far one.
@@ -210,9 +237,17 @@ Layer layer_at(int2 p, float rz)
             l.f0 = 0.02;
         }
     }
-    [branch] if ((layers & LAYER_GLASS) != 0u)
+    bool panes = (layers & LAYER_GLASS) != 0u;
+#ifdef PATHS
+    panes = panes || own_panes;
+#endif
+    [branch] if (panes)
     {
         uint2 g = glass_in.Load(p3);
+#ifdef PATHS
+        if (own_panes)
+            g = pane_at((uint2)p);
+#endif
         float grz = rz_of(asfloat(g.y));
         if ((g.x & 0xffffffu) != 0u && grz > 0.0 && grz >= rz * 0.999 && (!l.on || grz >= l.rz))
         {
@@ -272,6 +307,10 @@ static const int2 AROUND[24] = {
 // for a ray that left the scene, 0 for none (Beer's search).
 float layer_distance(int2 p, bool glass, float3 n)
 {
+#ifdef PATHS
+    [branch] if (glass && own_panes)
+        return pane_distance((uint2)p);
+#endif
     uint2 size = uint2(width, height);
     uint2 grid = uint2(0u, 0u);
     [branch] if (glass)
@@ -383,11 +422,6 @@ float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, float 
 bool traced()
 {
     return paths.Load(16) == width && paths.Load(20) == height;
-}
-
-uint index_of(uint2 pixel)
-{
-    return pixel.y * width + pixel.x;
 }
 
 // How far away the mirrored rays of this very pixel ended; FAR for those that left the scene.
@@ -522,7 +556,12 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     bool sky = with_depth ? sky_rz <= 0.0 : clear;
     // Water or glass in front of the G-buffer's surface or the sky: the pixel's surface is the layer's.
     Layer layer = no_layer(0.0);
-    [branch] if (with_depth && (layers & (LAYER_WATER | LAYER_GLASS)) != 0u)
+    bool layered = (layers & (LAYER_WATER | LAYER_GLASS)) != 0u;
+#ifdef PATHS
+    own_panes = find_panes();
+    layered = layered || own_panes;
+#endif
+    [branch] if (with_depth && layered)
         layer = layer_at(int2(id.xy), sky_rz);
     float marked = 1.0;
     if ((layers & LAYER_ASIDE) != 0u)

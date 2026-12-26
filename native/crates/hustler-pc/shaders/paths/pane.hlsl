@@ -52,13 +52,16 @@ void glassPut(uint3 id : SV_DispatchThreadID)
 {
     uint2 size = world.Load2(G(16));
     if (any(id.xy >= size)) return;
-    uint2 v = world.Load2(G(256) + PIXELS * 20u + ((world.Load(G(0)) & 1u) * PIXELS + id.y * size.x + id.x) * 8u);
-    if (v.y >> 26 == 0u) return;
-    if (cbMain_d[42].x != 0u) itsPacked[id.xy] = asfloat(v.x).xxxx;
+    // Each pane has what its own ray found in this very frame: Ray Reconstruction,
+    // told of the pane and of how far the ray went (rr_decode.hlsl), keeps it sharp.
+    // Mixed with the frames before, writing in a window could not be read.
+    uint v = world.Load(G(256) + PIXELS * 12u + (id.y * size.x + id.x) * 8u);
+    if (v == 0xffffffffu) return;
+    if (cbMain_d[42].x != 0u) itsPacked[id.xy] = asfloat(v).xxxx;
     else
     {
-        float s = exp2(float(v.x >> 27) - 24.0);
-        itsFloat[id.xy] = float4(float3(v.x & 511u, (v.x >> 9) & 511u, (v.x >> 18) & 511u) * s, 0.0);
+        float s = exp2(float(v >> 27) - 24.0);
+        itsFloat[id.xy] = float4(float3(v & 511u, (v >> 9) & 511u, (v >> 18) & 511u) * s, 0.0);
     }
 }
 #elif defined(TILES)
@@ -156,6 +159,7 @@ void newFrame(uint2 size, uint2 its)
         world.Store4(OFF_PATH + 600u, uint4(many, size.x | size.y << 16, its.x | its.y << 16,
             uint(cbMain_d[42].x != 0u) | uint(known) << 1 | uint(world.Load(40) == world.Load(0)) << 2 | uint(lampsNow) << 3));
         world.Store(OFF_PATH + 616u, asuint(length(step_)));
+        world.Store(G(184), world.Load(0)); // the frame before, which counts this one yet: for rr_decode.hlsl
         MARK(13u)
 #endif
 }
