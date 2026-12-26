@@ -11,10 +11,10 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hasher;
 use std::ops::Not;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -309,6 +309,8 @@ pub(crate) struct Counts {
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
+    /// Those nobody told us of that the engine's own books had ([`Rays::found`]).
+    found: AtomicU64,
 }
 
 /// See the module.
@@ -335,6 +337,10 @@ pub(crate) struct Rays {
     not_again: u32,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Where the engine keeps the allocator its stretch is dealt out by (0: nobody said).
+    allocator: AtomicUsize,
+    /// What ended last, for whoever finds an address without a structure: in which frame, why, and where.
+    ends: Mutex<VecDeque<(u64, &'static str, u64)>>,
     /// What a card knows of the holes in leaves (none: it cannot, or is not to).
     micromaps: Option<Micromaps>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
@@ -472,6 +478,8 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            allocator: AtomicUsize::new(0),
+            ends: Mutex::default(),
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -568,7 +576,7 @@ impl Rays {
     /// A stretch the engine deals out by itself: memory comes behind the pieces.
     pub(crate) fn take_stretch(&self, bytes: u64) -> Option<u64> {
         let at = self.structures.take_bare(bytes)?;
-        self.dealt.lock().unwrap_or_else(|e| e.into_inner()).push((at, bytes));
+        self.stretches().push((at, bytes));
         Some(self.structures.va + at)
     }
 
@@ -587,36 +595,138 @@ impl Rays {
         let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
+            self.ended(at, "another one began there");
             self.leaves(at, &t, self.frame.load(Relaxed));
         }
         true
     }
 
-    /// The engine gives an address back (`why`: for whoever looks at it later). `true`: it was ours to deal out, and nobody else has to hear
-    /// of it.
+    /// The engine gives a structure's address back (`why`: for whoever looks at it later). `true`: it was ours to deal out, and nobody else has
+    /// to hear of it.
     pub(crate) fn given_back(&self, address: u64, why: &'static str) -> bool {
         if !self.holds(address) {
             return false;
         }
         let at = address - self.structures.va;
-        self.notes(why, at, 0);
-        let now = self.frame.load(Relaxed);
-        // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
+        self.ended(at, why);
         let gone = self.taken().remove(&at);
         if let Some(t) = gone {
-            self.leaves(at, &t, now);
+            self.leaves(at, &t, self.frame.load(Relaxed));
             return !t.dealt;
         }
-        let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = stretches.iter().position(|s| s.0 == at) {
-            let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
-            left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
-            self.structures.leave_bare(at, bytes, now);
-            return true;
-        }
         // (A piece nobody told us of is the engine's own to give back.)
-        !stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
+        self.stretch_at(at).is_none()
+    }
+
+    /// The engine gives an address back that may be a whole stretch's. `true`: it was, and the stretch is ours again.
+    ///
+    /// The first piece of a stretch begins where the stretch does, and is given back by the same call. The engine's own books tell which of
+    /// the two is meant: it gives a stretch back when nothing of it is dealt out any more. Without them the first piece is what we know of.
+    pub(crate) fn stretch_back(&self, address: u64) -> bool {
+        if !self.holds(address) {
+            return false;
+        }
+        let at = address - self.structures.va;
+        let Some((_, bytes)) = self.stretch_at(at).filter(|s| s.0 == at) else { return false };
+        let its = at..at + bytes;
+        let all = match self.dealt_out(address) {
+            Some(0) => {
+                let pieces: Vec<u64> = self.taken().keys().copied().filter(|a| its.contains(a)).collect();
+                pieces.into_iter().all(|a| self.dealt_out(self.structures.va + a) == Some(0))
+            }
+            Some(_) => false,
+            None => !self.taken().contains_key(&at),
+        };
+        if !all {
+            return false;
+        }
+        self.stretches().retain(|s| s.0 != at);
+        let now = self.frame.load(Relaxed);
+        let left: Vec<_> = self.taken().extract_if(|a, _| its.contains(a)).collect();
+        for (at, t) in left {
+            self.ended(at, "its stretch was given back");
+            self.leaves(at, &t, now);
+        }
+        self.structures.leave_bare(at, bytes, now);
+        true
+    }
+
+    fn stretches(&self) -> MutexGuard<'_, Vec<(u64, u64)>> {
+        self.dealt.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The stretch a place lies in: where it begins, and its bytes.
+    fn stretch_at(&self, at: u64) -> Option<(u64, u64)> {
+        self.stretches().iter().copied().find(|&(from, bytes)| (from..from + bytes).contains(&at))
+    }
+
+    /// Where the engine keeps the allocator it deals its stretch out by.
+    ///
+    /// # Safety
+    /// A variable of the engine's, there for good: nothing, or an object of its allocators' class.
+    pub(crate) unsafe fn engine_deals_by(&self, variable: usize) {
+        self.allocator.store(variable, Release);
+    }
+
+    /// How many bytes the engine's allocator has dealt out at an address (0: none begin there). None: it has no allocator now.
+    /// (It takes a lock of the engine's: none of ours may be held.)
+    fn dealt_out(&self, address: u64) -> Option<u64> {
+        /// In the class's table of functions: the size of a piece, and whether an address lies in the allocator's memory.
+        const SIZE: usize = 0x48;
+        const OWNS: usize = 0xC0;
+        let variable = self.allocator.load(Acquire);
+        if variable == 0 {
+            return None;
+        }
+        // SAFETY: what [`Self::engine_deals_by`] was told; functions of the class, called as the engine calls them.
+        unsafe {
+            let allocator = get::<usize>(variable);
+            if allocator == 0 {
+                return None;
+            }
+            let table = get::<usize>(allocator);
+            let owns = std::mem::transmute::<usize, extern "system" fn(usize, u64) -> u8>(get(table + OWNS));
+            let size = std::mem::transmute::<usize, extern "system" fn(usize, u64) -> u64>(get(table + SIZE));
+            Some(if owns(allocator, address) != 0 { size(allocator, address) } else { 0 })
+        }
+    }
+
+    /// [`Self::at`] of an address something is built at now. One that nobody told us of, or that was taken for given back, is there
+    /// nevertheless if the engine's own books have a piece of its stretch there.
+    pub(super) fn found(&self, address: u64) -> Option<(u64, Option<Built>)> {
+        self.at(address).or_else(|| {
+            let bytes = self.dealt_out(address).filter(|&bytes| bytes != 0)?;
+            self.piece(address, bytes).then(|| {
+                self.counts.found.fetch_add(1, Relaxed);
+                (bytes, None)
+            })
+        })
+    }
+
+    /// What is known of an address without a structure, for people.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return "not in our memory".into();
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let stretch = self.stretch_at(at).map_or("outside the engine's stretch".into(), |s| format!("{:#x} in the engine's stretch", at - s.0));
+        let books = self.dealt_out(address).map_or("no books of the engine's".into(), |bytes| format!("{bytes:#x} bytes there in the engine's books"));
+        let ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
+        let last = ends.iter().rev().find(|e| e.2 == at);
+        let ended = last.map_or_else(|| format!("not among the last {} that ended", ends.len()), |(frame, why, _)| format!("ended {} frames ago: {why}", now - frame));
+        format!("{stretch}, {books}, {ended}")
+    }
+
+    /// Something ends at a place.
+    fn ended(&self, at: u64, why: &'static str) {
+        /// So many are remembered.
+        const LAST: usize = 4096;
+        self.notes(why, at, 0);
+        let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
+        if ends.len() == LAST {
+            ends.pop_front();
+        }
+        ends.push_back((self.frame.load(Relaxed), why, at));
     }
 
     fn notes(&self, what: &'static str, at: u64, number: u64) {
@@ -774,12 +884,12 @@ impl Rays {
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
-        let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
+        let stretch: u64 = self.stretches().iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {:.1} ms of the recording threads' time, {:.1} ms of it to write them{}",
+             {} sizes asked, {} taken, {} given back, {} without memory, {} found in the engine's books; {:.1} ms of the recording threads' time, {:.1} ms of it to write them{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -799,6 +909,7 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.found),
             n(&c.recording) as f64 / 1e6,
             n(&c.writing) as f64 / 1e6,
             self.micromaps().map_or(String::new(), Micromaps::line)

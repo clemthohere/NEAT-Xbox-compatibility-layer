@@ -1013,7 +1013,7 @@ mod tests {
         assert!(matches!(steps[0], Step::Go(_)), "go first: {steps:?}");
         for want in [
             Step::Clock(12, 0),
-            Step::Weather("am_sunny".into()),
+            Step::Weather("sunny".into()),
             Step::Empty(true),
             Step::HidePlayer(true),
             Step::Freeze(true),

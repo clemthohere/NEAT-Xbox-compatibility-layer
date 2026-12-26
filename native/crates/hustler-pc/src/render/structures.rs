@@ -154,7 +154,7 @@ impl Recorder {
             self.tracker.memory();
             self.tracker.emit(&list);
             for (&from, &to) in from.iter().zip(to) {
-                let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
+                let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.found(to)) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
                     continue;
                 };
@@ -309,10 +309,19 @@ impl Recorder {
     unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
         let r = self.shared();
         let all = &r.rays;
-        let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
         let top = job.of.kind == TOP;
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
+        let (room, before) = all.found(job.to).ok_or_else(|| {
+            const WHY: &str = "a structure without memory of ours";
+            r.example(WHY, 12, || {
+                let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
+                let kind = if top { "instances" } else { "geometries" };
+                let how = if job.of_file { "of a file" } else if job.again { "brought up to date" } else { "built" };
+                format!("{:#x}, {how}, of {} {kind} with {triangles} triangles, flags {:#x}: {}", job.to, job.of.count, job.of.flags, all.whereabouts(job.to))
+            });
+            WHY
+        })?;
         let sum = job.of.sum(&geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
         let sizes = match before {

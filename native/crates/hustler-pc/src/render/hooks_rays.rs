@@ -16,6 +16,8 @@ pub(super) mod place {
     /// Where the engine copies the bytes of a file's structure into memory of its own, to bring them up to date from then on.
     pub(crate) const BYTES_COPIED: usize = 0x4EE_17BD;
     pub(crate) const BYTES_COPIED_CALL: [u8; 5] = [0xE8, 0x9E, 0xED, 0x05, 0x01];
+    /// The allocator the engine deals its stretch out by: an object, or nothing before there is a stretch.
+    pub(crate) const ALLOCATOR: usize = 0x842_0808;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -52,7 +54,7 @@ extern "system" fn memory(bytes: u64, of_heap: u8) -> u64 {
 
 /// It is given back.
 extern "system" fn memory_back(at: u64) {
-    if at != 0 && STATE.get().is_some_and(|s| s.r.rays.given_back(at, "given back")) {
+    if at != 0 && STATE.get().is_some_and(|s| s.r.rays.stretch_back(at) || s.r.rays.given_back(at, "given back")) {
         return;
     }
     original!(O_MEMORY_BACK, fn(u64) -> (), at);
@@ -231,6 +233,9 @@ pub(super) fn hooks() -> Vec<Hook> {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
+        if let Some(s) = STATE.get() {
+            s.r.rays.engine_deals_by(base + place::ALLOCATOR);
+        }
         let was: [u8; 8] = get(base + place::SIZES);
         larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
