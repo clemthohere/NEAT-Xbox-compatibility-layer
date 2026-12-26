@@ -181,6 +181,37 @@ struct Change {
     to: Layout,
     /// `None`: all of it.
     range: Option<Range>,
+    /// Of these planes the texels stay behind: whoever writes the twins next writes them all over ([`Tracker::does`]).
+    anew: [bool; 2],
+}
+
+/// What a dispatch does to a plane of a depth texture whose twins shaders write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Writes {
+    #[default]
+    Nothing,
+    /// It writes some of it.
+    Some,
+    /// Every texel of it, whatever was there.
+    All,
+}
+
+/// `LARP_PC_RENDER_HAND_ALL=1`: every copy is made that the title's barriers alone would ask for.
+pub(crate) fn knows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_HAND_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The title's programs that are known to do less to a depth texture than its barriers leave open: the entries of their table 1 that show one, and how
+/// many texels each way a group writes all over (0: not all). One that lays out what the lights need writes every texel of both planes; one that sorts
+/// water writes some of the depth plane; one that makes the depth as large as the screen writes all of that.
+pub(crate) fn known(program: u64) -> Option<(&'static [u32], u32)> {
+    match program {
+        0xf0c9_1b4d_2578_f5bf => Some((&[2, 6], 8)),
+        0xbad0_1f53_f532_48e5 => Some((&[5], 0)),
+        0x53bf_43a0_abcc_da0e => Some((&[1], 8)),
+        _ => None,
+    }
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
@@ -251,6 +282,9 @@ fn hand_over(list: &List, c: &Change) {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: part },
         };
+        if c.is_anew(plane) {
+            continue;
+        }
         // (A twin has the one plane it stands for.)
         let (own, twin) = (place(c.resource, i as u32), place(c.twins[plane as usize], of_plane));
         let (to, from) = if c.to == Layout::Written { (twin, own) } else { (own, twin) };
@@ -263,6 +297,17 @@ impl Change {
     /// It hands the texels to the twins or back.
     fn hands_over(&self) -> bool {
         self.twins[0] != 0 && (self.from == Layout::Written) != (self.to == Layout::Written)
+    }
+
+    /// Of this plane nothing is copied.
+    fn is_anew(&self, plane: u32) -> bool {
+        self.to == Layout::Written && self.anew[plane as usize]
+    }
+
+    /// It copies something.
+    fn copies(&self) -> bool {
+        let [first, count] = self.parts().planes;
+        self.hands_over() && !(first..first + count).all(|p| self.is_anew(p))
     }
 
     /// The part it is of, of a texture with twins.
@@ -334,6 +379,8 @@ pub(crate) struct Tracker {
     carried: bool,
     /// Something was put into the list being recorded.
     emitted: bool,
+    /// Textures with a plane that is not where the title said, because the dispatch before did nothing to it ([`Self::does`]).
+    behind: Vec<u32>,
     pub(crate) counts: Counts,
     /// The barriers put into the list since this was last taken, while a frame is written down ([`super::listing`]).
     pub(crate) told: String,
@@ -371,7 +418,7 @@ impl Tracker {
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range), anew: [false; 2] }) {
                     waits.all();
                 }
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
@@ -381,7 +428,7 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(i));
             if from != to {
-                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
+                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)), anew: [false; 2] }) {
                     waits.all();
                 }
                 state.now[i] = to;
@@ -411,6 +458,52 @@ impl Tracker {
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
+        }
+    }
+
+    /// The dispatch that comes next does this to the planes of a texture with twins, and nothing more. What it writes all over is not brought to the
+    /// twin first, and a plane it leaves alone stays where it is, until something else comes ([`Self::others`]).
+    pub(crate) fn does(&mut self, tex: &Tex, does: [Writes; 2]) {
+        let Some(state) = self.states.get_mut(&tex.id) else { return };
+        if shape(tex)[..2] != [1, 1] || tex.twins[0].is_none() {
+            return;
+        }
+        let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
+        let mut of_it = self.pending.changes.iter_mut().filter(|c| c.resource == resource);
+        // (More than one: it went to and fro since the last command. Then it is as the title says.)
+        let (Some(c), None) = (of_it.next(), of_it.next()) else { return };
+        if c.to != Layout::Written || !c.hands_over() {
+            return;
+        }
+        let [first, count] = c.parts().planes;
+        c.anew = does.map(|d| d == Writes::All);
+        if count == 2
+            && let Some(left) = (first..first + count).find(|&p| does[p as usize] == Writes::Nothing)
+            && does[1 - left as usize] != Writes::Nothing
+        {
+            c.range = Some(Range { mips: [0, 1], slices: [0, 1], planes: [1 - left, 1] });
+            state.now[left as usize] = c.from;
+            self.behind.push(tex.id);
+        }
+    }
+
+    /// Something else comes next: planes that stayed behind go where the title said.
+    #[inline]
+    pub(crate) fn others(&mut self) {
+        if !self.behind.is_empty() {
+            self.catch_up();
+        }
+    }
+
+    #[cold]
+    fn catch_up(&mut self) {
+        for id in std::mem::take(&mut self.behind) {
+            let Some(state) = self.states.get_mut(&id).filter(|_| !self.bound.iter().any(|b| b.tex.id == id)) else { continue };
+            for i in 0..state.now.len() {
+                if state.want[i] == Layout::Written && state.now[i] != Layout::Written {
+                    Self::turn(&mut self.pending, &mut self.waits, state, Range::one(i as u32, 1, 1), |_| Layout::Written);
+                }
+            }
         }
     }
 
@@ -567,6 +660,7 @@ impl Tracker {
     pub(crate) fn segment(&mut self) {
         debug_assert!(self.states.values().all(|s| s.now.iter().all(|l| *l == Layout::Home)));
         self.states.clear();
+        self.behind.clear();
     }
 
     /// Whether a texture is written by shaders as far as the engine said (for the log).
@@ -641,14 +735,16 @@ impl Tracker {
                     }
                 }
             }
-            let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            if hands != 0 {
+            let hands = of.iter().filter(|c| c.copies()).count() as u64;
+            if hands == 0 {
+                before.append(&mut after);
+            } else {
                 self.waits.all();
             }
             self.counts.emitted += u64::from(put(list, &self.waits, &before));
             self.waits.clear();
             if hands != 0 {
-                of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
+                of.iter().filter(|c| c.copies()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
                 self.waits.all();
                 self.counts.emitted += u64::from(put(list, &self.waits, &after));
@@ -1064,6 +1160,108 @@ mod tests {
         let row = read_back();
         for y in [0, 63] {
             assert_eq!((row(0, y), row(1, y), row(2, y), row(3, y)), (depth(3), depth(254), vec![7; 64], vec![0x85; 64]), "row {y}");
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Of a program that is known to write all of a depth texture nothing is brought to where it writes, and what one leaves alone stays behind.
+    #[test]
+    fn what_a_dispatch_is_known_to_do_saves_copies_and_changes_nothing() {
+        const PART: u64 = 64 * 256;
+        let Some(gpu) = Gpu::get() else { return };
+        let device = &gpu.device;
+        let textures = Textures::new(device).expect("textures");
+        let tex = texture(&textures, 1, 1, 118, DEPTH | UNORDERED);
+        let bytes = crate::render::testgpu::committed(device, D3D12_HEAP_TYPE_DEFAULT, 2 * PART, D3D12_RESOURCE_FLAG_NONE);
+        // SAFETY: heaps of our own, views of live textures.
+        let (seen, plain, step) = unsafe {
+            let heap = |flags| -> ID3D12DescriptorHeap {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags: flags, NodeMask: 0 };
+                device.CreateDescriptorHeap(&desc).expect("a heap")
+            };
+            let (seen, plain) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE));
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            for (plane, format) in [(0, 0), (1, 62)] {
+                let (w, part) = tex.view(Some(&[format, 4, 0, plane, 0, 0, 0, 0, 0, 0]), true).expect("a view for shaders to write");
+                assert_eq!(part.plane, plane);
+                let w = crate::render::textures::as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
+                for h in [&seen, &plain] {
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + (plane * step) as usize };
+                    device.CreateUnorderedAccessView(tex.viewed(true, plane), None, Some(&w), at);
+                }
+            }
+            (seen, plain, step)
+        };
+        let write = |l: &ID3D12GraphicsCommandList7, plane: u32, value: u32| {
+            // SAFETY: the views just made; the heap stays until the work is done.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(seen.clone())]);
+                let card = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: seen.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(plane * step) };
+                let here = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: plain.GetCPUDescriptorHandleForHeapStart().ptr + (plane * step) as usize };
+                let bits = if plane == 0 { (value as f32 / 256.0).to_bits() } else { value };
+                l.ClearUnorderedAccessViewUint(card, here, tex.viewed(true, plane), &[bits; 4], &[]);
+            }
+        };
+        let has = || {
+            gpu.run(|l| {
+                for plane in 0..2 {
+                    let side = |r: &ID3D12Resource, to: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>| D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                        Type: if to.is_some() { D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT } else { D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX },
+                        Anonymous: to.map_or(D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: plane }, |placed| D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed }),
+                    };
+                    let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(if plane == 0 { 39 } else { 60 });
+                    let place = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: u64::from(plane) * PART,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: 64, Height: 64, Depth: 1, RowPitch: 256 },
+                    };
+                    // SAFETY: whole parts, both sides at home.
+                    unsafe { l.CopyTextureRegion(&side(&bytes, Some(place)), 0, 0, 0, &side(&tex.resource, None), None) };
+                }
+            });
+            let (d, s) = (gpu.read_buffer(&bytes, 0, PART), gpu.read_buffer(&bytes, PART, PART));
+            assert!((0..64).all(|y| d[y * 256..][..256] == d[..4].repeat(64)[..] && s[y * 256..][..64] == [s[0]; 64]), "all alike");
+            ((f32::from_le_bytes([d[0], d[1], d[2], d[3]]) * 256.0) as u32, u32::from(s[0]))
+        };
+        let (mut t, whole) = (Tracker::default(), Range::whole(&tex));
+        // What it is said to do, what is copied to the twins for it, which planes are theirs then, what it writes, and what is there in the end.
+        use Writes::{All, Nothing, Some as Part};
+        let all = [
+            ([Part, Part], 1, [true, true], [Some(3), Some(7)], (3, 7)),
+            ([Part, Nothing], 1, [true, false], [Some(9), None], (9, 7)),
+            ([Nothing, Part], 1, [false, true], [None, Some(8)], (9, 8)),
+            ([All, All], 0, [true, true], [Some(11), Some(5)], (11, 5)),
+            ([All, Nothing], 0, [true, false], [Some(12), None], (12, 5)),
+            ([Part, All], 1, [true, true], [None, Some(6)], (12, 6)),
+            ([Nothing, Nothing], 1, [true, true], [None, None], (12, 6)),
+        ];
+        for (does, copied, theirs, writes, then) in all {
+            for more in [false, true] {
+                t.segment();
+                t.enter(false);
+                let before = t.counts.handed;
+                gpu.run(|l| {
+                    t.state(&tex, whole, true, true);
+                    t.does(&tex, does);
+                    t.emit_said(l);
+                    assert_eq!(t.counts.handed - before, copied, "{does:?}");
+                    assert_eq!([0, 1].map(|i| t.layout(&tex, i) == Layout::Written), theirs, "{does:?}");
+                    (0..2).filter_map(|p| Some((p, writes[p as usize]?))).for_each(|(p, value)| write(l, p, value));
+                    if more {
+                        // Another one comes that may write either.
+                        t.others();
+                        t.memory();
+                        t.emit_said(l);
+                        assert_eq!([0, 1].map(|i| t.layout(&tex, i)), [Layout::Written; 2], "{does:?}");
+                    }
+                    t.state(&tex, whole, false, true);
+                    t.emit_said(l);
+                    t.leave();
+                    t.emit(l);
+                });
+                assert_eq!(has(), then, "{does:?}, more: {more}");
+            }
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));

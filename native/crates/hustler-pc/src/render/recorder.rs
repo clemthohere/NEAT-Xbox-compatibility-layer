@@ -32,7 +32,7 @@ use super::fast::Map;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
-use super::layouts::{Bound, Range, Tracker};
+use super::layouts::{self, Bound, Range, Tracker, Writes};
 use super::parts::{self, Parts};
 use super::paths;
 use super::hdr;
@@ -1139,6 +1139,8 @@ impl Recorder {
                 }
             }
         }
+        // (What the dispatch before did to a depth texture is over.)
+        self.tracker.others();
     }
 
     /// What comes waits for what was before it.
@@ -1186,6 +1188,7 @@ impl Recorder {
             }
             self.put(at::WORKED, 1u8);
             self.barriers();
+            self.tracker.others();
             let r = self.shared();
             let list = self.list();
             let Some(made) = self.graphics_program(bits) else {
@@ -1317,6 +1320,9 @@ impl Recorder {
             {
                 super::rrhit::noted(hash, &mut Look { recorder: self, roots }, super::frames::now());
             }
+            if !skipped {
+                self.writes_depth(pipe, groups, indirect.is_none(), hash);
+            }
             self.tracker.emit_for(&list, true);
             // (The window culling's ordering barriers, #437: behind the
             // barriers above, in front of its dispatch, and behind it below.)
@@ -1353,6 +1359,30 @@ impl Recorder {
             self.worked = true;
             self.tally.dispatches += 1;
         }
+    }
+
+    /// What the dispatch that comes does to depth textures, if it is known better than the title's barriers say it ([`layouts::known`]).
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], in front of it.
+    #[inline]
+    unsafe fn writes_depth(&mut self, pipe: Pipe, groups: [u32; 3], counted: bool, hash: u64) {
+        let Some((entries, texels)) = layouts::known(hash).filter(|_| layouts::knows()) else { return };
+        // SAFETY: the caller's.
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else { return };
+        let mut found: Vec<(Arc<Tex>, [Writes; 2])> = Vec::with_capacity(entries.len());
+        for &entry in entries {
+            let Some(Says::Unordered { resource, desc }) = (Look { recorder: self, roots }).says(1, entry) else { continue };
+            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins[0].is_some()) else { continue };
+            let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
+            let all = counted && texels != 0 && [tex.title.width as u32, tex.title.height].iter().zip(groups).all(|(&size, n)| u64::from(n) * u64::from(texels) >= u64::from(size));
+            let at = found.iter().position(|f| f.0.id == tex.id).unwrap_or_else(|| {
+                found.push((tex, Default::default()));
+                found.len() - 1
+            });
+            found[at].1[part.plane as usize] = if all { Writes::All } else { Writes::Some };
+        }
+        found.iter().for_each(|(tex, does)| self.tracker.does(tex, *does));
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
