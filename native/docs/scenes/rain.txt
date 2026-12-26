@@ -12,6 +12,13 @@
 #   rain-sky-threshold   not at all, but the game's own clouds fill where they are thin (the cover from which two kinds of them begin)
 # and then once with people whom the rain does not wet: is it that which makes their hair grey?
 #   rain-people-dry
+#
+# At the end, a setting is changed at night that has the engine make its pictures anew. Its map of what is wet is one of them and begins dry, and
+# it fills only while time runs (all of it in 5 seconds of rain): with 40 seconds of rain before the change, and the world frozen, the street
+# stayed dry. In a longer rain the least wetness everywhere is to hold it (engine/wet_ground.rs):
+#   rain-night           as it is
+#   rain-night-changed   after the change, time standing still: only the least is left. As wet as before, the puddles perhaps a little smaller
+#   rain-night-again     after 15 more seconds of rain: as rain-night
 empty on
 go street -652.87 -182.82 2.39 0
 clock 11:00
@@ -77,3 +84,14 @@ freeze on
 ready 60
 wait 8
 shot rain-night
+set path_tracing normal
+wait 10
+set path_tracing off
+wait 25
+ready 60
+shot rain-night-changed
+freeze off
+wait 15
+freeze on
+wait 8
+shot rain-night-again

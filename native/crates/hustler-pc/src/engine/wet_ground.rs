@@ -6,6 +6,10 @@
 //! keeps count of that itself, but it takes its time: 200 seconds of rain until the ground is wet, 400 until the puddles are full. A street that is
 //! half as wet as it can be looks almost dry. So a quarter of that count is wet here: after 50 seconds, and the puddles after 100. When the rain is
 //! over, the ground stays wet for a while and then dries. Under a roof it is always dry: the programs take away what the rain does not reach.
+//!
+//! The map is one of the pictures that the engine makes anew when their size changes, or path tracing does. It begins dry then and takes 5 seconds
+//! of rain to fill, and nothing fills it after the rain. The leasts are plain numbers and stay, so from the first minute of rain on they hold the
+//! ground as it was.
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
