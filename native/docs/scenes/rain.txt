@@ -13,12 +13,11 @@
 # and then once with people whom the rain does not wet: is it that which makes their hair grey?
 #   rain-people-dry
 #
-# At the end, a setting is changed at night that has the engine make its pictures anew. Its map of what is wet is one of them and begins dry, and
-# it fills only while time runs (all of it in 5 seconds of rain): with 40 seconds of rain before the change, and the world frozen, the street
-# stayed dry. In a longer rain the least wetness everywhere is to hold it (engine/wet_ground.rs):
+# At the end, a setting is changed at night that has the engine make its pictures anew. Its map of what is wet was one of them and began dry; now it
+# stays (engine/wet_ground.rs), and the log says so twice ("the map of what is wet stays"):
 #   rain-night           as it is
-#   rain-night-changed   after the change, time standing still: only the least is left. As wet as before, the puddles perhaps a little smaller
-#   rain-night-again     after 15 more seconds of rain: as rain-night
+#   rain-night-map       without our rain: the ground is only as wet as the map says, which hides nothing
+#   rain-night-changed   the same after the change, with the world still frozen: the ground must be as wet as in the one before
 empty on
 go street -652.87 -182.82 2.39 0
 clock 11:00
@@ -84,14 +83,13 @@ freeze on
 ready 60
 wait 8
 shot rain-night
+set rain_fix off
+wait 10
+shot rain-night-map
 set path_tracing normal
 wait 10
 set path_tracing off
 wait 25
 ready 60
 shot rain-night-changed
-freeze off
-wait 15
-freeze on
-wait 8
-shot rain-night-again
+set rain_fix on
