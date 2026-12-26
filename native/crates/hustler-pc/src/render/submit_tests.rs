@@ -1,3 +1,4 @@
+use super::super::apart;
 use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
 use super::*;
@@ -99,6 +100,33 @@ fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     round(7);
     assert_eq!((lock(&b.s.pairs).len(), b.s.counts.unready.load(Relaxed)), (3, 3), "none was made, none begun by who wanted it");
     assert_eq!(b.has(3), [5; 3]);
+    b.quiet();
+}
+
+#[test]
+fn a_list_somebody_still_writes_keeps_its_place() {
+    let Some(b) = Bench::new() else { return };
+    apart::begin(usize::MAX - 1).unwrap();
+    b.put(&[5, 6, 0, 0]);
+    // It copies the first number over the second, and what comes behind it finds that there.
+    let later = |good: bool| {
+        let Order::Run(open) = b.copy(false, 0, 1) else { unreachable!() };
+        Order::Later(apart::give(open, move |_| {
+            std::thread::sleep(Duration::from_millis(30));
+            good
+        }))
+    };
+    let done = Arc::new(Word::default());
+    b.s.go(0, vec![b.copy(false, 1, 2), later(true), b.copy(false, 1, 3)]);
+    b.s.signal(0, &done, 1);
+    b.until("all three", || done.now() == 1);
+    assert_eq!(b.has(4), [5, 5, 6, 5]);
+    // One that cannot run does not, and one whose place is gone neither: both can be used again.
+    b.s.go(0, vec![later(false)]);
+    b.s.forgotten(vec![later(true)]);
+    let c = &b.s.counts;
+    assert_eq!([&c.wrong, &c.stale].map(|c| c.load(Relaxed)), [1, 1]);
+    assert_eq!((lock(&b.s.pairs).len(), lock(&b.s.free[0]).len()), (3, 3));
     b.quiet();
 }
 

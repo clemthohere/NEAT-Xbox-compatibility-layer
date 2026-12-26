@@ -508,6 +508,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
+* **A long row of builds is written beside the job** (`apart.rs`). In the city the engine brings some 320 structures up to date in the middle of the lighting's
+  recording job, which is the longest of the frame. From 24 builds on, a row gets a list of its own, which a thread of ours (`pc-builds`) writes while
+  the job goes on. Its place in the engine's order is taken from the beginning (`Order::Later`), and whoever hands it to the card waits until it is written.
+  What an update needs is also remembered with the structure instead of asked of the driver again. `LARP_PC_RENDER_BUILDS=0` goes back to both. The line
+  "structures" in the log says how long the recording threads and the writing took either way, and how long a queue stood for it.
+
 A program names a structure by a view in a table; it is bound as a root view (`t248` and on). `rt_pack.py` of the notes puts these rows into the
 binding data. `LARP_PC_RENDER_RAYS=0` builds nothing: every structure is an empty one.
 
@@ -644,6 +650,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16); also for samplers that only mix two levels |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_PC_RENDER_BUILDS=0` | whoever records a job writes the builds of structures in it, and the driver is asked for the size of each |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |

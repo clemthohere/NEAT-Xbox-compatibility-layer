@@ -27,6 +27,8 @@ pub(crate) enum On {
     Pages,
     /// Lists go to the card.
     Lists,
+    /// A queue stands until the builds of structures for rays are written ([`super::apart`]).
+    Builds,
     /// A thread of the engine's sleeps until the card is so far.
     Card,
     /// The picture goes to the window.
@@ -37,7 +39,7 @@ pub(crate) enum On {
     Driver,
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
@@ -46,6 +48,7 @@ const NAMES: [&str; 12] = [
     "buffers",
     "pages",
     "handing lists over",
+    "waiting for builds",
     "asleep until the card was so far",
     "handing the picture over",
     "memory from Windows",

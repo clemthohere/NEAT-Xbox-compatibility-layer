@@ -1,7 +1,7 @@
 //! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and the corners of what was
 //! hit looked up.
 use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
-use super::super::super::records;
+use super::super::super::{apart, records};
 use super::*;
 
 const TRACES: u64 = 0x7ace;
@@ -154,8 +154,18 @@ fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
     Hit { far: z + 10.0, what, all, corners: corners(x, z) }
 }
 
+/// Whoever records the builds writes them, and then somebody else does: rays hit the same.
 #[test]
 fn rays_hit_what_the_engine_described() {
+    hit_what_was_described();
+    let before = apart::written();
+    apart::begin(1).unwrap();
+    hit_what_was_described();
+    // (Eight rows of builds; what is made smaller is no build.)
+    assert_eq!(apart::written() - before, 8);
+}
+
+fn hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
