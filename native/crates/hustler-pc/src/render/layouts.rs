@@ -324,6 +324,15 @@ pub(crate) struct Tracker {
     /// What was written before must be seen by what comes.
     memory: bool,
     pub(crate) counts: Counts,
+    /// The barriers put into the list since this was last taken, while a frame is written down ([`super::listing`]).
+    pub(crate) told: String,
+}
+
+/// `LARP_PC_RENDER_BARRIERS=every`: everything waits for everything before it. (To measure what a wait costs the card in a frame of the game: more
+/// of them than the engine asks for are never wrong, only slower.)
+fn every() -> bool {
+    static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("LARP_PC_RENDER_BARRIERS").is_ok_and(|v| v.trim() == "every"))
 }
 
 impl Tracker {
@@ -505,10 +514,26 @@ impl Tracker {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
+    /// Writes down what [`Self::emit`] is about to put into the list, for people.
+    #[cold]
+    fn tell(&mut self) {
+        self.told.push_str(if self.memory { " WAITS[all" } else { " WAITS[" });
+        for c in &self.pending.changes {
+            let of = |s: &&State| windows::core::Interface::as_raw(&s.tex.resource) as usize == c.resource;
+            let id = self.states.values().find(of).map_or(0, |s| s.tex.id);
+            self.told.push_str(&format!(" tex{id}:{:?}>{:?}", c.from, c.to));
+        }
+        self.told.push(']');
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        self.memory |= every();
         if self.pending.changes.is_empty() && !self.memory {
             return;
+        }
+        if super::listing::on() {
+            self.tell();
         }
         let changes = std::mem::take(&mut self.pending.changes);
         let mut starts = std::mem::take(&mut self.pending.before);

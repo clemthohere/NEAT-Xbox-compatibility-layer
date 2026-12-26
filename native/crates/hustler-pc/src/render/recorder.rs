@@ -1304,6 +1304,7 @@ impl Recorder {
             let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
             what.push_str(&format!(" TO [{}]", to.join(" ")));
         }
+        what.push_str(&std::mem::take(&mut self.tracker.told));
         // SAFETY: the caller's.
         unsafe {
             if let (Some((made, quad)), Some(roots)) = (made, pipe.roots(self.ctx)) {
@@ -1396,8 +1397,9 @@ impl Recorder {
     fn note(&mut self, what: impl FnOnce() -> String) {
         if listing::on() {
             let list = self.list();
+            let told = std::mem::take(&mut self.tracker.told);
             // SAFETY: the list that is open.
-            unsafe { listing::say(self.number, self.calls, format!("- {:x} {}", self.ctx, what()), &list, None, None) };
+            unsafe { listing::say(self.number, self.calls, format!("- {:x} {}{told}", self.ctx, what()), &list, None, None) };
             self.calls += 1;
         }
     }
