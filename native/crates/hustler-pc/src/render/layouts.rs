@@ -328,11 +328,12 @@ pub(crate) struct Tracker {
     pub(crate) told: String,
 }
 
-/// `LARP_PC_RENDER_BARRIERS=every`: everything waits for everything before it. (To measure what a wait costs the card in a frame of the game: more
-/// of them than the engine asks for are never wrong, only slower.)
-fn every() -> bool {
-    static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("LARP_PC_RENDER_BARRIERS").is_ok_and(|v| v.trim() == "every"))
+/// `LARP_PC_RENDER_BARRIERS=draws`, `dispatches` or `every`: each of these waits for everything before it. (To measure what a wait costs the card in
+/// a frame of the game: more of them than the engine asks for are never wrong, only slower.)
+fn waits(compute: bool) -> bool {
+    static WAITS: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    let of = |v: &str| [matches!(v, "every" | "draws"), matches!(v, "every" | "dispatches")];
+    WAITS.get_or_init(|| std::env::var("LARP_PC_RENDER_BARRIERS").map_or([false; 2], |v| of(v.trim())))[usize::from(compute)]
 }
 
 impl Tracker {
@@ -526,9 +527,14 @@ impl Tracker {
         self.told.push(']');
     }
 
+    /// [`Self::emit`] for the draw or dispatch that comes next.
+    pub(crate) fn emit_for(&mut self, list: &ID3D12GraphicsCommandList7, compute: bool) {
+        self.memory |= waits(compute);
+        self.emit(list);
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
-        self.memory |= every();
         if self.pending.changes.is_empty() && !self.memory {
             return;
         }

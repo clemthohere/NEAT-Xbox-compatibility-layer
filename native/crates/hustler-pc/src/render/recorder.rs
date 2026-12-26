@@ -1094,7 +1094,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, false);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1195,7 +1195,7 @@ impl Recorder {
             {
                 super::rrhit::noted(hash, &mut Look { recorder: self, roots }, super::frames::now());
             }
-            self.tracker.emit(&list);
+            self.tracker.emit_for(&list, true);
             // (The window culling's ordering barriers, #437: behind the
             // barriers above, in front of its dispatch, and behind it below.)
             let window_cull = hash == WINDOW_CULL;

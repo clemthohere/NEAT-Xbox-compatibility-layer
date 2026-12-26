@@ -687,7 +687,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
 | `LARP_PC_RENDER_BUILDS=0` | whoever records a job writes the builds of structures in it, and the driver is asked for the size of each |
-| `LARP_PC_RENDER_BARRIERS=every` | every call waits for all before it, to see what waiting costs the card (a frame written down says at each call what it waited for: `WAITS`) |
+| `LARP_PC_RENDER_BARRIERS=draws`, `dispatches`, `every` | each of these waits for all before it, to see what waiting costs the card (a frame written down says at each call what it waited for: `WAITS`) |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
