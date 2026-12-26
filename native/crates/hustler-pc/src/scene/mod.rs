@@ -77,6 +77,9 @@ enum Step {
     Set(String, String),
 }
 
+/// What `set` takes besides the player's settings.
+const MIRRORS: &str = "mirror_leaves";
+
 /// The keys a scene can press, by name.
 const KEYS: [(&str, u8); 12] = [
     ("up", 0x26),
@@ -438,7 +441,9 @@ impl Scene {
                         Step::Camera(from) => self.hold.set_camera(from),
                         Step::Key(vk, times) => (0..times).for_each(|_| crate::system::window::press(vk)),
                         Step::Set(key, value) => {
-                            if let Err(why) = crate::settings::try_out(&key, &value) {
+                            // (No setting of a player's: what a mirror shows, for tests.)
+                            let tried = if key == MIRRORS { crate::render::mirror_leaves::try_out(&value) } else { crate::settings::try_out(&key, &value) };
+                            if let Err(why) = tried {
                                 return Some(End::Lost(format!("set {key} {value}: {why}")));
                             }
                         }
@@ -1023,6 +1028,7 @@ mod tests {
             match parse(&std::fs::read_to_string(&file).unwrap()) {
                 Err(why) => wrong.push(format!("{}: {why}", file.display())),
                 Ok(steps) => wrong.extend(steps.iter().filter_map(|step| match step {
+                    Step::Set(key, value) if key == MIRRORS => crate::render::mirror_leaves::said(value).is_none().then(|| format!("{}: {value}", file.display())),
                     Step::Set(key, value) => Some(format!("{}: {}", file.display(), crate::settings::named(key, value).err()?)),
                     _ => None,
                 })),

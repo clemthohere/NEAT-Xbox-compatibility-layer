@@ -1,0 +1,43 @@
+# What a window of the motel shows of a tree: a picture as it is, and one with each switch for tests (mirror_leaves.hlsli says what they do).
+# The place is that of motel-leaves.txt; the window is at 3340,792 of a 3840 x 2160 picture, 500 x 500.
+#
+# How to read it, each against `as-is`:
+#   title          nothing changes: none of our leaves in mirrors is in that tree
+#   no-solid, no-water, no-glass   the one that empties the window says which rays make it; none does: another program
+#   cards          the tree changes: it is a simplified one, and the solid twin of its card made the flat pieces
+#   leaves-asked   it changes: leaves whose material has no least alpha
+#   all-asked      it changes: leaves in triangles that are built as solid
+# The world stands still: `as-is-again` shows what differs by itself. Keep the cuts, not the pictures.
+empty on
+go motel -5362.524 3485.619 66.743 -
+clock 17:00
+weather sunny
+wait 15
+freeze on
+ready 60
+wait 35
+shot as-is
+set mirror_leaves 0
+wait 5
+shot title
+set mirror_leaves test1
+wait 5
+shot no-solid
+set mirror_leaves test2
+wait 5
+shot no-water
+set mirror_leaves test4
+wait 5
+shot no-glass
+set mirror_leaves test8
+wait 5
+shot cards
+set mirror_leaves test16
+wait 5
+shot leaves-asked
+set mirror_leaves test32
+wait 5
+shot all-asked
+set mirror_leaves 1
+wait 5
+shot as-is-again

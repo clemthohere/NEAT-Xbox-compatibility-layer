@@ -5,8 +5,9 @@
 //! coarse as suits a console's screen: trees in a window are made of whole cards, others in mirrors of clumps. Two words of ours in the place of two of the engine's, which
 //! these programs do not read, have them look at every leaf, as fine as the finished picture shows it.
 //!
-//! `LARP_MIRROR_LEAVES=0`: as the title has it.
-use std::sync::OnceLock;
+//! `LARP_MIRROR_LEAVES=0`: as the title has it. `test<sum>`, there or as `set mirror_leaves test<sum>` in a scene: ways to find out what a mirror
+//! shows, which the shaders' header names.
+use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// The programs that trace the reflections (`RaytraceVBuffer_ShaderBinning` in its six forms), by hash.
@@ -22,6 +23,12 @@ const PROGRAMS: [u64; 6] = [
 /// `MIRROR_LEAVES_ON` of the shaders.
 const ON: u32 = 0x4641_454C;
 
+/// What the lowest bits of that word can ask for in a test: any sum below this.
+const TESTS: u32 = 64;
+
+/// The first of the words.
+static WORD: AtomicU32 = AtomicU32::new(ON);
+
 /// The angle of a pixel of the finished picture, an `f32`'s bits. 0: not known.
 static PIXEL: AtomicU32 = AtomicU32::new(0);
 
@@ -29,11 +36,39 @@ static PIXEL: AtomicU32 = AtomicU32::new(0);
 #[inline]
 pub(crate) fn words(hash: u64) -> Option<[(u32, u32); 2]> {
     PROGRAMS.binary_search(&hash).ok()?;
-    static WANTED: OnceLock<bool> = OnceLock::new();
-    if !*WANTED.get_or_init(|| std::env::var("LARP_MIRROR_LEAVES").map_or(true, |v| v.trim() != "0")) {
-        return Some([(0, 0), (1, 0)]);
+    Some(match word() {
+        0 => [(0, 0), (1, 0)],
+        word => [(0, word), (1, if super::rrhit::raw() { PIXEL.load(Relaxed) } else { 0 })],
+    })
+}
+
+/// The first word: from the environment at first, then as a scene wants it.
+fn word() -> u32 {
+    static ASKED: Once = Once::new();
+    ASKED.call_once(|| {
+        if let Some(word) = std::env::var("LARP_MIRROR_LEAVES").ok().and_then(|v| said(&v)) {
+            WORD.store(word, Relaxed);
+        }
+    });
+    WORD.load(Relaxed)
+}
+
+/// The word a value stands for: `0`, `1` or `test<sum>`.
+pub(crate) fn said(value: &str) -> Option<u32> {
+    match value.trim() {
+        "0" => Some(0),
+        "1" => Some(ON),
+        value => value.strip_prefix("test")?.parse().ok().filter(|sum| *sum < TESTS).map(|sum: u32| ON ^ sum),
     }
-    Some([(0, ON), (1, if super::rrhit::raw() { PIXEL.load(Relaxed) } else { 0 })])
+}
+
+/// A scene's `set mirror_leaves`.
+pub(crate) fn try_out(value: &str) -> Result<(), String> {
+    let wanted = said(value).ok_or("it is 0, 1 or test<sum>")?;
+    let before = word();
+    WORD.store(wanted, Relaxed);
+    tracing::info!("mirrors: leaves by {wanted:#x} instead of {before:#x} ({value})");
+    Ok(())
 }
 
 /// A finished picture is `height` pixels high and shows `angle` (radians) from its lower to its upper edge.
@@ -67,6 +102,12 @@ mod tests {
             assert_eq!(source.matches("mirror_leaves_least(").count() * 2, looks, "{hash:016x}");
         }
         assert_eq!(words(0x03e3_e267_83a5_799b), None);
+    }
+
+    #[test]
+    fn a_value_is_a_word() {
+        assert_eq!(["0", "1", "test0", "test8", "test63"].map(said), [Some(0), Some(ON), Some(ON), Some(ON ^ 8), Some(ON ^ 63)]);
+        assert_eq!(["", "test", "test64", "test-1", "on"].map(said), [None; 5]);
     }
 
     #[test]

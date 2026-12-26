@@ -507,7 +507,7 @@ void comp_main()
                 float _879 = _876 * clamp(_877, 0.0f, 1.0f);
                 float _880 = _879 + _874;
                 // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
-                mirror_leaves_ray(_65_m0[0u].xy, _657);
+                mirror_leaves_ray(_65_m0[0u].xy, _201, _657);
                 uint _882 = mirror_leaves_holes(uint(ceil(_880)));
                 uint _918;
                 if (!mirror_leaves_on && ((1u == (1u & (_262 >> 27u))) ? (!(0u != _882)) : true))
@@ -1263,7 +1263,7 @@ void comp_main()
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
+                                            rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_800), rq_ray);
                                             while (rq.Proceed())
                                             {
                                                 // The title's stop (console 0xCEC-0xD14): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
@@ -3895,7 +3895,7 @@ void comp_main()
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
+                                            rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_800), rq_ray);
                                             while (rq.Proceed())
                                             {
                                                 // The title's stop (console 0x24AC-0x24D4): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
@@ -4048,7 +4048,7 @@ void comp_main()
                                                                 uint _3349 = asuint(_3348);
                                                                 uint _3351 = _3246 + 84u;
                                                                 uint _3352 = _3351 + sh_202_576;
-                                                                float _3359 = asfloat(h_ByteAddressBuffer_202_576.Load<uint>((((_3352 < sh_202_576) ? _3351 : _3352) >> 2u) * 4 + 0));
+                                                                float _3359 = mirror_leaves_limit(asfloat(h_ByteAddressBuffer_202_576.Load<uint>((((_3352 < sh_202_576) ? _3351 : _3352) >> 2u) * 4 + 0)), h_ByteAddressBuffer_202_576.Load<uint>(((((_3352 < sh_202_576) ? _3351 : _3352) - 84u) >> 2u) * 4 + 0));
                                                                 uint _3470;
                                                                 if (_3148)
                                                                 {

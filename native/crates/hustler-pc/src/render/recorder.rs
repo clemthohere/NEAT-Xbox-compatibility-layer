@@ -1736,7 +1736,7 @@ impl Recorder {
                     what.push_str(&format!(" QUAD {quad:x}"));
                 }
                 let n = usize::from(pipe != Pipe::Graphics);
-                let (_, _, shader, unordered) = pipe.values();
+                let (_, constants, shader, unordered) = pipe.values();
                 let plan = made.plan.clone();
                 let looked = self.program.as_ref().is_some_and(|(_, p)| listing::wanted(&p.names()));
                 let mut bytes = String::new();
@@ -1785,6 +1785,15 @@ impl Recorder {
                     for s in &stage.structures {
                         let at = roots.table_at(s.slot).and_then(|i| self.structure_named(n, i, s.entry)).unwrap_or(0);
                         what.push_str(&format!(" S{}.{}={at:#x}", s.slot, s.entry));
+                    }
+                    // (The engine's own words for this dispatch, by the numbers the program knows them by.)
+                    if let Some(w) = stage.words.as_ref().filter(|_| n == 1) {
+                        for &(i, from) in &w.from {
+                            if let Source::Constant { dword, .. } = from {
+                                let word: u32 = ctx!(self, constants + 4 * dword as usize);
+                                what.push_str(&format!(" w{i}={word:x}"));
+                            }
+                        }
                     }
                 }
                 // (What a program takes by its number alone, which hand-written ones do: whether it reads or writes there only it knows.)

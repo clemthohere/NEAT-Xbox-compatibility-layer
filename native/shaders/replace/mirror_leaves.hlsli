@@ -35,6 +35,12 @@
 // - how wide the title's constants make a ray: ours counts only where it is the narrower;
 // - the cost.
 //
+// For tests, the lowest bits of the first word (`set mirror_leaves test<sum>` in a scene, LARP_MIRROR_LEAVES=test<sum>), all together 0 in play:
+// - 1, 2, 4: the rays of solid things, water, glass hit nothing;
+// - 8: they take the card of a simplified tree (0x20 of the mask) and not its solid twin (0x40);
+// - 16: a leaf whose material has no least alpha is asked for its picture from 0.1 on, instead of being there whole;
+// - 32: solid triangles are asked too, and what a micromap calls solid.
+//
 // It binds nothing of its own.
 #ifndef MIRROR_LEAVES_HLSLI
 #define MIRROR_LEAVES_HLSLI
@@ -46,13 +52,32 @@ static const uint MIRROR_LEAVES = 24;
 static bool mirror_leaves_on = false;
 static float mirror_leaves_pixel = 0.0f;
 static float mirror_leaves_from = 0.0f;
+static uint mirror_leaves_kind = 0;
+static uint mirror_leaves_test = 0;
 
-// A ray is set up, from a surface that is `from` away. `words`: ours.
-void mirror_leaves_ray(float2 words, float from)
+// A ray of kind `kind` (0 solid things, 1 water, 2 glass) is set up, from a surface that is `from` away. `words`: ours.
+void mirror_leaves_ray(float2 words, uint kind, float from)
 {
-    mirror_leaves_on = asuint(words.x) == MIRROR_LEAVES_ON;
+    uint test = asuint(words.x) ^ MIRROR_LEAVES_ON;
+    mirror_leaves_on = test < 64u;
+    mirror_leaves_test = mirror_leaves_on ? test : 0u;
+    mirror_leaves_kind = kind;
     mirror_leaves_pixel = mirror_leaves_on ? words.y : 0.0f;
     mirror_leaves_from = from;
+}
+
+// What it can hit, and how. `title`: as the title has it.
+uint mirror_leaves_mask(uint title)
+{
+    if (mirror_leaves_test >> min(mirror_leaves_kind, 2u) & 1u) return 0u;
+    return mirror_leaves_test & 8u ? title ^ 0x60u : title;
+}
+uint mirror_leaves_flags(uint title) { return mirror_leaves_test & 32u ? title | RAY_FLAG_FORCE_NON_OPAQUE : title; }
+
+// From which alpha on a leaf is there, by its material's word (`material`) and what kind that is (`what`, its first word).
+float mirror_leaves_limit(float material, uint what)
+{
+    return mirror_leaves_test & 16u && (what & 7u) == 3u && !(material > 0.0f) ? 0.1f : material;
 }
 
 // The kinds of rays one of which has to be allowed to look at leaves. `title`: this ray's own.

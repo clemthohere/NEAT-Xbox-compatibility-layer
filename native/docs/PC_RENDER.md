@@ -732,7 +732,9 @@ edges. In glass it saves more: one hole is all a ray gets, so what stands behind
 its fourth level. Here the six programs that trace the reflections go through 24 holes, for solid things, water and glass alike, and take a leaf from its
 material's own least alpha on. While Ray Reconstruction makes the picture a ray is no wider at a leaf than a pixel of the finished picture
 (`shaders/replace/mirror_leaves.hlsli`). Two words of ours say so, in the place of two of the engine's that the programs do not read (`mirror_leaves.rs`).
-`LARP_MIRROR_LEAVES=0`: as the title has it.
+`LARP_MIRROR_LEAVES=0`: as the title has it. To find out what a mirror shows, `set mirror_leaves test<sum>` in a scene (or that value in the
+variable) leaves out the rays of solid things (1), water (2) or glass (4), has all take the card of a simplified tree in the place of its solid twin (8), tests
+leaves without a least alpha of their own (16), or asks solid triangles too (32); `docs/scenes/window.txt` takes a picture with each.
 
 ### Shadows for Ray Reconstruction
 
@@ -894,7 +896,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 * Every `LARP_PC_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
 * `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
-  left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
+  left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone; `w6=` the engine's word 6 of a dispatch.
 * `LARP_PC_RENDER_LOOK=<hash>+<hash>` with a `shot`: `<shot>-look.txt` says from where in the engine such a program was called (`called from`), and has
   the buffers it read, word by word; `<shot>-tex<n>.bin` is each
   of our textures it named, whole: `HTEX`, then width, height, depth, format, bytes of a row and rows as words, then the rows.
