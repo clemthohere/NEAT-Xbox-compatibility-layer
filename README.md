@@ -4,6 +4,10 @@
   <img alt="NEAT — Raw, unfiltered rays straight into DLSS Ray Reconstruction" src="docs/neat-banner-dark.svg" width="100%">
 </picture>
 
+> [!IMPORTANT]
+> **NEAT has moved on: the new version is on the [`hustler` branch](https://github.com/clemthohere/NEAT-Xbox-compatibility-layer/tree/hustler).** It is a native Windows program with path
+> tracing, and all new work goes there. This branch has the older compatibility layer (v0.2.0), described below, and is no longer developed.
+
 <p align="center">
   <strong>Windows x64 · NVIDIA RTX · Direct3D 12 · GPL-3.0-or-later</strong><br>
   Cleaner ray tracing, smoother driving, and a no-nonsense launcher for Xbox Series compatibility — built on <a href="https://github.com/skuza-oss/vodka/releases/tag/v0.7.6">VODKA v0.7.6</a> and <a href="https://github.com/nerofrizzy/Whiskey">Whiskey</a>.
