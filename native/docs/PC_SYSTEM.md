@@ -96,7 +96,8 @@ given one change at a time: while a former one still waits, the next one does to
 | `budget` | room for the back buffers of this output |
 | `rain_range` | the ground's fog jumped in the rain |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
-| `weather`, `rain` | only when asked for |
+| `weather`, `rain` | the weather of the seasons, and rain in the weathers that have it by name but were left dry, under a closed sky; both are on unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0` or the setting `rain_fix` says otherwise |
+| `wet_ground` | rain wetted the ground only where the clouds above rain, so a street could stay dry in a downpour: the timecycle's least wetness and least puddles rise with how wet the world is |
 
 ## The census
 
