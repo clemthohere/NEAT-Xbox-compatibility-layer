@@ -23,10 +23,38 @@
 // the title's area, which is not traced.
 // The walk's scratch registers that reach code after X keep their root-skip values (at the walk).
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
+// round(63 v) << 2 | min(class, 3) (below), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// Departure from the console code (blocky local shadows): the 6-bit value is round(63 v), not round(63 sqrt(v)).
+// The tiled lighting reads the byte as a plain visibility, as it reads the 8x8 table's constant tiles
+// (round(255 v)), so a square-root value lit the paged tiles of a soft shadow edge brighter than the constant
+// tiles beside them: 16x16 screen-pixel squares. Every read of the value here takes the square root back,
+// sqrt(q / 63), so the program's own arithmetic is the console's. The stored value is shadow_atlas_q's: round(63 v)
+// but 0 below 0.9 / 63 and 63 above 62.1 / 63. The history blend that reads the value back (h + (new - h) / 3 at
+// three frames of history) cannot move a linear 6-bit value from 1 to 0 or from 62 to 63 by rounding (2/3 of 1/63
+// stores as 1 again), so without the snap a fully shadowed pixel of a paged tile would stay lit at 1/63 and a
+// fully lit one at 62/63, beside constant tiles at 0 and 255.
+// Departure from the console code (tiles of moving shadows get N rays): as in dbdbf36298727135, whose header gives the
+// reasoning, with reset_rays.hlsli's rays. In a wave that drops its history (_15581: a lane's first shadow hit is on an
+// occluder that moved, or the global reset constant is set), and in a tile that came in flagged (bit 1 of _304: its noise
+// stands still), the visibility of each traced pixel is the mean of RESET_RAYS (4) rays, the program's own and three
+// more. What differs from dbdb here:
+// - a lane stands for 4x2 pixels and traces one of them a frame (_412), so a wave is four 8x8 tiles. The reset is the
+//   wave's, for all four tiles; the flag a tile comes in with is the tile's own, and the test is the lane's;
+// - the light-sample noise goes to its next slice every 8 frames (frame << 11, where dbdb has frame << 13), so the extra
+//   rays take the frame as _309 >> 2 and read the three slices after the program's own;
+// - there is no second trace and no vote that gates one. The reset vote, the flags and the hit distances the denoiser's
+//   radius comes from keep to the first ray; dbdb's note on a small shift toward lit holds here through that vote;
+// - the mean goes where the one ray went: to the lane's pixels, as it is or averaged over the quad by depth, and into the
+//   history (h + (new - h) / n).
+// A tile with neither (its wave keeps its history and it did not come in flagged) runs the program's code unchanged.
+float shadow_atlas_q(float v)
+{
+    float s = 63.0f * v;
+    return (s < 0.9f) ? 0.0f : ((s > 62.1f) ? 63.0f : (s + 0.5f));
+}
 static uint _4259;
 static bool _24107;
 
@@ -54,6 +82,8 @@ struct SPIRV_Cross_Input
 groupshared uint _92[640];
 
 #include "trace_shadow_rays.hlsli"
+#define RESET_TABLES _54
+#include "reset_rays.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1751,6 +1781,7 @@ void comp_main()
         uint _15435;
         uint _15436;
         uint _15437;
+        ResetPixel _rx = (ResetPixel)0; // the ray's set-up for the extra rays of a moving shadow (header); not traced yet
         if ((_518 <= _549) || (_524 <= _551))
         {
             _15424 = asuint(_549);
@@ -2577,6 +2608,19 @@ void comp_main()
                     float _2981 = _2980 + _2966;
                     uint _2982 = asuint(_2981);
                     uint _2990 = asuint((((_2982 | _2969) & 2147483647u) == 0u) ? asfloat(_2982 & _2969) : max(_2981, _2968));
+                    // For the extra rays of a reset or flagged tile (header): this ray's set-up, read by nothing else.
+                    _rx.traced = true;
+                    _rx.pos = float3(_947, _965, _953);
+                    _rx.normal = float3(_2269, _2273, _2279);
+                    _rx.slope = clamp(_2199, 0.0f, 1.0f) * _2201;
+                    _rx.off_min = asfloat(_2116);
+                    _rx.off_add = asfloat(((1u == (1u & (_681 >> 7u))) ? _1075 : (_1075 && (75.0f < _938))) ? 1042200658u : 0u);
+                    _rx.thick = asfloat(_2155);
+                    _rx.back = _2160;
+                    _rx.curve = _1883;
+                    _rx.cls = _1069;
+                    _rx.material = _762;
+                    _rx.tmin_add = asfloat((6u != _682) ? asuint(_2795) : 0u);
                     uint _15337;
                     uint _15338;
                     uint _15339;
@@ -4339,6 +4383,16 @@ void comp_main()
         uint _15617 = (asuint(asfloat(heap_srv_raw(_15600).Load<uint>(shifted(_15600, (min((_209 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
         heap_rwtex2d_float(_15587)[uint2(_287, _286)] = asfloat(_15614 | (16u & _304)).x;
         uint _15622 = _15581 ? 0u : 1065353216u;
+        // Departure (header, "tiles of moving shadows get N rays"): the traced pixel's visibility is the mean of RESET_RAYS
+        // rays. The only vote on the first ray (_15575) is done; what reads _15428 from here on takes it as this frame's
+        // visibility: the quad's reads, the fill of the lane's 8 pixels, and the history's blend.
+        if (_15581 || (0u != (2u & _304)))
+        {
+            if (_rx.traced)
+            {
+                _15428 = asuint(reset_mean(asfloat(_15428), _rx, _119, _205, uint2(_547, _548), _309 >> 2u, 0u, _74));
+            }
+        }
         uint _15625 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _15629 = WaveGetLaneIndex() & 4294967292u;
         uint _15630 = _15629 | ((177u >> _15625) & 3u);
@@ -4894,7 +4948,7 @@ void comp_main()
                         uint _16107 = (_16062 <= (_16101 ? (_16100 - _16062) : _16100)) ? (1u + _16103) : _16103;
                         uint _16117 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_15874 ^ 4u) + 4u) * (_16073 - (_16107 * _16062))) + (7u & _15959), (_16107 << 3u) + _15999), 0u)).x);
                         float _16122 = float((_16117 >> 2u) & 255u);
-                        float _16123 = 0.01587301678955554962158203125f * _16122;
+                        float _16123 = sqrt(0.01587301678955554962158203125f * _16122);
                         float _16126 = (_16122 == 0.0f) ? 0.0f : _16123;
                         float _16130 = _16126 * _16126;
                         _24239 = asuint((_16126 == 0.0f) ? 0.0f : _16130);
@@ -5180,7 +5234,7 @@ void comp_main()
                         uint _16841 = (_16808 <= (_16835 ? (_16834 - _16808) : _16834)) ? (1u + _16837) : _16837;
                         uint _16863 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_16627 ^ 4u) + 4u) * (_16819 - (_16841 * _16808))) + (7u & _16712), (_16841 << 3u) + _16750), 0u)).x);
                         float _16868 = float((_16863 >> 2u) & 255u);
-                        float _16869 = 0.01587301678955554962158203125f * _16868;
+                        float _16869 = sqrt(0.01587301678955554962158203125f * _16868);
                         float _16871 = (_16868 == 0.0f) ? 0.0f : _16869;
                         float _16875 = _16871 * _16871;
                         _24237 = asuint((_16871 == 0.0f) ? 0.0f : _16875);
@@ -5463,7 +5517,7 @@ void comp_main()
                         uint _17578 = (_17545 <= (_17572 ? (_17571 - _17545) : _17571)) ? (1u + _17574) : _17574;
                         uint _17600 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_17365 ^ 4u) + 4u) * (_17556 - (_17578 * _17545))) + (7u & _17448), (_17578 << 3u) + _17487), 0u)).x);
                         float _17605 = float((_17600 >> 2u) & 255u);
-                        float _17606 = 0.01587301678955554962158203125f * _17605;
+                        float _17606 = sqrt(0.01587301678955554962158203125f * _17605);
                         float _17608 = (_17605 == 0.0f) ? 0.0f : _17606;
                         float _17612 = _17608 * _17608;
                         _24235 = asuint((_17608 == 0.0f) ? 0.0f : _17612);
@@ -5748,7 +5802,7 @@ void comp_main()
                         uint _18316 = (_18283 <= (_18310 ? (_18309 - _18283) : _18309)) ? (1u + _18312) : _18312;
                         uint _18338 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_18103 ^ 4u) + 4u) * (_18294 - (_18316 * _18283))) + (7u & _18186), (_18316 << 3u) + _18225), 0u)).x);
                         float _18343 = float((_18338 >> 2u) & 255u);
-                        float _18344 = 0.01587301678955554962158203125f * _18343;
+                        float _18344 = sqrt(0.01587301678955554962158203125f * _18343);
                         float _18346 = (_18343 == 0.0f) ? 0.0f : _18344;
                         float _18350 = _18346 * _18346;
                         _24233 = asuint((_18346 == 0.0f) ? 0.0f : _18350);
@@ -6032,7 +6086,7 @@ void comp_main()
                         uint _19053 = (_19020 <= (_19047 ? (_19046 - _19020) : _19046)) ? (1u + _19049) : _19049;
                         uint _19075 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_18840 ^ 4u) + 4u) * (_19031 - (_19053 * _19020))) + (7u & _18923), (_19053 << 3u) + _18962), 0u)).x);
                         float _19080 = float((_19075 >> 2u) & 255u);
-                        float _19081 = 0.01587301678955554962158203125f * _19080;
+                        float _19081 = sqrt(0.01587301678955554962158203125f * _19080);
                         float _19083 = (_19080 == 0.0f) ? 0.0f : _19081;
                         float _19087 = _19083 * _19083;
                         _24231 = asuint((_19083 == 0.0f) ? 0.0f : _19087);
@@ -6312,7 +6366,7 @@ void comp_main()
                         uint _19785 = (_19752 <= (_19779 ? (_19778 - _19752) : _19778)) ? (1u + _19781) : _19781;
                         uint _19807 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_19572 ^ 4u) + 4u) * (_19763 - (_19785 * _19752))) + (7u & _19655), (_19785 << 3u) + _19694), 0u)).x);
                         float _19812 = float((_19807 >> 2u) & 255u);
-                        float _19813 = 0.01587301678955554962158203125f * _19812;
+                        float _19813 = sqrt(0.01587301678955554962158203125f * _19812);
                         float _19815 = (_19812 == 0.0f) ? 0.0f : _19813;
                         float _19819 = _19815 * _19815;
                         _24229 = asuint((_19815 == 0.0f) ? 0.0f : _19819);
@@ -6594,7 +6648,7 @@ void comp_main()
                         uint _20518 = (_20485 <= (_20512 ? (_20510 - _20485) : _20510)) ? (1u + _20514) : _20514;
                         uint _20540 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_20305 ^ 4u) + 4u) * (_20496 - (_20518 * _20485))) + (7u & _20388), (_20518 << 3u) + _20427), 0u)).x);
                         float _20545 = float((_20540 >> 2u) & 255u);
-                        float _20546 = 0.01587301678955554962158203125f * _20545;
+                        float _20546 = sqrt(0.01587301678955554962158203125f * _20545);
                         float _20548 = (_20545 == 0.0f) ? 0.0f : _20546;
                         float _20552 = _20548 * _20548;
                         _24227 = asuint((_20548 == 0.0f) ? 0.0f : _20552);
@@ -6882,7 +6936,7 @@ void comp_main()
                         uint _21252 = (_21219 <= (_21246 ? (_21245 - _21219) : _21245)) ? (1u + _21248) : _21248;
                         uint _21274 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2((((_21036 ^ 4u) + 4u) * (_21220 - (_21252 * _21219))) + (7u & _21123), (_21252 << 3u) + _21161), 0u)).x);
                         float _21279 = float((_21274 >> 2u) & 255u);
-                        float _21280 = 0.01587301678955554962158203125f * _21279;
+                        float _21280 = sqrt(0.01587301678955554962158203125f * _21279);
                         float _21282 = (_21279 == 0.0f) ? 0.0f : _21280;
                         float _21286 = _21282 * _21282;
                         _24225 = asuint(float((_21274 & 3u) & 255u));
@@ -7320,7 +7374,7 @@ void comp_main()
             float _22680 = 0.0039215688593685626983642578125f * _22678;
             float _22685 = 0.5f + float(_22673 ? _22179 : (_22670 ? _22195 : (_22666 ? _22194 : (_22662 ? _22192 : (_22660 ? _22191 : (_22658 ? _22190 : _22182))))));
             uint _22686 = uint(_22685);
-            _22692 = (uint(mad(63.0f, sqrt((_22678 == 0.0f) ? 0.0f : _22680), 0.5f)) << 2u) | ((3u < _22686) ? 3u : _22686);
+            _22692 = (uint(shadow_atlas_q(((_22678 == 0.0f) ? 0.0f : _22680))) << 2u) | ((3u < _22686) ? 3u : _22686);
             _22694 = _22663 ? (!_22667) : true;
             if (!_22694)
             {
@@ -7365,7 +7419,7 @@ void comp_main()
                 uint _22856 = (_22663 && (_22667 && (_22819 <= (_22848 ? (_22845 - _22819) : _22845)))) ? (1u + _22849) : _22849;
                 uint _22860 = (_22856 << 3u) + ((_22656 >> 2u) + _429);
                 uint _22863 = ((((4u & (~(_141 << 2u))) + 4u) * (_22659 - (_22856 * _22819))) + _423) + 1u;
-                float _22864 = asfloat((uint(mad(63.0f, sqrt((_22791 == 0.0f) ? 0.0f : _22793), 0.5f)) << 2u) | ((3u < _22799) ? 3u : _22799));
+                float _22864 = asfloat((uint(shadow_atlas_q(((_22791 == 0.0f) ? 0.0f : _22793))) << 2u) | ((3u < _22799) ? 3u : _22799));
                 heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_22644 >> 2u) * 4 + 0))), 999999u))[uint2(_22863, _22860)] = _22864.xxxx;
                 heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_22649 >> 2u) * 4 + 0))), 999999u))[uint2(_22863, _22860)] = _22864.xxxx;
             }
@@ -7393,7 +7447,7 @@ void comp_main()
                 uint _22965 = (_22663 && (_22667 && (_22928 <= (_22957 ? (_22954 - _22928) : _22954)))) ? (1u + _22958) : _22958;
                 uint _22969 = (_22965 << 3u) + ((_22656 >> 2u) + _429);
                 uint _22972 = ((((4u & (~(_141 << 2u))) + 4u) * (_22659 - (_22965 * _22928))) + _423) + 2u;
-                float _22973 = asfloat((uint(mad(63.0f, sqrt((_22901 == 0.0f) ? 0.0f : _22903), 0.5f)) << 2u) | ((3u < _22908) ? 3u : _22908));
+                float _22973 = asfloat((uint(shadow_atlas_q(((_22901 == 0.0f) ? 0.0f : _22903))) << 2u) | ((3u < _22908) ? 3u : _22908));
                 heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_22644 >> 2u) * 4 + 0))), 999999u))[uint2(_22972, _22969)] = _22973.xxxx;
                 heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_22649 >> 2u) * 4 + 0))), 999999u))[uint2(_22972, _22969)] = _22973.xxxx;
             }
@@ -7421,7 +7475,7 @@ void comp_main()
                 uint _23074 = (_22663 && (_22667 && (_23037 <= (_23066 ? (_23063 - _23037) : _23063)))) ? (1u + _23067) : _23067;
                 uint _23078 = (_23074 << 3u) + ((_22656 >> 2u) + _429);
                 uint _23081 = ((((4u & (~(_141 << 2u))) + 4u) * (_22659 - (_23074 * _23037))) + _423) + 3u;
-                float _23082 = asfloat((uint(mad(63.0f, sqrt((_23010 == 0.0f) ? 0.0f : _23012), 0.5f)) << 2u) | ((3u < _23017) ? 3u : _23017));
+                float _23082 = asfloat((uint(shadow_atlas_q(((_23010 == 0.0f) ? 0.0f : _23012))) << 2u) | ((3u < _23017) ? 3u : _23017));
                 heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_22644 >> 2u) * 4 + 0))), 999999u))[uint2(_23081, _23078)] = _23082.xxxx;
                 heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_22649 >> 2u) * 4 + 0))), 999999u))[uint2(_23081, _23078)] = _23082.xxxx;
             }

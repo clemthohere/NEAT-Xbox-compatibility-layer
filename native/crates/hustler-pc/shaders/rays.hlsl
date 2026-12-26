@@ -15,9 +15,11 @@
 // order the axes are, and how far a step is (three floats); a position is three numbers of steps, of 24, 24 and 16 bits. One that is no number
 // or lies far out of any world is no number afterwards, which has the builder leave its triangles out, as the console's does.
 //
-// `positions`: a structure of the console's has its triangles in it, and a program that hit one reads its corners there. A PC's keeps them to
-// itself, so they are kept beside it, in the pool all such programs share: how many geometries (one word), the first triangle of each and
-// behind them how many there are in all, then 36 bytes a triangle.
+// `positions`: a structure of the console's has its triangles in it, and a program that hit one reads its corners there, to know which way it
+// faces. A PC's keeps them to itself, so that is kept beside it, in the pool all such programs share: how many geometries (one word), the
+// first triangle of each and behind them how many there are in all, then a word a triangle: the direction of
+// cross(normalize(p1 - p0), normalize(p2 - p0)) on an octahedron, 16 bits each way, or 0x80008000 where it has none
+// (shaders/replace/rt_normal.hlsli reads it).
 //
 // `instances`: for a structure of structures, where in the pool each instance's are: found by the address of its structure, in the list of
 // places with an entry for every 256 bytes of the structures' memory. All ones: nowhere. The builder gets a copy of the descriptions in which
@@ -135,6 +137,20 @@ uint number(uint n) {
     return number_bytes == 4 ? others.Load(a) : (others.Load(a & ~3u) >> (8 * (a & 2))) & 0xffff;
 }
 
+uint facing(float3 a, float3 b) {
+    static const uint NOWHERE = 0x80008000;
+    float along_a = dot(a, a), along_b = dot(b, b);
+    if (!(along_a > 0 && along_b > 0)) return NOWHERE;
+    float3 n = cross(a * rsqrt(along_a), b * rsqrt(along_b));
+    float size = dot(n, n);
+    if (!(size > 0 && size < 3.4e38)) return NOWHERE;
+    n *= rsqrt(size);
+    float2 o = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    if (n.z < 0) o = (1 - abs(o.yx)) * select(o >= 0, float2(1, 1), float2(-1, -1));
+    int2 q = clamp(int2(round(o * 32767)), -32767, 32767);
+    return (uint(q.x) & 0xffff) | uint(q.y) << 16;
+}
+
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void positions(uint3 id : SV_DispatchThreadID) {
@@ -144,11 +160,12 @@ void positions(uint3 id : SV_DispatchThreadID) {
         if (geometry + 1 == geometries) to.Store(place + 4 + 4 * geometries, all_triangles);
     }
     if (id.x >= here) return;
-    uint at = place + 4 * (geometries + 2) + 36 * (first + id.x);
+    float3 p[3];
     for (uint c = 0; c < 3; ++c) {
-        float4 p = float4(corner(number(3 * id.x + c)), 1);
-        to.Store3(at + 12 * c, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
+        float4 v = float4(corner(number(3 * id.x + c)), 1);
+        p[c] = float3(dot(rows[0], v), dot(rows[1], v), dot(rows[2], v));
     }
+    to.Store(place + 4 * (geometries + 2) + 4 * (first + id.x), facing(p[1] - p[0], p[2] - p[0]));
 }
 
 // What the list of places says of memory without a structure, and of one whose triangles are not kept.

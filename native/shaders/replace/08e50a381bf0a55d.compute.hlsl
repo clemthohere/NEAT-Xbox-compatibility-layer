@@ -83,6 +83,8 @@
 // - the candidates come in another order than the console's walk visits them: the records the bodies keep
 //   and site 3's nearest front t depend on that order as the console's own do.
 
+#include "facing_walk.hlsli"
+
 static uint _591;
 static bool _19957;
 
@@ -110,6 +112,7 @@ RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_COUNTS_AT 34000u
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
 // RT_NONE (no copy, or no such triangle in it).
+#include "rt_normal.hlsli"
 uint rt_triangle(uint copy, uint geometry, uint primitive)
 {
     if (copy == RT_NONE)
@@ -120,7 +123,7 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     uint2 first = rt_pool.Load2(copy + 4u + 4u * geometry);
     if (primitive >= first.y - first.x)
         return RT_NONE;
-    return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
+    return copy + 4u * (geometries + 2u) + 4u * (first.x + primitive);
 }
 // Diagnostic builds add the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
@@ -1749,196 +1752,16 @@ void comp_main()
                                                     uint _11466 = asuint(_11463.x);
                                                     uint _11476 = min((_205 + _11466), 999999u);
                                                     uint _11481 = min((asuint(_11463.y) + (_11422 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _11483 = rt_pool.Load(rq1_tri + 12u);
-                                                    uint _11486 = rt_pool.Load(rq1_tri + 12u + 4u);
-                                                    uint _11489 = rt_pool.Load(rq1_tri + 12u + 8u);
-                                                    float3 _11491 = asfloat(uint3(_11483, _11486, _11489));
-                                                    float _11492 = _11491.x;
-                                                    float _11494 = _11491.y;
-                                                    float _11496 = _11491.z;
-                                                    uint _11502 = min(((_11431 >> 16u) | (((_11303 + uint(_10978 ? _11435 : (_10979 && _11435))) & 255u) << 16u)), 2097151u);
-                                                    uint _11505 = min((_11502 << 3u), 2147483584u) >> 2u;
-                                                    float2 _11512 = float2(0.0f, 0.0f);
-                                                    uint _11515 = asuint(_11512.x);
-                                                    uint _11525 = min((_205 + _11515), 999999u);
-                                                    uint _11530 = min((asuint(_11512.y) + (_11431 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _11532 = rt_pool.Load(rq1_tri + 0u);
-                                                    uint _11535 = rt_pool.Load(rq1_tri + 0u + 4u);
-                                                    uint _11538 = rt_pool.Load(rq1_tri + 0u + 8u);
-                                                    float3 _11540 = asfloat(uint3(_11532, _11535, _11538));
-                                                    float _11541 = _11540.x;
-                                                    float _11543 = _11540.y;
-                                                    float _11545 = _11540.z;
-                                                    uint _11552 = min(((_11440 >> 16u) | (((_11303 + uint(_10978 ? _11444 : (_10979 && _11444))) & 255u) << 16u)), 2097151u);
-                                                    uint _11555 = min((_11552 << 3u), 2147483584u) >> 2u;
-                                                    float2 _11562 = float2(0.0f, 0.0f);
-                                                    uint _11565 = asuint(_11562.x);
-                                                    uint _11575 = min((_205 + _11565), 999999u);
-                                                    uint _11580 = min((asuint(_11562.y) + (_11440 & 65535u)), 2147483584u) >> 2u;
-                                                    float3 _11590 = asfloat(rt_pool.Load3(rq1_tri + 24u));
-                                                    rt_count(2u, !(dot(cross(_11491 - _11540, _11590 - _11540), cross(_11491 - _11540, _11590 - _11540)) > 0.0f));
-                                                    float _11591 = _11590.x;
-                                                    float _11593 = _11590.y;
-                                                    float _11595 = _11590.z;
-                                                    bool _11597 = !(16777215u < _11341);
-                                                    bool _11599 = _10978 ? _11597 : (_10979 ? _11597 : true);
-                                                    uint _11640;
-                                                    uint _11641;
-                                                    uint _11642;
-                                                    uint _11643;
-                                                    uint _11644;
-                                                    uint _11645;
-                                                    uint _11646;
-                                                    uint _11647;
-                                                    uint _11648;
-                                                    if (_11599)
-                                                    {
-                                                        _11640 = asuint(_11541);
-                                                        _11641 = asuint(_11543);
-                                                        _11642 = asuint(_11545);
-                                                        _11643 = asuint(_11492);
-                                                        _11644 = asuint(_11494);
-                                                        _11645 = asuint(_11496);
-                                                        _11646 = asuint(_11591);
-                                                        _11647 = asuint(_11593);
-                                                        _11648 = asuint(_11595);
-                                                    }
-                                                    else
-                                                    {
-                                                        bool _11600 = int(0u) > int(_11341);
-                                                        bool _11602 = _10978 ? _11600 : (_10979 && _11600);
-                                                        uint _11606 = _11602 ? (16711422u - (_11602 ? (16777215u & _11341) : 1065353216u)) : 1065353216u;
-                                                        float _11619 = asfloat(_11602 ? (2139095040u & (_11602 ? (_11606 << 23u) : 1065353216u)) : 1065353216u);
-                                                        float _11620 = _11541 * _11619;
-                                                        float _11622 = asfloat(_11602 ? (2139095040u & (_11602 ? (_11606 << 15u) : _10962)) : 1065353216u);
-                                                        float _11623 = _11543 * _11622;
-                                                        float _11625 = asfloat(_11602 ? (2139095040u & (_11602 ? (_11606 << 7u) : 1065353216u)) : 1065353216u);
-                                                        float _11626 = _11545 * _11625;
-                                                        float _11628 = _11492 * _11619;
-                                                        float _11630 = _11494 * _11622;
-                                                        float _11632 = _11496 * _11625;
-                                                        float _11634 = _11591 * _11619;
-                                                        float _11636 = _11593 * _11622;
-                                                        float _11638 = _11595 * _11625;
-                                                        _11640 = asuint(_11620);
-                                                        _11641 = asuint(_11623);
-                                                        _11642 = asuint(_11626);
-                                                        _11643 = asuint(_11628);
-                                                        _11644 = asuint(_11630);
-                                                        _11645 = asuint(_11632);
-                                                        _11646 = asuint(_11634);
-                                                        _11647 = asuint(_11636);
-                                                        _11648 = asuint(_11638);
-                                                    }
-                                                    float _11650 = asfloat(_11641);
-                                                    float _11651 = asfloat(_11647) - _11650;
-                                                    float _11653 = asfloat(_11644) - _11650;
-                                                    float _11655 = asfloat(_11640);
-                                                    float _11656 = asfloat(_11643) - _11655;
-                                                    float _11658 = asfloat(_11646) - _11655;
-                                                    float _11660 = asfloat(_11642);
-                                                    float _11661 = asfloat(_11645) - _11660;
-                                                    float _11662 = _11651 * _11651;
-                                                    float _11663 = _11653 * _11653;
-                                                    float _11665 = asfloat(_11648) - _11660;
-                                                    float _11666 = _11658 * _11658;
-                                                    float _11667 = _11666 + _11662;
-                                                    float _11668 = _11656 * _11656;
-                                                    float _11669 = _11668 + _11663;
-                                                    float _11670 = _11665 * _11665;
-                                                    float _11671 = _11670 + _11667;
-                                                    float _11672 = _11661 * _11661;
-                                                    float _11673 = _11672 + _11669;
-                                                    float _11674 = rsqrt(_11671);
-                                                    float _11675 = rsqrt(_11673);
-                                                    float _11676 = _11665 * _11674;
-                                                    float _11677 = _11658 * _11674;
-                                                    float _11678 = _11651 * _11674;
-                                                    float _11679 = _11656 * _11675;
-                                                    float _11680 = _11661 * _11675;
-                                                    float _11681 = _11653 * _11675;
-                                                    float _11682 = _11679 * _11676;
-                                                    float _11683 = _11680 * _11678;
-                                                    float _11684 = (-0.0f) - _11682;
-                                                    float _11685 = _11680 * _11677;
-                                                    float _11686 = _11685 + _11684;
-                                                    float _11687 = _11681 * _11677;
-                                                    float _11688 = (-0.0f) - _11683;
-                                                    float _11689 = _11681 * _11676;
-                                                    float _11690 = _11689 + _11688;
-                                                    float _11691 = _11686 * _11686;
-                                                    float _11692 = (-0.0f) - _11687;
-                                                    float _11693 = _11679 * _11678;
-                                                    float _11694 = _11693 + _11692;
-                                                    float _11695 = _11690 * _11690;
-                                                    float _11696 = _11695 + _11691;
-                                                    float _11697 = _11694 * _11694;
-                                                    float _11698 = _11697 + _11696;
-                                                    float _11699 = rsqrt(_11698);
-                                                    float _11700 = _11699 * _11690;
-                                                    uint _11701 = asuint(_11700);
-                                                    float _11702 = _11699 * _11686;
-                                                    uint _11703 = asuint(_11702);
-                                                    float _11704 = _11699 * _11694;
-                                                    uint _11705 = asuint(_11704);
                                                     uint _20252;
                                                     uint _20258;
                                                     uint _20261;
-                                                    if (_11599)
                                                     {
-                                                        _20252 = _11705;
-                                                        _20258 = _11703;
-                                                        _20261 = _11701;
-                                                    }
-                                                    else
-                                                    {
-                                                        uint _11707 = (_11341 >> 24u) & 63u;
-                                                        bool _11709 = !(0u != _11707);
-                                                        uint _20251;
-                                                        uint _20257;
-                                                        uint _20260;
-                                                        if (_10978 ? _11709 : (_10979 ? _11709 : true))
-                                                        {
-                                                            _20251 = _11705;
-                                                            _20257 = _11703;
-                                                            _20260 = _11701;
-                                                        }
-                                                        else
-                                                        {
-                                                            uint _11715 = (9u * ((_11707 << 8u) >> 8u)) << 2u;
-                                                            uint _11716 = _11715 + 31576u;
-                                                            uint _11721 = (_11716 - 29272u) >> 2u;
-                                                            uint _11728 = ((_11716 + 4u) - 29272u) >> 2u;
-                                                            uint _11735 = ((_11716 + 8u) - 29272u) >> 2u;
-                                                            uint _11742 = ((_11716 + 12u) - 29272u) >> 2u;
-                                                            uint _11747 = 31592u + _11715;
-                                                            uint _11750 = (_11747 - 29272u) >> 2u;
-                                                            uint _11757 = ((_11747 + 4u) - 29272u) >> 2u;
-                                                            uint _11764 = ((_11747 + 8u) - 29272u) >> 2u;
-                                                            uint _11771 = ((_11747 + 12u) - 29272u) >> 2u;
-                                                            uint _11777 = ((_11715 + 31608u) - 29272u) >> 2u;
-                                                            float _11783 = _11700 * asfloat(_138[(_11735 > 1193u) ? 1193u : _11735]);
-                                                            float _11785 = _11700 * asfloat(_138[(_11728 > 1193u) ? 1193u : _11728]);
-                                                            float _11787 = _11700 * asfloat(_138[(_11721 > 1193u) ? 1193u : _11721]);
-                                                            float _11789 = asfloat(_138[(_11757 > 1193u) ? 1193u : _11757]) * _11702;
-                                                            float _11790 = _11789 + _11783;
-                                                            float _11792 = asfloat(_138[(_11750 > 1193u) ? 1193u : _11750]) * _11702;
-                                                            float _11793 = _11792 + _11785;
-                                                            float _11795 = asfloat(_138[(_11742 > 1193u) ? 1193u : _11742]) * _11702;
-                                                            float _11796 = _11795 + _11787;
-                                                            float _11798 = asfloat(_138[(_11777 > 1193u) ? 1193u : _11777]) * _11704;
-                                                            float _11799 = _11798 + _11790;
-                                                            float _11802 = asfloat(_138[(_11771 > 1193u) ? 1193u : _11771]) * _11704;
-                                                            float _11803 = _11802 + _11793;
-                                                            float _11806 = asfloat(_138[(_11764 > 1193u) ? 1193u : _11764]) * _11704;
-                                                            float _11807 = _11806 + _11796;
-                                                            _20251 = asuint(_11799);
-                                                            _20257 = asuint(_11803);
-                                                            _20260 = asuint(_11807);
-                                                        }
-                                                        _20252 = _20251;
-                                                        _20258 = _20257;
-                                                        _20261 = _20260;
+                                                        uint rt_n_packed = rt_pool.Load(rq1_tri);
+                                                        rt_count(2u, rt_n_packed == RT_ZERO_NORMAL);
+                                                        float3 rt_n = rt_unpack_normal(rt_n_packed);
+                                                        _20252 = asuint(rt_n.z);
+                                                        _20258 = asuint(rt_n.y);
+                                                        _20261 = asuint(rt_n.x);
                                                     }
                                                     _20253 = _20252;
                                                     _20256 = 4294967295u;
@@ -3388,196 +3211,16 @@ void comp_main()
                                                     uint _5862 = asuint(_5859.x);
                                                     uint _5872 = min((_205 + _5862), 999999u);
                                                     uint _5877 = min((asuint(_5859.y) + (_5818 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _5879 = rt_pool.Load(rq2_tri + 12u);
-                                                    uint _5882 = rt_pool.Load(rq2_tri + 12u + 4u);
-                                                    uint _5885 = rt_pool.Load(rq2_tri + 12u + 8u);
-                                                    float3 _5887 = asfloat(uint3(_5879, _5882, _5885));
-                                                    float _5888 = _5887.x;
-                                                    float _5890 = _5887.y;
-                                                    float _5892 = _5887.z;
-                                                    uint _5898 = min(((_5827 >> 16u) | (((_5694 + uint(_5369 ? _5831 : (_5370 && _5831))) & 255u) << 16u)), 2097151u);
-                                                    uint _5901 = min((_5898 << 3u), 2147483584u) >> 2u;
-                                                    float2 _5908 = float2(0.0f, 0.0f);
-                                                    uint _5911 = asuint(_5908.x);
-                                                    uint _5921 = min((_205 + _5911), 999999u);
-                                                    uint _5926 = min((asuint(_5908.y) + (_5827 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _5928 = rt_pool.Load(rq2_tri + 0u);
-                                                    uint _5931 = rt_pool.Load(rq2_tri + 0u + 4u);
-                                                    uint _5934 = rt_pool.Load(rq2_tri + 0u + 8u);
-                                                    float3 _5936 = asfloat(uint3(_5928, _5931, _5934));
-                                                    float _5937 = _5936.x;
-                                                    float _5939 = _5936.y;
-                                                    float _5941 = _5936.z;
-                                                    uint _5948 = min(((_5836 >> 16u) | (((_5694 + uint(_5369 ? _5840 : (_5370 && _5840))) & 255u) << 16u)), 2097151u);
-                                                    uint _5951 = min((_5948 << 3u), 2147483584u) >> 2u;
-                                                    float2 _5958 = float2(0.0f, 0.0f);
-                                                    uint _5961 = asuint(_5958.x);
-                                                    uint _5971 = min((_205 + _5961), 999999u);
-                                                    uint _5976 = min((asuint(_5958.y) + (_5836 & 65535u)), 2147483584u) >> 2u;
-                                                    float3 _5986 = asfloat(rt_pool.Load3(rq2_tri + 24u));
-                                                    rt_count(5u, !(dot(cross(_5887 - _5936, _5986 - _5936), cross(_5887 - _5936, _5986 - _5936)) > 0.0f));
-                                                    float _5987 = _5986.x;
-                                                    float _5989 = _5986.y;
-                                                    float _5991 = _5986.z;
-                                                    bool _5993 = !(16777215u < _5732);
-                                                    bool _5995 = _5369 ? _5993 : (_5370 ? _5993 : true);
-                                                    uint _6037;
-                                                    uint _6038;
-                                                    uint _6039;
-                                                    uint _6040;
-                                                    uint _6041;
-                                                    uint _6042;
-                                                    uint _6043;
-                                                    uint _6044;
-                                                    uint _6045;
-                                                    if (_5995)
-                                                    {
-                                                        _6037 = asuint(_5937);
-                                                        _6038 = asuint(_5939);
-                                                        _6039 = asuint(_5941);
-                                                        _6040 = asuint(_5888);
-                                                        _6041 = asuint(_5890);
-                                                        _6042 = asuint(_5892);
-                                                        _6043 = asuint(_5987);
-                                                        _6044 = asuint(_5989);
-                                                        _6045 = asuint(_5991);
-                                                    }
-                                                    else
-                                                    {
-                                                        bool _5996 = int(0u) > int(_5732);
-                                                        bool _5998 = _5369 ? _5996 : (_5370 && _5996);
-                                                        uint _6003 = _5998 ? (16711422u - (_5998 ? (16777215u & _5732) : 1065353216u)) : 1065353216u;
-                                                        float _6016 = asfloat(_5998 ? (2139095040u & (_5998 ? (_6003 << 23u) : 1065353216u)) : 1065353216u);
-                                                        float _6017 = _5937 * _6016;
-                                                        float _6019 = asfloat(_5998 ? (2139095040u & (_5998 ? (_6003 << 15u) : _5353)) : 1065353216u);
-                                                        float _6020 = _5939 * _6019;
-                                                        float _6022 = asfloat(_5998 ? (2139095040u & (_5998 ? (_6003 << 7u) : 1065353216u)) : 1065353216u);
-                                                        float _6023 = _5941 * _6022;
-                                                        float _6025 = _5888 * _6016;
-                                                        float _6027 = _5890 * _6019;
-                                                        float _6029 = _5892 * _6022;
-                                                        float _6031 = _5987 * _6016;
-                                                        float _6033 = _5989 * _6019;
-                                                        float _6035 = _5991 * _6022;
-                                                        _6037 = asuint(_6017);
-                                                        _6038 = asuint(_6020);
-                                                        _6039 = asuint(_6023);
-                                                        _6040 = asuint(_6025);
-                                                        _6041 = asuint(_6027);
-                                                        _6042 = asuint(_6029);
-                                                        _6043 = asuint(_6031);
-                                                        _6044 = asuint(_6033);
-                                                        _6045 = asuint(_6035);
-                                                    }
-                                                    float _6047 = asfloat(_6038);
-                                                    float _6048 = asfloat(_6044) - _6047;
-                                                    float _6050 = asfloat(_6041) - _6047;
-                                                    float _6052 = asfloat(_6037);
-                                                    float _6053 = asfloat(_6040) - _6052;
-                                                    float _6055 = asfloat(_6043) - _6052;
-                                                    float _6057 = asfloat(_6039);
-                                                    float _6058 = asfloat(_6042) - _6057;
-                                                    float _6059 = _6048 * _6048;
-                                                    float _6060 = _6050 * _6050;
-                                                    float _6062 = asfloat(_6045) - _6057;
-                                                    float _6063 = _6055 * _6055;
-                                                    float _6064 = _6063 + _6059;
-                                                    float _6065 = _6053 * _6053;
-                                                    float _6066 = _6065 + _6060;
-                                                    float _6067 = _6062 * _6062;
-                                                    float _6068 = _6067 + _6064;
-                                                    float _6069 = _6058 * _6058;
-                                                    float _6070 = _6069 + _6066;
-                                                    float _6071 = rsqrt(_6068);
-                                                    float _6072 = rsqrt(_6070);
-                                                    float _6073 = _6062 * _6071;
-                                                    float _6074 = _6055 * _6071;
-                                                    float _6075 = _6048 * _6071;
-                                                    float _6076 = _6053 * _6072;
-                                                    float _6077 = _6058 * _6072;
-                                                    float _6078 = _6050 * _6072;
-                                                    float _6079 = _6076 * _6073;
-                                                    float _6080 = _6077 * _6075;
-                                                    float _6081 = (-0.0f) - _6079;
-                                                    float _6082 = _6077 * _6074;
-                                                    float _6083 = _6082 + _6081;
-                                                    float _6084 = _6078 * _6074;
-                                                    float _6085 = (-0.0f) - _6080;
-                                                    float _6086 = _6078 * _6073;
-                                                    float _6087 = _6086 + _6085;
-                                                    float _6088 = _6083 * _6083;
-                                                    float _6089 = (-0.0f) - _6084;
-                                                    float _6090 = _6076 * _6075;
-                                                    float _6091 = _6090 + _6089;
-                                                    float _6092 = _6087 * _6087;
-                                                    float _6093 = _6092 + _6088;
-                                                    float _6094 = _6091 * _6091;
-                                                    float _6095 = _6094 + _6093;
-                                                    float _6096 = rsqrt(_6095);
-                                                    float _6097 = _6096 * _6087;
-                                                    uint _6098 = asuint(_6097);
-                                                    float _6099 = _6096 * _6083;
-                                                    uint _6100 = asuint(_6099);
-                                                    float _6101 = _6096 * _6091;
-                                                    uint _6102 = asuint(_6101);
                                                     uint _20431;
                                                     uint _20437;
                                                     uint _20440;
-                                                    if (_5995)
                                                     {
-                                                        _20431 = _6102;
-                                                        _20437 = _6100;
-                                                        _20440 = _6098;
-                                                    }
-                                                    else
-                                                    {
-                                                        uint _6104 = (_5732 >> 24u) & 63u;
-                                                        bool _6107 = !(0u != _6104);
-                                                        uint _20430;
-                                                        uint _20436;
-                                                        uint _20439;
-                                                        if (_5369 ? _6107 : (_5370 ? _6107 : true))
-                                                        {
-                                                            _20430 = _6102;
-                                                            _20436 = _6100;
-                                                            _20439 = _6098;
-                                                        }
-                                                        else
-                                                        {
-                                                            uint _6113 = (9u * ((_6104 << 8u) >> 8u)) << 2u;
-                                                            uint _6114 = _6113 + 29272u;
-                                                            uint _6119 = (_6114 - 29272u) >> 2u;
-                                                            uint _6128 = ((_6114 + 4u) - 29272u) >> 2u;
-                                                            uint _6135 = ((_6114 + 8u) - 29272u) >> 2u;
-                                                            uint _6142 = ((_6114 + 12u) - 29272u) >> 2u;
-                                                            uint _6147 = 29288u + _6113;
-                                                            uint _6150 = (_6147 - 29272u) >> 2u;
-                                                            uint _6157 = ((_6147 + 4u) - 29272u) >> 2u;
-                                                            uint _6164 = ((_6147 + 8u) - 29272u) >> 2u;
-                                                            uint _6171 = ((_6147 + 12u) - 29272u) >> 2u;
-                                                            uint _6177 = ((_6113 + 29304u) - 29272u) >> 2u;
-                                                            float _6183 = _6097 * asfloat(_138[(_6135 > 1193u) ? 1193u : _6135]);
-                                                            float _6185 = _6097 * asfloat(_138[(_6128 > 1193u) ? 1193u : _6128]);
-                                                            float _6187 = _6097 * asfloat(_138[(_6119 > 1193u) ? 1193u : _6119]);
-                                                            float _6189 = asfloat(_138[(_6157 > 1193u) ? 1193u : _6157]) * _6099;
-                                                            float _6190 = _6189 + _6183;
-                                                            float _6192 = asfloat(_138[(_6150 > 1193u) ? 1193u : _6150]) * _6099;
-                                                            float _6193 = _6192 + _6185;
-                                                            float _6195 = asfloat(_138[(_6142 > 1193u) ? 1193u : _6142]) * _6099;
-                                                            float _6196 = _6195 + _6187;
-                                                            float _6198 = asfloat(_138[(_6177 > 1193u) ? 1193u : _6177]) * _6101;
-                                                            float _6199 = _6198 + _6190;
-                                                            float _6202 = asfloat(_138[(_6171 > 1193u) ? 1193u : _6171]) * _6101;
-                                                            float _6203 = _6202 + _6193;
-                                                            float _6206 = asfloat(_138[(_6164 > 1193u) ? 1193u : _6164]) * _6101;
-                                                            float _6207 = _6206 + _6196;
-                                                            _20430 = asuint(_6199);
-                                                            _20436 = asuint(_6203);
-                                                            _20439 = asuint(_6207);
-                                                        }
-                                                        _20431 = _20430;
-                                                        _20437 = _20436;
-                                                        _20440 = _20439;
+                                                        uint rt_n_packed = rt_pool.Load(rq2_tri);
+                                                        rt_count(5u, rt_n_packed == RT_ZERO_NORMAL);
+                                                        float3 rt_n = rt_unpack_normal(rt_n_packed);
+                                                        _20431 = asuint(rt_n.z);
+                                                        _20437 = asuint(rt_n.y);
+                                                        _20440 = asuint(rt_n.x);
                                                     }
                                                     _20432 = _20431;
                                                     _20435 = 4294967295u;
@@ -5267,6 +4910,19 @@ void comp_main()
                                             float rq_tmax = asfloat(_14404);
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
+                                                // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                                // F is read only as X > F and B < F, on a hit or a capped lane; X = table row +720 .x + _12911 (_17118).
+                                                bool cap_ok3 = _1005 >= 65535u;
+                                                uint xs3 = asuint(asfloat(table_lists.Load<uint>((_574 >> 2u) * 4 + 0)));
+                                                bool xc3 = (xs3 >> 31u) != 0u;
+                                                float x3 = asfloat(heap_ByteAddressBuffer(min((xc3 ? 606783u : xs3), 999999u)).Load<uint>((min(((xc3 ? (xs3 << 4u) : 0u) + 720u), 2147483584u) >> 2u) * 4 + 0)) + _12911;
+                                                FacingFast ff3 = facing_walk_needed();
+                                                if (cap_ok3)
+                                                {
+                                                    ff3 = facing_fast(scene1, rq_o, rq_d, rq_tmax, 1176256512u, true, facing_band_end(x3, 1176256512u, rq_tmax), false);
+                                                }
+                                                if (facing_walks(true, ff3))
+                                                {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -5302,6 +4958,13 @@ void comp_main()
                                                 {
                                                     rq3_hit = true;
                                                     rq3_t = rq.CommittedRayT();
+                                                }
+                                                }
+                                                else
+                                                {
+                                                    _14406 = ff3.front;
+                                                    rq3_hit = ff3.hit;
+                                                    rq3_t = ff3.t;
                                                 }
                                             }
                                             // At X: the committed t or t max, the nearest front t, the iteration count (the loop's), the triangle pointer

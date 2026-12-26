@@ -320,7 +320,6 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
-
 /// The pair of `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair`
 /// (s[20:21] in lanes 4 and 5 of v10, lane 4 reused for s30), then
 /// `fillers` other scalars parked one lane each (s40 into lanes of v11.. and back into s41).
@@ -433,4 +432,26 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     );
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
+}
+
+#[test]
+fn a_branch_to_the_next_instruction_is_a_jump() {
+    // A loop entered through a branch whose target is the loop's first
+    // instruction, which also follows the branch. As a two-way exit, both
+    // edges would reach the loop with different values in its phis.
+    let p = built(&[
+        0x7C2E_028D, // v_cmpx_o_f32 exec, 13, v1
+        0xBF89_0000, // s_cbranch_execnz to the next instruction
+        0x7C2E_028D, // v_cmpx_o_f32 exec, 13, v1 (the loop)
+        0xBF89_FFFE, // s_cbranch_execnz back to the loop
+    ]);
+    assert_eq!(p.blocks[0].exit, Exit::Jump(1));
+    assert!(matches!(
+        p.blocks[1].exit,
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2
+        }
+    ));
+    assert_eq!(p.blocks[1].preds.iter().filter(|&&b| b == 0).count(), 1);
 }

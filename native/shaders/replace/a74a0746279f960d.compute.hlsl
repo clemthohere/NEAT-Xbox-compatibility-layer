@@ -112,6 +112,8 @@
 //   barycentrics [I: the hit's material and surface point for the probe's gather].
 // - Site 3: only whether a triangle was committed and its t, with the front-face t the body kept.
 
+#include "facing_walk.hlsli"
+
 static uint _491;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -3077,21 +3079,31 @@ void comp_main()
                     float _3609 = asfloat(_3529);
                     float _3610 = asfloat(_3528);
                     bool _3640 = (((((!(isnan(_3605) || isnan(_3605))) && (!(isnan(_3606) || isnan(_3606)))) && (!(isnan(_3607) || isnan(_3607)))) && (!(isnan(_3608) || isnan(_3608)))) && (!(isnan(_3609) || isnan(_3609)))) && (!(isnan(_3610) || isnan(_3610)));
-                    if (_3640)
+                    // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                    // F is read only as X > F and B < F, on a hit or a capped lane; X = asfloat(_2042).
+                    bool cap_ok3 = 4294967295u >= 65535u;
+                    float x3 = asfloat(_2042);
+                    FacingFast ff3 = facing_walk_needed();
+                    if (_3640 && cap_ok3)
+                    {
+                        ff3 = facing_fast(_53, float3(_3605, _3606, _3607), float3(_3608, _3609, _3610), 10000.0f, 1176256512u, true, facing_band_end(x3, 1176256512u, 10000.0f), false);
+                    }
+                    bool walk3 = facing_walks(_3640, ff3);
+                    if (walk3)
                     {
                         RayDesc _8ident = {float3(_3605, _3606, _3607), 0.0f, float3(_3608, _3609, _3610), 10000.0f};
                         // Site 3 (console entry 0x38d0): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
                         _3611.TraceRayInline(_53, 2u, 255u, _8ident);
                     }
                     uint _3645;
-                    _3645 = 1176256512u;
+                    _3645 = facing_front0(ff3, 1176256512u);
                     uint _3646;
                     uint site3_count = 0u;
                     uint site3_cap = 0u;
                     for (;;)
                     {
                         bool _3648;
-                        if (_3640)
+                        if (walk3)
                         {
                             bool _3647 = _3611.Proceed();
                             _3648 = _3647;
@@ -3131,12 +3143,17 @@ void comp_main()
                     {
                         bool _3654;
                         float _3655;
-                        if (_3640)
+                        if (walk3)
                         {
                             uint _3651 = _3611.CommittedStatus();
                             float _3653 = _3611.CommittedRayT();
                             _3654 = _3651 == 1u;
                             _3655 = _3653;
+                        }
+                        else if (_3640)
+                        {
+                            _3654 = ff3.hit;
+                            _3655 = ff3.t;
                         }
                         else
                         {

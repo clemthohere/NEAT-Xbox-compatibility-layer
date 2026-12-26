@@ -8,10 +8,11 @@
 //! It is mapped, not read: 800 MB of which a place of the game needs a few dozen, and the driver takes the code from where it lies.
 //! A program's binding data is read when it is first asked for and kept.
 //!
-//! Of the forms two are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
+//! Of the forms three are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
-//! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose.
+//! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose. [`RAW`] is other code
+//! for a compute program written by hand, bound as its usual form too ([`super::raw_shadows`]).
 use std::cmp::Ordering;
 use std::fs::File;
 use std::ops::Deref;
@@ -38,6 +39,8 @@ const STAGES: [Stage; 5] = [Stage::Quad, Stage::Vertex, Stage::Pixel, Stage::Com
 const USUAL: u8 = 0;
 /// One half of a mesh and pixel pair joined with each other.
 const JOINED: u8 = 2;
+/// A shadow program for Ray Reconstruction.
+const RAW: u8 = 3;
 
 /// The file in memory, for as long as anything of it is in use.
 struct Map {
@@ -201,6 +204,11 @@ impl Pack {
         self.entry((key, stage, JOINED)).map(|e| self.code(e))
     }
 
+    /// The code of the raw version of compute program `hash`. What it reads stands with the usual form.
+    pub fn raw(&self, hash: u64) -> Option<Code> {
+        self.entry((hash, Stage::Compute, RAW)).map(|e| self.code(e))
+    }
+
     fn code(&self, entry: &Entry) -> Code {
         Code { map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code }
     }
@@ -251,7 +259,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if form == USUAL || form == JOINED {
+        if matches!(form, USUAL | JOINED | RAW) {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
@@ -318,6 +326,7 @@ pub(crate) mod tests {
                 (7, 2, 0, pixel, b"the pixel one".to_vec()),
                 (7, 2, 1, vec![1], b"another form".to_vec()),
                 (7, 2, 2, vec![], b"joined".to_vec()),
+                (7, 3, 3, vec![], b"raw".to_vec()),
                 (3, 4, 0, Data::of(MESH).written(), b"a mesh".to_vec()),
                 (4, 1, 0, Data::of(PIXEL).written(), b"says pixel".to_vec()),
                 (5, 1, 0, b"VSH5 and nonsense".to_vec(), b"x".to_vec()),
@@ -327,6 +336,8 @@ pub(crate) mod tests {
         assert_eq!((&found.code[..], found.bindings.word_count()), (&b"the pixel one"[..], 4));
         assert_eq!(pack.find(7, Stage::Quad).unwrap().bindings.word_count(), 8);
         assert_eq!(&pack.find(3, Stage::Mesh).unwrap().code[..], b"a mesh");
+        assert_eq!(&pack.raw(7).unwrap()[..], b"raw");
+        assert!(pack.raw(3).is_none());
         assert_eq!(&pack.joined(7, Stage::Pixel).unwrap()[..], b"joined");
         assert!(pack.joined(3, Stage::Mesh).is_none() && pack.find(3, Stage::Vertex).is_none());
         assert_eq!(pack.program(3, Stage::Vertex).err().unwrap(), "no finished vertex program 0000000000000003 in the pack");
