@@ -132,6 +132,8 @@ fn say(words: &[u32]) {
         water = ?[word(PATH + 460), word(PATH + 500)],
         air_near = ?air(2196),
         air_far = ?air(2208),
+        // (Of 1024 pixels, those with a sheet of the rays' scene before them: `beforeAll` of `trace.hlsl`.)
+        sheets = word(2216),
         materials_without_a_rule = ?unknown,
         "path tracing: what it found"
     );

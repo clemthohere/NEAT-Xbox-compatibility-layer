@@ -1408,7 +1408,16 @@ void notes()
     dump.Store4(2176u, world.Load4(OFF_CACHE));
     // What the air takes on a level way over 128 m and 1024 m.
     dump.Store4(2192u, uint4(world.Load(OFF_AIR), world.Load2(airAt(1u, 8u)), 0u));
-    dump.Store4(2208u, uint4(world.Load2(airAt(1u, 14u)), 0u, 0u));
+    // And before how many of 1024 pixels a sheet lies that is not real ("beforeAll").
+    uint2 full = world.Load2(16);
+    uint sheets = 0u, all_ = min(full.x * full.y, PIXELS), seed = world.Load(0);
+    [loop] for (uint s = 0; s < 1024u && all_ != 0u; s++)
+    {
+        seed = hash32(seed + 0x9e3779b9u);
+        Outer o;
+        if (unpackOuter(world.Load(OFF_SUN + (seed % all_) * 4u), o) && o.front) sheets++;
+    }
+    dump.Store4(2208u, uint4(world.Load2(airAt(1u, 14u)), sheets, 0u));
     // Told once: the next ones may be of another place.
     [loop] for (uint k = 0; k < 217u; k++) dump.Store4(4096u + k * 16u, world.Load4(OFF_PANES + k * 16u));
     [loop] for (uint m = 0; m < 8u; m++) { world.Store(OFF_PANES + m * 256u, 0u); world.Store(OFF_STRANGE + m * 32u, 0u); }
