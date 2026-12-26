@@ -57,6 +57,23 @@ pub(super) fn went(what: &'static str, which: usize, address: u64, value: u64) {
     }
 }
 
+/// A thread of the engine's sleeps until the word is so much, and has slept. (Its number stands for the context.)
+pub(super) fn sleeps(address: u64, value: u64) {
+    asleep("sleeps", address, value);
+}
+
+pub(super) fn wakes(address: u64, value: u64) {
+    asleep("wakes", address, value);
+}
+
+fn asleep(what: &'static str, address: u64, value: u64) {
+    if on() {
+        // SAFETY: a plain question.
+        let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        went(what, thread as usize, address, value);
+    }
+}
+
 fn keep(e: Event) {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     if all.len() == KEPT {

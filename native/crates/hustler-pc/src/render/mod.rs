@@ -76,6 +76,7 @@ mod micromaps_bake;
 mod mirror_leaves;
 pub(crate) mod ngx;
 mod objects;
+mod overlap;
 mod on256;
 mod pace;
 pub mod pictures;

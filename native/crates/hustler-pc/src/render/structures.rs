@@ -151,6 +151,7 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            self.traces();
             let r = self.shared();
             let list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
@@ -177,11 +178,19 @@ impl Recorder {
         }
     }
 
+    /// What the open list does reads or changes structures ([`super::recorder::Open::traces`]).
+    fn traces(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.traces = true;
+        }
+    }
+
     /// The structure an entry of a table names. One that was never built is one with nothing in it.
     ///
     /// # Safety
     /// As [`Recorder::begin`].
     pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
+        self.traces();
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
@@ -218,6 +227,7 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            self.traces();
             let r = self.shared();
             let mut batch = Batch::default();
             let since = Instant::now();
@@ -269,6 +279,7 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            self.traces();
             let (list, r) = (self.list(), self.shared());
             self.tracker.memory();
             self.tracker.emit(&list);
@@ -282,10 +293,11 @@ impl Recorder {
     }
 
     /// The card's address of bytes of the engine's (0: they are nowhere).
-    fn on_card(&self, address: u64, len: u64) -> u64 {
+    fn on_card(&mut self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
         self.reach("a ray structure's input", address, len);
+        self.reads_at(address, len);
         space.va(address)
     }
 

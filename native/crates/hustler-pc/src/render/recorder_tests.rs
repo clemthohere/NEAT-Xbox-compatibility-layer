@@ -60,7 +60,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -421,6 +421,62 @@ const COUNTS: &str = "
         o.InterlockedMax(4, n);
         o.InterlockedAdd(8, n);
     }";
+
+/// What a dispatch says it reads ([`overlap`]): a program names the views it takes by their numbers; one written by hand names none and may take any.
+#[test]
+fn a_program_that_names_no_views_is_said_to_read_them_all() {
+    let source = "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.Store(0, 5); }";
+    let Some(code) = compiled("cs_6_0", source) else { return };
+    let a = u32::from(TABLE_A);
+    let program = |hash: u64, entry: u32| {
+        let data = Data {
+            stage: COMPUTE,
+            words: vec![[0, a, TABLE, 0]],
+            roots: [vec![], vec![], vec![ROOT_UAV]],
+            slot_views: vec![[a, entry]],
+            ..Data::default()
+        };
+        (hash, 3, 0, data.written(), code.clone())
+    };
+    let object = |hash| Object { programs: vec![(5, hash)], parts: vec![] };
+    let Some(mut d) = Desk::new("touched", &[program(0x61, 1), program(0x62, EVERY_ENTRY)], &[object(0x61), object(0x62)]) else { return };
+    persistent(&d);
+    let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 28, 1, 0, 0, 0, 0u32];
+    let pictures = [40, 41].map(|slot| {
+        let object = api::plain(shape, 0);
+        let tex = d.r.textures.of(object, &shape).expect("a texture");
+        d.r.views.own(slot, object, &shape, None, false);
+        tex.id
+    });
+    // Bytes, and both pictures.
+    let table = d.layout(3, &[(4, 0), (6, 1), (8, 2)], &[], &[]);
+    [(4, 7), (6, 40), (8, 41)].iter().for_each(|&(slot, record)| d.bind(0, slot, d.record(record)));
+    d.set(Pipe::Compute.values().3, RESULTS);
+    for (object, hash, reads) in [(1usize, 0x61, &pictures[..1]), (2, 0x62, &pictures[..])] {
+        let p = d.m.take(0x130);
+        put(p + 0xe8, table);
+        put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(p + 0x112, [ROOT_UAV, 1]);
+        put(p + 0x120, object);
+        d.set(at::PROGRAM, p);
+        d.raise(engine::DISPATCH_MASK);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.open.as_mut().unwrap().touch = Some(Box::default());
+            d.rec.dispatch([1, 1, 1], None);
+        }
+        let touch = d.rec.open.as_mut().unwrap().touch.take().unwrap();
+        assert_eq!(touch.reads, reads.iter().map(|&t| (t, By::Word(hash))).collect::<Vec<_>>(), "{hash:x}");
+        let bytes = d.r.views.va(7);
+        assert!(touch.bytes_read.iter().any(|r| r[0] == bytes && r[2] == hash), "{hash:x}: {:x?}", touch.bytes_read);
+        let results = d.r.space.va(RESULTS);
+        assert!(touch.bytes_written.iter().any(|w| w[0] == results && w[2] == hash), "{hash:x}: {:x?}", touch.bytes_written);
+        assert!(!touch.ours && !touch.looks_up);
+        assert_eq!(d.results(1), [5]);
+    }
+    d.quiet();
+}
 
 /// More groups than a card takes in a row, whoever knows how many: all of them run, each once and with its own number. And what runs behind them
 /// finds everything as it should be.

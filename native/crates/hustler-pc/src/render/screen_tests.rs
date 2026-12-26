@@ -203,7 +203,7 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     }
     let s = &mut *lock(&screen.0);
     assert!(s.air.all.len() <= IN_THE_AIR && s.shown == 4 * IN_THE_AIR as u64 + 1, "{} lists, {:?}", s.air.all.len(), s.whys);
-    s.air.settle(&s.queue).unwrap();
+    s.settle().unwrap();
     assert!(Arc::strong_count(&two) <= before.1 + IN_THE_AIR);
     assert_eq!(Arc::strong_count(&one), before.0, "its list ran, and was used again");
     let said = gpu.complaints();

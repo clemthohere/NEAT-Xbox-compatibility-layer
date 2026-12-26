@@ -1026,6 +1026,11 @@ impl Textures {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
     }
 
+    /// The one with this number.
+    pub(super) fn numbered(&self, id: u32) -> Option<Arc<Tex>> {
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().find(|t| t.id == id).cloned()
+    }
+
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let now = [self.frame.load(Relaxed), c.rows.load(Relaxed), c.row_bytes.load(Relaxed), c.rows_left.load(Relaxed), c.left_bytes.load(Relaxed)];

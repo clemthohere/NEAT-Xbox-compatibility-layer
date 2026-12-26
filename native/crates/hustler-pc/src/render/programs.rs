@@ -86,6 +86,11 @@ pub(crate) struct Counts {
 }
 
 impl Program {
+    /// Its programs' hashes: the compute program's, the mesh or vertex program's, the pixel program's.
+    pub(super) fn hashes(&self) -> [Option<u64>; 3] {
+        [self.of.compute, self.of.mesh.or(self.of.vertex), self.of.pixel]
+    }
+
     /// Its compute program's hash, where it has one.
     pub(crate) fn compute(&self) -> Option<u64> {
         self.of.compute

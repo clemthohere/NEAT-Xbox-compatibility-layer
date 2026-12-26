@@ -176,17 +176,20 @@ pub(crate) enum Old {
     Waits = 1,
     Lists = 2,
     Depth = 4,
+    /// Ray Reconstruction runs on the engine's queue, and all behind it waits ([`super::overlap`]). The window keeps the queue it has.
+    End = 8,
 }
 
 static OLD: AtomicU8 = AtomicU8::new(0);
 
-/// The bits for `old=waits`, `lists`, `depth` or `all`.
+/// The bits for `old=waits`, `lists`, `depth`, `end` or `all`.
 pub(crate) fn old_by(what: &str) -> Option<u8> {
     Some(match what {
         "waits" => Old::Waits as u8,
         "lists" => Old::Lists as u8,
         "depth" => Old::Depth as u8,
-        "all" => Old::Waits as u8 | Old::Lists as u8 | Old::Depth as u8,
+        "end" => Old::End as u8,
+        "all" => Old::Waits as u8 | Old::Lists as u8 | Old::Depth as u8 | Old::End as u8,
         _ => return None,
     })
 }

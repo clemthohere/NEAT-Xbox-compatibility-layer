@@ -323,6 +323,14 @@ pub(crate) mod rva {
     pub(super) const QUERY_ENDS: usize = 0x55A_CD50;
     pub(super) const QUERY_ENDED: usize = 0x4F3_DB50;
     pub(super) const TIME_ENDED: usize = 0x1F7_7E50;
+    /// Where the engine is back from waiting until the card is done with the frame before the last (`+0x2474740` keeps where the last two end, and
+    /// counts the frames).
+    pub(in crate::render) const FRAMES_BEHIND: usize = 0x247_47AF;
+    /// Where the engine reads how many turns each of its first four frame heaps has (one, two, three, three), as it lays them out; and another
+    /// constant of its, with a third for the second one.
+    pub(super) const TURNS_READ: usize = 0xCC_81FD;
+    pub(super) const TURNS: usize = 0x616_1460;
+    pub(super) const MORE_TURNS: usize = 0x651_E170;
     /// The address of the word the graphics queue waits for at the beginning of a frame, and the count the processor writes into it.
     pub(in crate::render) const COUNTED: usize = 0x75E_75D0;
     pub(in crate::render) const COUNT: usize = 0x689_1A00;
@@ -341,6 +349,39 @@ pub(crate) unsafe fn more_frames(base: usize, more: u64) -> Result<(), String> {
             return Err(format!("{was:#x} is no size for the frames' data"));
         }
         wanted.write(was + more);
+    }
+    Ok(())
+}
+
+/// The bytes of the frame heap that has two turns.
+const TWO_TURNS: u64 = 18 << 20;
+
+/// `vmovaps xmm1, [rip + ...]` at [`rva::TURNS_READ`], for the constant at `from`.
+fn reads_turns(from: usize) -> [u8; 8] {
+    let [a, b, c, d] = (from.wrapping_sub(rva::TURNS_READ + 8) as u32).to_le_bytes();
+    [0xC5, 0xF8, 0x28, 0x0D, a, b, c, d]
+}
+
+/// Has the engine give the frame heap with two turns a third, as the others have that the card reads for longer: who begins a frame need not wait for the
+/// end of the one before the last then ([`super::overlap::End::is_apart`]).
+///
+/// # Safety
+/// As [`more_frames`], and nobody runs the engine's code that lays the heaps out.
+pub(crate) unsafe fn three_turns(base: usize) -> Result<(), String> {
+    let wanted = (base + rva::FRAMES_WANTED + 8) as *mut u64;
+    // SAFETY: the caller's: the setting for what the processor reads too, beside that of [`more_frames`]; a constant of the engine's; and one whole
+    // instruction, for another of the same length.
+    unsafe {
+        let was = wanted.read();
+        if was < 3 * TWO_TURNS || was >> 30 != 0 || was % 1024 != 0 {
+            return Err(format!("{was:#x} is no size for the frame heaps"));
+        }
+        let turns = ((base + rva::MORE_TURNS) as *const [u32; 4]).read();
+        if turns != [1, 3, 3, 3] {
+            return Err(format!("{turns:?} are no turns for the frame heaps"));
+        }
+        larp_loader::patch(base + rva::TURNS_READ, &reads_turns(rva::TURNS), &reads_turns(rva::MORE_TURNS)).map_err(|e| format!("the turns of the frame heaps: {e}"))?;
+        wanted.write(was + TWO_TURNS);
     }
     Ok(())
 }
