@@ -11,9 +11,11 @@
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 //!
-//! `LARP_PC_JOB_WORKERS=<first>x<second>` gives the two pools other numbers of workers than the engine's 8 and 5, up to [`WORKERS_MOST`] each.
+//! `LARP_PC_JOB_WORKERS=<first>x<second>` gives the two pools other numbers of workers than the engine's 8 and 5, up to [`WORKERS_MOST`] each. More
+//! than the engine's own are awake only once the world is drawn ([`hold`]): while the game loads, a worker has a file of data open, or one from within
+//! another, and the engine has room for sixteen of these in all (at +0x78F6A10, 64 KiB each). With the seventeenth it stops itself.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -317,6 +319,10 @@ pub(crate) fn frame(took: Duration) {
     if let Some(state) = STATE.get() {
         state.frame(took);
     }
+    // (Where ways take turns, they say how many.)
+    if HOLDS.load(Relaxed) && HOLDS.swap(false, Relaxed) && super::turns::most_workers().is_none() {
+        have_workers(MADE.each_ref().map(|made| made.load(Relaxed)));
+    }
 }
 
 /// What the workers did, for the log.
@@ -337,6 +343,16 @@ pub(super) fn have_workers(counts: [u32; 2]) {
     }
 }
 
+/// While the game loads, no more workers of a pool are woken than the engine made it for.
+fn hold(pool: &Pool, usual: u32) {
+    if pool.count.load(Relaxed) > usual {
+        pool.count.store(usual, Relaxed);
+    }
+}
+
+/// There are more workers than the engine would have made, and the world is not drawn yet.
+static HOLDS: AtomicBool = AtomicBool::new(false);
+
 /// How many each was made with.
 static MADE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
@@ -345,6 +361,12 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
     super::turns::along();
     // SAFETY: the function this stands in for, and the pool it was called with.
     let (take, pool) = unsafe { (std::mem::transmute::<usize, Take>(TAKE.load(Relaxed)), &*pool) };
+    if HOLDS.load(Relaxed)
+        && let Some(state) = STATE.get()
+        && let Some(&usual) = WORKERS_USUAL.get((&raw const *pool as usize).wrapping_sub(state.base + POOLS) / size_of::<Pool>())
+    {
+        hold(pool, usual);
+    }
     // SAFETY: as above.
     let job = unsafe { take(pool) };
     match STATE.get() {
@@ -459,6 +481,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         tracing::info!("the engine: its two pools have {made:?} workers");
     }
     MADE.iter().zip(made).for_each(|(at, count)| at.store(count, Relaxed));
+    HOLDS.store(made.iter().zip(WORKERS_USUAL).any(|(&made, usual)| made > usual), Relaxed);
     let _ = STATE.set(State::new(base, looks));
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
         engines.store(base + call.to, Release);
@@ -518,6 +541,15 @@ mod tests {
         all[0].second = &raw const all[1];
         all[1].second = first;
         all
+    }
+
+    #[test]
+    fn while_the_game_loads_no_more_are_woken_than_the_engine_has() {
+        for (made, held) in [([8, 8], [8, 5]), ([4, 6], [4, 5]), ([8, 5], [8, 5])] {
+            let pools = pools(made);
+            pools.iter().zip(WORKERS_USUAL).for_each(|(pool, usual)| hold(pool, usual));
+            assert_eq!(pools.each_ref().map(|pool| pool.count.load(Relaxed)), held);
+        }
     }
 
     /// As the engine's, but a job is the number of its queue and how many there were before it.

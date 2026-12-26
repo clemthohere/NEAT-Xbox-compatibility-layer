@@ -237,6 +237,7 @@ impl Reads<'_> {
             samplers: Vec::new(),
             halves: Vec::new(),
             slot_entries: self.numbers.to_vec(),
+            named: false,
         }
     }
 }

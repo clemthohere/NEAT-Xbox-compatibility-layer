@@ -2589,6 +2589,17 @@ pub(super) fn take_live_quads() -> [u32; 2] {
     LIVE_QUADS.take()
 }
 
+thread_local! {
+    /// [`take_heap_numbers`].
+    static HEAP_NUMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a lowering on this thread since the last call reads a view at a number of the
+/// view heap that comes from no table (root type `ResourceHeap`).
+pub(super) fn take_heap_numbers() -> bool {
+    HEAP_NUMBERS.take()
+}
+
 fn need(block: usize) {
     NEEDS.with_borrow_mut(|n| {
         if !n.contains(&block) {
@@ -14960,6 +14971,9 @@ impl<'a> Lower<'a> {
         if dynamic.is_none() && byte % step != 0 {
             return Err("native binding: a heap root read that is not at a whole descriptor");
         }
+        if !sampler {
+            HEAP_NUMBERS.set(true);
+        }
         let c = self.cur;
         self.native_word(RootType::Other(super::USER_NATIVE_HEAP_ROOT), 0, u32::from(sampler));
         let slot = match dynamic {
@@ -15191,14 +15205,17 @@ impl<'a> Lower<'a> {
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
                 self.host_table_dword(super::shader::SLOT_TABLES, byte)
             }
-            RootType::ResourceHeap => match super::shader::view_title_limit() {
-                0 => index,
-                limit => {
-                    // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
-                    let end = self.s.m.i32(limit);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+            RootType::ResourceHeap => {
+                HEAP_NUMBERS.set(true);
+                match super::shader::view_title_limit() {
+                    0 => index,
+                    limit => {
+                        // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
+                        let end = self.s.m.i32(limit);
+                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                    }
                 }
-            },
+            }
             _ => index,
         }
     }
@@ -23898,6 +23915,31 @@ mod s_buffer_load_tests {
         // Without raw primaries the size stays the raw view's bytes (no element count).
         let plain = with_test_rawbuf(false, || emit_native(&n, false)).unwrap();
         assert_ne!(heap.dxil, plain.dxil);
+    }
+
+    /// The pack says which programs read only what is bound for them ([`crate::emit::reads_views_by_number`]).
+    #[test]
+    fn a_view_read_at_a_number_of_the_heap_is_noted_and_one_of_a_table_is_not() {
+        use super::int_image_load_tests::emit_native;
+        use crate::emit::reads_views_by_number;
+        let listed = |n: &crate::native::NativeProgram| {
+            let p = ir::build(&n.code, n.wave64, n.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, n).unwrap();
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: vec![], raw: &[] };
+            crate::emit::emit(&c, n, &p, &st, &io, &res).unwrap();
+        };
+        reads_views_by_number();
+        for heap in [false, true] {
+            let n = size_program(heap);
+            emit_native(&n, false).unwrap();
+            assert_eq!(reads_views_by_number(), heap, "the native form");
+            let n = if heap { heap_root_image_program(RootType::ResourceHeap) } else { n };
+            listed(&n);
+            assert_eq!(reads_views_by_number(), heap, "the listed form");
+        }
+        assert!(!reads_views_by_number(), "taken once");
     }
 
     // 12-20 (nulls). The image fixture's table read at load `load` is a waterfall

@@ -1622,6 +1622,13 @@ pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
 }
 
+/// Whether an emission on this thread since the last call reads a view at a number of the view
+/// heap that comes from none of the program's tables (root type `ResourceHeap`: a number in
+/// memory, as a material's): what such a program reads cannot be told from what is bound for it.
+pub fn reads_views_by_number() -> bool {
+    lower::take_heap_numbers()
+}
+
 /// The reads of another lane's value the last emission on this thread found the same as a
 /// dominating one's and left out (`LARP_DEDUP_QUAD_LANES`).
 pub fn lane_reads_deduped() -> u32 {

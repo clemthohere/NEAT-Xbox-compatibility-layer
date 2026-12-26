@@ -614,6 +614,12 @@ Which entries those are is read out of the compiled program (`table_reads.py` be
 an entry counts as "a number only" when nothing asks for its top bit. All 64 programs of the game that trace rays are written by hand or converted and in the pack since render-4.pack, with them
 the six that do not convert at all (their data comes from their `.interface` files), so no program of the game is missing.
 
+**What a program can touch** is known from what is bound for it when it reads only entries of its tables and root views. Some programs also take
+views at numbers they find in memory (a material's textures, by the game's root parameter that is the whole heap): of these nothing can be said.
+The translator notes such a read (`emit::reads_views_by_number`) and the pack says of all others that they name what they read (bit 2 of the flags
+of the binding data; `Bindings::named`, and `Plan::named` where it holds for every stage). Of a program written by hand, and in a pack made
+before there was the bit, it is not known and stands as "no". A game library older than the bit refuses such a pack: the two go together.
+
 What to look at when rays go wrong: `LARP_PC_RENDER_LOOK=rays` with a `shot` keeps all structures of the frame, each one's life (`-past.txt`), the lists of
 instances and which way the triangles face.
 
