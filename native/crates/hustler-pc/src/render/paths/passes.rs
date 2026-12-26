@@ -57,6 +57,7 @@ programs! {
     // The rays, one bounce of all of them after the other.
     Tally "tally" None,
     TallyMore "tallyMore" None,
+    Starts "starts" None,
     Aim "aim" None,
     Shoot "shoot" None,
     Shade "shade" None,
@@ -73,6 +74,7 @@ programs! {
     Skin "skin" None,
     Fog "fog" None,
     Notes "notes" None,
+    SunStarts "sunStarts" None,
     SunTrace "sunTrace" None,
     SunCompose "sunCompose" None,
     GlassFind "glassFind" None,
@@ -402,9 +404,10 @@ impl<'a> Run<'a> {
             }
             self.go(Program::Settings, [1; 3]);
             self.go(Program::Ready, [1; 3]);
-            // None of these three needs another: from where light comes, the lamps near each place, the cells whose turn it is.
+            // None of these four needs another: from where light comes, the lamps near each place, the cells whose turn it is, where the
+            // picture's rays start.
             let (hinted, cells) = (words[14] & HINTED != 0, words[14] & CACHE != 0);
-            (self.mark)("paths: hints, lamps, cells");
+            (self.mark)("paths: hints, lamps, cells, starts");
             if hinted {
                 self.beside(Program::Hints, [256, (HINTS / 256) as u32, 1]);
             }
@@ -414,7 +417,7 @@ impl<'a> Run<'a> {
             if cells {
                 self.beside(Program::CellsFind, [(CELLS / 64) as u32, 1, 1]);
             }
-            done(self.list);
+            self.picture(Program::Starts);
             // The cells' rays and the picture's have places of their own in one row.
             (self.mark)("paths: aim");
             if cells {
@@ -471,6 +474,8 @@ impl<'a> Run<'a> {
     pub(crate) unsafe fn sun(self) {
         // SAFETY: the caller's.
         unsafe {
+            (self.mark)("paths: sun starts");
+            self.picture(Program::SunStarts);
             (self.mark)("paths: sun trace");
             self.picture(Program::SunTrace);
             (self.mark)("paths: sun compose");

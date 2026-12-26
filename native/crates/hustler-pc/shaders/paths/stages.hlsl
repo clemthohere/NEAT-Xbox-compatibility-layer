@@ -2,6 +2,7 @@
 // "paths" in small programs that follow each other. A graphics card keeps the
 // more rays going at once the less each has to remember: one long program that
 // aims, traces, colours and goes on took three times as long for the same rays.
+//  - starts: how far before each pixel's surface its rays start;
 //  - aim: which ways every pixel looks, all of them in one row (OFF_RAYS);
 //  - shoot: what each of them meets, nothing else;
 //  - shade: its colour and glow, the light the cache has there; of the materials
@@ -267,7 +268,26 @@ uint waysOf(Pixel s, uint2 at)
     return clamp(uint(float(n) * 0.92 * float(rayShare()) / float(all_) + turn), 1u, n);
 }
 #define NO_ROOM 0xff000000u // in place of where a pixel's rays are and how many
+// (The sun's pass came before the frame was counted.)
 bool beamsAsked() { return world.Load(OFF_SLOT + 1040u) + 1u == gTick && world.Load(896) == 1u && all(world.Load2(900) == gFull); }
+// How far before each surface its rays start, where the sun's pass did not ask for it
+// just now: on its own, so that no program after it has to be one that traces too.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void starts(uint3 id : SV_DispatchThreadID)
+{
+    header();
+    if (any(id.xy >= gFull) || gFull.x * gFull.y > PIXELS) return;
+    uint index = id.y * gFull.x + id.x, kept = world.Load(OFF_SUN + index * 4u);
+    Outer o;
+    if (unpackOuter(kept, o) && beamsAsked()) return;
+    uint2 g = world.Load2(OFF_FG + index * 16u);
+    float z = asfloat(g.x);
+    if (!(z > 0.0 && z < farFade)) return;
+    float3 p = viewRay(id.xy) * z;
+    o = outside(p, plane(int2(id.xy), p, z, unpackNormal(g.y)), -normalize(p), z);
+    world.Store(OFF_SUN + index * 4u, (kept & 65535u) | packOuter(o));
+}
 groupshared uint gsWant, gsFrom, gsAsked;
 groupshared uint gsHintPick[2], gsHint[2];
 groupshared float3 gsHintAt[2], gsHintNormal[2];
@@ -319,8 +339,7 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
     uint2 dones[4] = { done, done, done, done };
     if (known)
     {
-        // The sun's pass came before the frame was counted.
-        Place o = place(id.xy, index, g, z, beamsAsked());
+        Place o = place(id.xy, index, g, z);
         Pixel s = o.s, c = o.c;
         float2 facetAt = 0;
         axes(gCam);
@@ -666,7 +685,7 @@ void settle(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 gro
     uint4 g = world.Load4(OFF_FG + index * 16u);
     float z = asfloat(g.x);
     if (!(z > 0.0 && z < farFade)) { if (KEEP_PATHS) world.Store(pathAt(index, side) + 12u, 0u); return; }
-    Place o = place(id.xy, index, g, z, true);
+    Place o = place(id.xy, index, g, z);
     Pixel s = o.s, c = o.c;
     float top = clampMax * gLevel / max(gCam.exposure, 1e-20), away = 0.0, coatAway = 0.0;
     float3 light = 0, gleam = 0, other = 0;
@@ -1106,7 +1125,7 @@ void choose(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 gro
     }
     GroupMemoryBarrierWithGroupSync();
     if (!known) return;
-    Place o = place(id.xy, index, g, z, true);
+    Place o = place(id.xy, index, g, z);
     gSeed = hash32(index + 0x7a3d5e91u) ^ hash32(gTick >> 10u);
     gDimension = 0u;
     uint at = choiceAt(index), n = slots(), what = 0u;
@@ -1491,7 +1510,7 @@ void mix(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
     float shade_ = 1.0, wide = 1.0, top = clampMax * gLevel / max(gCam.exposure, 1e-20);
     if (known)
     {
-        o = place(id.xy, index, g, z, true);
+        o = place(id.xy, index, g, z);
         Pixel s = o.s;
         gSeed = hash32(index + 0x35b1c0e7u) ^ hash32(gTick >> 10u);
         gDimension = 0u;
