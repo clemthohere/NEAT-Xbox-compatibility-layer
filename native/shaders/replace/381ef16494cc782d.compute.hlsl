@@ -10872,8 +10872,8 @@ void comp_main()
                         }
                         uint _37174 = min((((_172 + 480u) >> 5u) << 2u), 2147483584u);
                         float _37178 = mad(asfloat(_37169), float(_432), float(_430));
-                        float _37179 = 3.0f * _37178;
-                        uint _37183 = uint((_37178 == 0.0f) ? 0.0f : _37179);
+                        // Counted whole: a float holds every whole number up to 2^24 only (`by_hash::WHOLE_PLACES`).
+                        uint _37183 = 3u * uint(_37178);
                         bool _37184 = 0u == _37090;
                         uint _37315;
                         uint _37316;

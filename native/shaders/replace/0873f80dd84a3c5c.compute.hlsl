@@ -231,7 +231,6 @@ void comp_main()
             float _583 = 1.0f - abs(_548);
             uint _585 = 76u + _517;
             uint _594 = 80u + _517;
-            float _602 = 3.0f * _552;
             uint _606 = 16u + _517;
             uint _614 = 20u + _517;
             uint _623 = 24u + _517;
@@ -258,7 +257,8 @@ void comp_main()
             float4 _758 = asfloat(uint4(heap_ByteAddressBuffer(_677).Load<uint>(_745 * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 1u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 2u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 3u) * 4 + 0)));
             float _763 = (-0.0f) - _658;
             float _771 = clamp(((asuint(_763) & 2147483647u) == 0u) ? _763 : max(_763, _763), 0.0f, 1.0f);
-            uint _772 = min(uint((_552 == 0.0f) ? 0.0f : _602), 134217727u);
+            // Counted whole: a float holds every whole number up to 2^24 only (`by_hash::WHOLE_PLACES`).
+            uint _772 = min(3u * uint(_552), 134217727u);
             float4 _773 = heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_464 >> 2u) * 4 + 0))), 999999u))[_772].xxxx;
             uint _775 = asuint(_773.x);
             float _778 = (-0.0f) - _771;

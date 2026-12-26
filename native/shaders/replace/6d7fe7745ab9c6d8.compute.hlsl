@@ -10948,8 +10948,8 @@ void comp_main()
                             h_rwtex2d_171_576[uint2(_244, _245)] = float4(asfloat(_24994), h_rwtex2d_171_576[uint2(_244, _245)].yzw);
                             uint _29035 = asuint(cbv_row(cb_204_4128, cbo_204_4128, min(_191, 2u))).x;
                             float _29043 = mad(asfloat(_29035), float(_245), float(_244));
-                            float _29044 = 3.0f * _29043;
-                            uint _29048 = uint((_29043 == 0.0f) ? 0.0f : _29044);
+                            // Counted whole: a float holds every whole number up to 2^24 only (`by_hash::WHOLE_PLACES`).
+                            uint _29048 = 3u * uint(_29043);
                             bool _29049 = 0u == _28980;
                             uint _29182;
                             uint _29183;

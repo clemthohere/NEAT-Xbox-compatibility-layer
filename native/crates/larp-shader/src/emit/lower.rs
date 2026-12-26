@@ -15985,7 +15985,19 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                // The place of a pixel's record: counted whole ([`super::by_hash::WHOLE_PLACES`]).
+                let i32t = self.s.t.i32;
+                let place = (name == "v_cvt_u32_f32" && super::by_hash::whole_places())
+                    .then(|| self.s.m.float_place(a))
+                    .flatten();
+                let r = match place {
+                    Some((k, sum)) => {
+                        let at = self.s.m.cast(c, op, sum, i32t);
+                        let k = self.s.m.i32(k);
+                        self.s.m.bin(c, Bin::Mul, at, k)
+                    }
+                    None => self.s.m.cast(c, op, a, i32t),
+                };
                 int(self, r)
             }
             "v_permlane16_b32" | "v_permlanex16_b32" => {
