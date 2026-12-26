@@ -32,9 +32,10 @@ fn memory_goes_to_who_gives_it_back() {
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
     assert_eq!(r.at(stretch + 8192), None);
     assert!(r.piece(stretch + 8192, 512));
-    assert!(!r.given_back(stretch, ""), "its first piece");
-    assert!(r.given_back(stretch, ""), "all of it");
+    assert!(!r.stretch_back(stretch) && !r.given_back(stretch, ""), "its first piece");
+    assert!(r.stretch_back(stretch), "all of it");
     assert_eq!(r.at(stretch + 8192), None);
+    assert!(!r.stretch_back(stretch), "once");
 
     for at in [b, a] {
         r.given_back(at, "");
@@ -44,6 +45,55 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.structures.bytes().0, quiet + 1024, "{}", r.line());
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// An allocator of the engine's class with these pieces, where each begins and its bytes, in a megabyte from `from` on.
+#[repr(C)]
+struct Allocator {
+    table: *const [usize; 0x20],
+    from: u64,
+    pieces: Mutex<Vec<(u64, u64)>>,
+}
+
+extern "system" fn size_of_piece(a: &Allocator, at: u64) -> u64 {
+    a.pieces.lock().unwrap().iter().find(|p| p.0 == at).map_or(0, |p| p.1)
+}
+extern "system" fn owns(a: &Allocator, at: u64) -> u8 {
+    u8::from(at.wrapping_sub(a.from) < 1 << 20)
+}
+
+#[test]
+fn the_engines_own_books_tell_a_piece_from_its_whole_stretch() {
+    let Some((_gpu, r)) = rays() else { return };
+    let mut table = [0usize; 0x20];
+    table[0x48 / 8] = size_of_piece as extern "system" fn(&Allocator, u64) -> u64 as usize;
+    table[0xC0 / 8] = owns as extern "system" fn(&Allocator, u64) -> u8 as usize;
+    let stretch = r.take_stretch(1 << 20).unwrap();
+    let a = Allocator { table: &table, from: stretch, pieces: Mutex::new(vec![(stretch, 4096), (stretch + 8192, 256), (stretch + 12288, 512)]) };
+    let variable = &raw const a as usize;
+    // SAFETY: a variable and an object that live as long as the test asks.
+    unsafe { r.engine_deals_by(&raw const variable as usize) };
+    assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256));
+
+    // Its first piece, twice, before the engine's books hear of it: the others stay.
+    assert!(!r.stretch_back(stretch) && !r.given_back(stretch, "its file is gone"));
+    assert!(!r.stretch_back(stretch) && !r.given_back(stretch, "given back"));
+    a.pieces.lock().unwrap().remove(0);
+    // And once more when they have: something of the stretch is used, so it is not all of it.
+    assert!(!r.stretch_back(stretch) && !r.given_back(stretch, "given back"));
+    assert_eq!(r.at(stretch + 8192), Some((256, None)));
+    assert!(r.whereabouts(stretch).ends_with("ended 0 frames ago: given back"), "{}", r.whereabouts(stretch));
+
+    // One nobody told us of is found where the books have it, and nowhere else.
+    assert_eq!((r.at(stretch + 12288), r.found(stretch + 12288)), (None, Some((512, None))));
+    assert_eq!(r.at(stretch + 12288), Some((512, None)));
+    assert_eq!([stretch, stretch + 512, 0x7000, 0].map(|at| r.found(at)), [None; 4]);
+
+    // Nothing is dealt out any more: now it is the stretch, though we were not told of every end.
+    a.pieces.lock().unwrap().clear();
+    assert!(r.stretch_back(stretch));
+    assert_eq!((r.at(stretch + 8192), r.at(stretch + 12288)), (None, None));
+    assert!(r.whereabouts(stretch + 8192).contains("its stretch was given back"));
 }
 
 /// The API's description of a geometry of triangles with the engine's formats in it.

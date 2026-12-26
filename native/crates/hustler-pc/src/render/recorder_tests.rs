@@ -407,6 +407,62 @@ fn a_dispatch_reads_everything_the_engine_bound() {
     }
 }
 
+/// Counts its groups, takes the greatest of their numbers, and adds those up.
+const COUNTS: &str = "
+    cbuffer W : register(b0) { uint4 w[1]; };
+    RWByteAddressBuffer o : register(u4, space1);
+    [numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) {
+        uint n = g.x + w[0].y;
+        o.InterlockedAdd(0, w[0].x);
+        o.InterlockedMax(4, n);
+        o.InterlockedAdd(8, n);
+    }";
+
+/// More groups than a card takes in a row, whoever knows how many: all of them run, each once and with its own number. And what runs behind them
+/// finds everything as it should be.
+#[test]
+fn a_dispatch_of_too_many_groups_runs_in_parts() {
+    /// The source of the word that says which group is the first.
+    const FIRST: u32 = 6 + 0x104;
+    /// A program whose numbers the card writes and that may be too large.
+    const HASH: u64 = 0x2dc3_64df_5d32_78b8;
+    let Some(code) = compiled("cs_6_6", COUNTS) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0], [1, 0, FIRST, 0]],
+        roots: [vec![], vec![], vec![ROOT_UAV]],
+        ..Data::default()
+    };
+    let object = Object { programs: vec![(5, HASH)], parts: vec![] };
+    let Some(mut d) = Desk::new("parts", &[(HASH, 3, 0, data.written(), code)], &[object]) else { return };
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0xffu8; 4]);
+    put(program + 0x10e, [CONSTANTS, 1]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    let (_, constants, _, unordered) = Pipe::Compute.values();
+    let counts = [5, 2 * parts::MOST + 7, 1, parts::MOST, 4 * parts::MOST, 9];
+    d.write(RESULTS, &[0; 4 * 2 * 6]);
+    // (Not on 16 bytes.)
+    let numbers = |i: usize| HIGH + 0x904 + 12 * i as u64;
+    counts.iter().enumerate().for_each(|(i, &n)| d.write(numbers(i), &[n, 1, 1]));
+    let mut want = Vec::new();
+    for of_card in [false, true] {
+        for (i, &n) in counts.iter().enumerate() {
+            let to = i + if of_card { counts.len() } else { 0 };
+            d.set(constants, 3 + to as u32);
+            d.set(unordered, RESULTS + 16 * to as u64);
+            d.raise(engine::DISPATCH_MASK);
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { if of_card { d.rec.dispatch([0; 3], Some(numbers(i))) } else { d.rec.dispatch([n, 1, 1], None) } };
+            want.extend([n.wrapping_mul(3 + to as u32), n - 1, (u64::from(n) * u64::from(n - 1) / 2) as u32, 0]);
+        }
+    }
+    assert_eq!(d.results(want.len()), want);
+    d.quiet();
+}
+
 fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let data = Data {
         stage: COMPUTE,

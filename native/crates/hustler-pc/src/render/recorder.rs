@@ -33,6 +33,7 @@ use super::kept::Kept;
 use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
+use super::parts::{self, Parts};
 use super::paths;
 use super::hdr;
 use super::listing;
@@ -194,6 +195,8 @@ pub(crate) struct Renderer {
     queries: Queries,
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
+    /// What writes the numbers of dispatches in parts (none: the card did not take it, and they go as they are).
+    parts: Option<Parts>,
     nothing: Mapped,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
@@ -311,6 +314,7 @@ impl Renderer {
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
             ],
+            parts: Parts::new(device).inspect_err(|why| tracing::warn!(why, "PC renderer: large dispatches do not go in parts")).ok(),
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
@@ -364,11 +368,16 @@ impl Renderer {
 
     /// The same, and says the first few whole.
     pub(crate) fn why_of(&self, why: &str, what: impl FnOnce() -> String) {
-        let first = self.whys.lock().unwrap_or_else(|e| e.into_inner()).get(why).is_none_or(|n| *n < 6);
+        self.example(why, 6, what);
+        self.why(why);
+    }
+
+    /// Says something whole that is about to be counted, unless it was `most` times before.
+    pub(crate) fn example(&self, why: &str, most: u64, what: impl FnOnce() -> String) {
+        let first = self.whys.lock().unwrap_or_else(|e| e.into_inner()).get(why).is_none_or(|n| *n < most);
         if first {
             tracing::info!(what = what(), why, "PC renderer: for example");
         }
-        self.why(why);
     }
 
     /// The bytes at a title address as the card has them now, for people: 16 a line, as words and as numbers.
@@ -627,6 +636,8 @@ pub(crate) struct Recorder {
     /// More of them, for the shadows of the sun and for mirrors, whose programs want nothing of the engine's in their place
     /// ([`super::raw_shadows::word`], [`super::mirror_leaves::words`]).
     sun: [(u32, u32); 2],
+    /// The first group of the part of a dispatch that is about to run ([`parts`]).
+    first_group: u32,
     /// How the shadows go that the list in progress makes.
     chains: super::raw_shadows::Chains,
     /// What of the path traced light is in this segment, and the address of its buffer ([`paths`]).
@@ -743,6 +754,7 @@ impl Recorder {
             object: 0,
             word: None,
             sun: [super::raw_shadows::NO_WORD; 2],
+            first_group: 0,
             chains: Default::default(),
             done: Default::default(),
             world: 0,
@@ -1199,16 +1211,17 @@ impl Recorder {
             if let Some(of) = shadow {
                 self.sun = super::raw_shadows::word(hash, of, raw, super::frames::now());
             }
-            let mirror = super::mirror_leaves::words(hash);
-            if let Some(words) = mirror {
+            if let Some(words) = super::mirror_leaves::words(hash) {
                 self.sun = words;
             }
-            let there = self.arguments(&list, pipe, made, 0);
-            self.word = None;
-            if shadow.is_some() || mirror.is_some() {
-                self.sun = [super::raw_shadows::NO_WORD; 2];
-            }
-            if !there {
+            // (Its numbers, before anything of its own is set.)
+            let skipped = role.is_some_and(paths::Role::skipped);
+            let in_parts = match indirect {
+                Some(address) if !skipped && parts::can_be_over(hash) && parts::knows_of_parts(&made.plan) => self.numbers_in_parts(&list, address),
+                _ => None,
+            };
+            if !self.arguments(&list, pipe, made, 0) {
+                self.words_were_for_one();
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
@@ -1227,28 +1240,26 @@ impl Recorder {
                 window_cull_barrier(&list, true);
             }
             let began = slow::begins();
-            let skipped = role.is_some_and(paths::Role::skipped);
-            match indirect {
-                _ if skipped => {}
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
-                Some(address) => {
-                    if !self.indirect(&list, 2, address) {
-                        if window_cull {
-                            window_cull_barrier(&list, false);
-                        }
-                        return;
-                    }
-                }
-            }
+            let ran = match (indirect, in_parts) {
+                _ if skipped => true,
+                (None, _) => self.groups(&list, pipe, made, groups),
+                (Some(_), Some(numbers)) => self.parts_of_the_cards(&list, pipe, made, numbers),
+                (Some(address), None) => self.indirect(&list, 2, address),
+            };
+            self.words_were_for_one();
             if window_cull {
                 window_cull_barrier(&list, false);
+            }
+            if !ran {
+                return;
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
             if let Some(role) = role {
                 self.behind(&list, pipe, role);
             }
             if listing::on() {
-                let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
+                let how = if in_parts.is_some() { " in parts" } else { "" };
+                let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}{how}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
             }
             if listing::watches() {
@@ -1280,6 +1291,66 @@ impl Recorder {
                 format!("draws {names} to [{}]", to.join(" "))
             });
         }
+    }
+
+    /// The words that were the last dispatch's alone say nothing of what comes.
+    fn words_were_for_one(&mut self) {
+        (self.word, self.sun, self.first_group) = (None, [super::raw_shadows::NO_WORD; 2], 0);
+    }
+
+    /// Dispatches so many groups with what is set: in parts, if they are more in a row than a card takes and the program knows of parts.
+    unsafe fn groups(&mut self, list: &List, pipe: Pipe, made: &Made, [x, y, z]: [u32; 3]) -> bool {
+        // SAFETY: the caller's.
+        unsafe {
+            if x <= parts::MOST || !parts::knows_of_parts(&made.plan) {
+                list.Dispatch(x, y, z);
+                return true;
+            }
+            for (first, count) in parts::parts_of(x) {
+                self.first_group = first;
+                if first != 0 && !self.arguments(list, pipe, made, 0) {
+                    break;
+                }
+                list.Dispatch(count, y, z);
+            }
+        }
+        true
+    }
+
+    /// The numbers of groups the card has written at a title address, as parts: the buffer they are in, and where. `None`: the dispatch goes as it
+    /// is. (The list has another program and root signature then: before the arguments of the dispatch.)
+    unsafe fn numbers_in_parts(&mut self, list: &List, address: u64) -> Option<(&'static ID3D12Resource, u64)> {
+        let r = self.shared();
+        let parts = r.parts.as_ref()?;
+        let address = r.space.title_address(address);
+        self.reach("arguments of the card's", address, parts::RECORD);
+        let asked = r.space.va(address);
+        if asked == 0 {
+            return None;
+        }
+        // (Who wrote them is waited for as for what the dispatch itself reads.)
+        self.tracker.emit_for(list, true);
+        self.state = 0;
+        self.sets[1] = Set::default();
+        // SAFETY: the caller's.
+        Some(unsafe { parts.write(list, asked) })
+    }
+
+    /// Dispatches the parts whose numbers are there. The first one's arguments are set.
+    unsafe fn parts_of_the_cards(&mut self, list: &List, pipe: Pipe, made: &Made, (buffer, at): (&ID3D12Resource, u64)) -> bool {
+        let r = self.shared();
+        for n in 0..parts::PARTS {
+            self.first_group = n * parts::MOST;
+            // SAFETY: the caller's; a buffer that lives as long as the renderer, a signature of ours.
+            unsafe {
+                if n != 0 && !self.arguments(list, pipe, made, 0) {
+                    break;
+                }
+                list.ExecuteIndirect(&r.signatures[2], 1, buffer, at + parts::RECORD * u64::from(n));
+            }
+        }
+        self.tally.indirect += 1;
+        true
     }
 
     unsafe fn indirect(&mut self, list: &List, kind: usize, address: u64) -> bool {
@@ -2195,7 +2266,8 @@ impl Recorder {
                             0
                         }
                     },
-                    Source::Zero | Source::FirstGroupX => 0,
+                    Source::Zero => 0,
+                    Source::FirstGroupX => self.first_group,
                     Source::Address { slot, entry, high } => {
                         let at = roots.table_at(slot).and_then(|i| self.structure_named(n, i, entry)).unwrap_or(0);
                         if high { (at >> 32) as u32 } else { at as u32 }

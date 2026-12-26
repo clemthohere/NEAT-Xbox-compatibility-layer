@@ -170,6 +170,8 @@ const QUERY_END: usize = 0x248_2AE0;
 const FRAME_END: usize = 0x248_46D0;
 const STRUCTURE_MEMORY: usize = 0x7_5440;
 const STRUCTURE_MEMORY_BACK: usize = 0xBF_AFB0;
+/// Nothing stands there: the engine has no allocator of a stretch.
+const ALLOCATOR: usize = 0x842_0808;
 const STRETCH: usize = 0x5B1_A6E0;
 const OF_FILE: usize = 0x29_1A00;
 const GONE: usize = 0xBF_AEA0;
@@ -271,7 +273,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, on256::places().into_iter().map(|(place, was)| (place, was, false)).collect()].concat();
-    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL]);
+    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, ALLOCATOR]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
     let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());

@@ -361,6 +361,15 @@ at each draw cost a third of the frame.
 Corner cases that are the console's: rectangles are three corners (`Rectangles`), fans and quads use the engine's own index buffers, a part of
 each quad of pixels is drawn by the program's own form for it (stage `Quad`).
 
+### Dispatches in parts
+
+A card takes 65,535 groups in a row and runs none of a larger dispatch, or as much of it as the driver pleases. The title has several with a group for
+every few pixels: at 2560 x 1440 (4K with DLSS Quality) the light that comes back from things takes up to 115,200, and a part of the picture would go
+without. `parts.rs` runs them in parts, each of which is told the number of its first group (`Source::FirstGroupX`, a word the translated programs add
+to their group's own). A number the processor knows is shared out by it. For eleven programs, whose number the card writes and that can come that far, a
+program of ours (`shaders/parts.hlsl`) makes four records of the one, and those of no groups cost next to nothing. At 1920 x 1088 all fit in the
+first. More than four parts (a picture of 7680 x 4320 without DLSS) are not made: such a number goes as 65,535.
+
 ### Tapes
 
 A frame's recording is over when its longest job is. In the city that is the lighting's with 12.2 ms, and 6.8 of those were spent in the driver's calls that fill the
@@ -507,6 +516,10 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   the card's own address, so the engine's instance descriptions and views name the right structure without any translation. Sizes come from the
   driver.
 * **The engine's arena.** Structures that change each frame lie in one stretch the engine deals out itself; it gets a stretch of the same buffer.
+  The first piece begins where the stretch does and is given back by the same call as the whole stretch: the engine's own allocator is asked which of
+  the two is meant. It is asked as well when something is built at an address of the stretch that we know nothing of ("found in the engine's
+  books" in the line "structures"). What even it does not know is not built: "a structure without memory of ours", and the log names the first dozen,
+  with when and why the address ended.
 * **Structures of the game's files** are in the console's format. What we build comes from the geometry the file's record names, at the time the
   engine asks for the copy.
 * **Packed geometry.** Triangles packed by the console's tool and positions of 8 bytes are unpacked on the card before the build
