@@ -9,7 +9,8 @@
 //!
 //! 1. Its geometry is kept, and it gets an entry in a list of ours ([`Micromaps::wants`]).
 //! 2. The first list of instances that has it says which records it goes with (`instances` of `shaders/rays.hlsl`).
-//! 3. The card looks at the pictures and the triangles' places in them (`shaders/micromaps.hlsl`); a thread makes the micromaps of that.
+//! 3. The card looks at the pictures and the triangles' places in them (`shaders/micromaps.hlsl`); threads make the micromaps of that, once for
+//!    all structures that are alike ([`super::micromaps_work`]).
 //! 4. The card builds the structure a second time, with them: its *double*. It is made smaller, and from then on lists of instances get it in
 //!    the place of the first, as long as the instance's records are those it was made by.
 //!
@@ -21,16 +22,19 @@
 //! instance gets the double; one with other records has its micromaps switched off.
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 use windows::core::{Interface, s, w};
 
 use super::field::{ALIGN, FRAMES, Field};
 use super::mapper::Mapper;
 use super::micromaps_bake::{self as bake, Baked, MASK_WORDS, Mask, Material, RECORD};
+use super::micromaps_work::{Done, Work, Works};
 use super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, FAST_BUILD, FAST_TRACE, Geometry, Inputs};
 use super::space::Space;
 use super::views::{Mapped, Views};
@@ -146,8 +150,8 @@ const _: () = assert!(size_of::<ArrayDesc>() == 40 && size_of::<Linkage>() == 32
 /// A piece of the structures' memory.
 type Piece = (u64, u64);
 
-/// What the thread made, in memory the card reads.
-struct Ready {
+/// What a thread made, in memory the card reads.
+pub(super) struct Ready {
     memory: Mapped,
     kinds: Vec<[u32; 3]>,
     /// Where what each micromap is begins (the states are the first), and for each geometry with micromaps what each triangle has.
@@ -180,23 +184,15 @@ pub(super) struct Moved {
     pub(super) alone: bool,
 }
 
-/// For the thread.
-struct Work {
-    entry: u32,
-    id: u64,
-    geometries: Vec<(Vec<[f32; 6]>, Arc<Mask>)>,
-}
-
-struct Done(u32, u64, Result<Option<Ready>, String>);
-
 enum Step {
     /// It is not known what it is made of.
     Waits,
     /// The card tells the places of its triangles, since that frame; to there.
     Looks { since: u64, back: u64, masks: Vec<Arc<Mask>> },
-    /// The thread has it.
+    /// A thread has it, or is to have it.
     Baking,
-    Baked(Ready),
+    /// With the number of what it was made of.
+    Baked(Arc<Ready>, u64),
     /// Its double is being built, or made smaller to `small`: since when. `size`: where its smaller size comes to.
     Builds { since: u64, array: Piece, double: Piece, size: u64 },
     Shrinks { since: u64, array: Piece, double: Piece, small: Piece },
@@ -233,6 +229,7 @@ const SAID: [usize; 8] = [0, 1, 13, 17, 18, 19, 20, 21];
 /// A structure with triangles that are not solid.
 struct Leaf {
     id: u64,
+    there: Arc<()>,
     /// Its number in the list of places.
     number: u32,
     geometries: Vec<Geometry>,
@@ -240,8 +237,8 @@ struct Leaf {
     /// The engine brings it up to date: nothing of its geometry is kept. The flags it is built with.
     moves: bool,
     flags: u32,
-    /// An instance of it was seen; and what its materials said last: the geometry, and the words of its record that decide ([`SAID`]).
-    seen: bool,
+    /// When an instance of it was first seen; and what its materials said last: the geometry, and the words of its record that decide ([`SAID`]).
+    seen: Option<Instant>,
     said: Vec<(usize, [u32; SAID.len()])>,
     /// Its geometry: the whole piece, and in it the numbers and the corners of each.
     kept: Option<Piece>,
@@ -322,6 +319,10 @@ struct Books {
     /// Bytes of kept geometry, and of doubles and micromaps.
     kept: u64,
     doubles: u64,
+    /// Micromaps on the card, by the number of what they were made of; and by where they are how many structures have them.
+    /// (And since when they are.)
+    arrays: HashMap<u64, (Piece, u64)>,
+    shared: HashMap<u64, (u32, u64)>,
     /// The last frame something was done in, and how many of those there were.
     frame: u64,
     steps: u64,
@@ -339,6 +340,10 @@ struct Counts {
     /// of corners, and without memory.
     left_alone: [AtomicU64; 4],
     baked: AtomicU64,
+    /// Those of them whose micromaps were on the card already.
+    alike: AtomicU64,
+    /// Milliseconds from the first instance seen to micromaps being worked out: of all that were, of how many, and the most.
+    took: [AtomicU64; 3],
     again: AtomicU64,
     failed: AtomicU64,
     triangles: AtomicU64,
@@ -359,12 +364,17 @@ pub(super) struct Micromaps {
     pub(super) signature: ID3D12RootSignature,
     pub(super) programs: [ID3D12PipelineState; 2],
     books: Mutex<Books>,
-    work: mpsc::Sender<Work>,
-    done: Arc<Mutex<Vec<Done>>>,
+    works: Arc<Works<Ready>>,
     counts: Counts,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the rest is atomics, mutexes and a channel.
+impl Drop for Micromaps {
+    fn drop(&mut self) {
+        self.works.end();
+    }
+}
+
+// SAFETY: D3D12 objects are free-threaded; the rest is atomics and mutexes.
 unsafe impl Send for Micromaps {}
 // SAFETY: as above.
 unsafe impl Sync for Micromaps {}
@@ -389,7 +399,9 @@ pub(super) struct Places {
 }
 /// A double to build.
 pub(super) struct Double {
-    ready: Ready,
+    ready: Arc<Ready>,
+    /// Its micromaps are not on the card yet.
+    first: bool,
     geometries: Vec<Geometry>,
     pub(super) moved: Vec<Option<[f32; 12]>>,
     places: Vec<[u64; 2]>,
@@ -402,7 +414,9 @@ pub(super) struct Double {
 }
 /// Micromaps to build for a structure that moves, and the lists of what each triangle has: from where in their memory, to where, and how much.
 pub(super) struct Linking {
-    ready: Ready,
+    ready: Arc<Ready>,
+    /// They are not on the card yet.
+    first: bool,
     array: u64,
     pub(super) notes: u64,
     pub(super) from: u64,
@@ -451,17 +465,23 @@ fn read_back(device: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, usize
     }
 }
 
-/// The thread that makes micromaps. It ends when nobody can send it anything any more.
-fn make_all(device: &ID3D12Device, work: &mpsc::Receiver<Work>, done: &Mutex<Vec<Done>>) {
-    for w in work.iter() {
-        let made = || {
-            let leaves: Vec<bake::Leaves> = w.geometries.iter().map(|(t, m)| (&t[..], Some(&**m))).collect();
-            bake::bake(&leaves).map(|b| written(device, b)).transpose()
-        };
-        // (A panic, whatever it were, must not end the thread.)
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(made)).unwrap_or_else(|_| Err("the making of micromaps panicked".into()));
-        done.lock().unwrap_or_else(|e| e.into_inner()).push(Done(w.entry, w.id, made));
-    }
+/// A thread that makes micromaps.
+fn make_all(device: &ID3D12Device, works: &Works<Ready>) {
+    // (The engine's threads and those that record come first.)
+    // SAFETY: this thread's own.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    works.work(|w| {
+        let leaves: Vec<bake::Leaves> = w.leaves.iter().map(|(t, m)| (&t[..], Some(&**m))).collect();
+        let made = bake::bake(&leaves).map(|b| written(device, b)).transpose()?;
+        Ok(made.map(|ready| {
+            let bytes = ready.memory.bytes;
+            (ready, bytes)
+        }))
+    });
+}
+/// Threads for them.
+fn threads() -> usize {
+    (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(1, 4)
 }
 
 /// Puts micromaps where the card's builder reads them.
@@ -584,8 +604,10 @@ impl Linking {
     /// # Safety
     /// As there.
     pub(super) unsafe fn build(&self, list: &ID3D12GraphicsCommandList7, notes: u64) {
-        // SAFETY: the caller's.
-        unsafe { self.ready.build(list, self.array, notes) };
+        if self.first {
+            // SAFETY: the caller's.
+            unsafe { self.ready.build(list, self.array, notes) };
+        }
     }
 
     /// What it is built from, for as long as lists read it.
@@ -624,8 +646,10 @@ impl Double {
     /// # Safety
     /// As [`Ready::build`].
     pub(super) unsafe fn build_micromaps(&self, list: &ID3D12GraphicsCommandList7, notes: u64) {
-        // SAFETY: the caller's.
-        unsafe { self.ready.build(list, self.array, notes) };
+        if self.first {
+            // SAFETY: the caller's.
+            unsafe { self.ready.build(list, self.array, notes) };
+        }
     }
 
     /// Records the build of the double itself. `size`: where its smaller size goes.
@@ -683,6 +707,15 @@ impl Books {
 
     fn pieces(&mut self, structures: &Field, pieces: &[Piece], now: u64) {
         for &(at, bytes) in pieces.iter().filter(|p| p.1 != 0) {
+            // (Micromaps stay until the last one that has them goes.)
+            if let Some((users, sum)) = self.shared.get_mut(&at) {
+                *users -= 1;
+                if *users != 0 {
+                    continue;
+                }
+                self.arrays.remove(sum);
+                self.shared.remove(&at);
+            }
             self.doubles -= bytes;
             structures.leave(at, bytes, now);
         }
@@ -715,6 +748,20 @@ impl Books {
         let at = structures.take(bytes).ok()?;
         self.doubles += bytes;
         Some((at, bytes))
+    }
+
+    /// Memory for micromaps, and whether they have to be built there: others that are alike may have them already.
+    fn array(&mut self, structures: &Field, sum: u64, bytes: u64, now: u64) -> Option<(Piece, bool)> {
+        if let Some(&(piece, _)) = self.arrays.get(&sum) {
+            self.shared.get_mut(&piece.0).expect("kept side by side").0 += 1;
+            return Some((piece, false));
+        }
+        let piece = self.piece(structures, bytes)?;
+        if piece.1 != 0 {
+            self.arrays.insert(sum, (piece, now));
+            self.shared.insert(piece.0, (1, sum));
+        }
+        Some((piece, true))
     }
 
     /// A texture's mask: `Err`: it is not there yet.
@@ -760,20 +807,12 @@ impl Micromaps {
             back: Some(Back { buffer, cpu, head: 0, pieces: VecDeque::new() }),
             ..Default::default()
         };
-        let (work, others) = mpsc::channel();
-        let done = Arc::<Mutex<Vec<Done>>>::default();
-        struct Theirs(ID3D12Device, Arc<Mutex<Vec<Done>>>);
-        // SAFETY: a device is free-threaded, and so is what lies behind the mutex.
+        let works = Arc::new(Works::new());
+        struct Theirs(ID3D12Device, Arc<Works<Ready>>);
+        // SAFETY: a device is free-threaded, and so is what was made, in memory of its own.
         unsafe impl Send for Theirs {}
-        let theirs = Theirs(device.clone(), done.clone());
-        std::thread::Builder::new()
-            .name("micromaps".into())
-            .spawn(move || {
-                let Theirs(device, done) = { theirs };
-                make_all(&device, &others, &done);
-            })
-            .map_err(|e| format!("no thread for micromaps: {e}"))?;
-        Ok(Micromaps {
+        // (Dropped before it is whole, this ends the threads there are.)
+        let all = Micromaps {
             device: device.cast().map_err(err("the device's ray tracing"))?,
             table,
             seen: rays::own_buffer(device, SEEN)?,
@@ -782,10 +821,18 @@ impl Micromaps {
             signature,
             programs,
             books: Mutex::new(books),
-            work,
-            done,
+            works: works.clone(),
             counts: Counts::default(),
-        })
+        };
+        for _ in 0..threads() {
+            let theirs = Theirs(device.clone(), works.clone());
+            let its = move || {
+                let Theirs(device, works) = { theirs };
+                make_all(&device, &works);
+            };
+            std::thread::Builder::new().name("micromaps".into()).spawn(its).map_err(|e| format!("no thread for micromaps: {e}"))?;
+        }
+        Ok(all)
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
@@ -860,12 +907,13 @@ impl Micromaps {
         let moved = geometries.iter().map(|g| (g.transform() != 0).then(|| unsafe { crate::title::get(g.transform() as usize) })).collect();
         let leaf = Leaf {
             id: b.ids,
+            there: Arc::default(),
             number: rays::NOWHERE,
             geometries: geometries.to_vec(),
             moved,
             moves,
             flags: of.wanted(),
-            seen: false,
+            seen: None,
             said: Vec::new(),
             kept: (!moves).then_some((at, bytes)),
             places: places.clone(),
@@ -1006,10 +1054,16 @@ impl Micromaps {
             b.masks.insert(picture, (Look::There(mask), now));
         }
         b.masks.retain(|_, (look, asked)| matches!(look, Look::Comes { .. }) || *asked + MASK_KEPT > now);
-        for Done(entry, id, made) in std::mem::take(&mut *self.done.lock().unwrap_or_else(|e| e.into_inner())) {
+        for Done { entry, id, sum, made } in self.works.done() {
             let Some(leaf) = b.leaves[entry as usize].as_mut().filter(|l| l.id == id && matches!(l.step, Step::Baking)) else { continue };
+            if let Some(since) = leaf.seen.filter(|_| leaf.again == 0) {
+                let took = since.elapsed().as_millis() as u64;
+                self.counts.took[0].fetch_add(took, Relaxed);
+                self.counts.took[1].fetch_add(1, Relaxed);
+                self.counts.took[2].fetch_max(took, Relaxed);
+            }
             leaf.step = match made {
-                Ok(Some(ready)) => Step::Baked(ready),
+                Ok(Some(ready)) => Step::Baked(ready, sum),
                 Ok(None) => Step::Without(Why::Holes),
                 Err(why) => {
                     if self.counts.failed.fetch_add(1, Relaxed) < 3 {
@@ -1025,7 +1079,9 @@ impl Micromaps {
         for (entry, leaf) in all.iter_mut().enumerate().filter_map(|(i, l)| Some((i as u32, l.as_mut()?))) {
             let seen = seen[entry as usize];
             let came = (seen[0] == leaf.number && seen[1] != 0).then_some((seen[1] & 0x7fff_ffff).wrapping_sub(1));
-            leaf.seen |= came.is_some();
+            if came.is_some() {
+                leaf.seen.get_or_insert_with(Instant::now);
+            }
             // (Each has its turn: the slots lie far apart in memory.)
             let turn = entry % 16 == (now % 16) as u32;
             if !leaf.old.is_empty() {
@@ -1052,25 +1108,25 @@ impl Micromaps {
                             b.back().read::<[f32; 6]>(at - PLACE * u64::from(triangles), triangles as usize)
                         };
                         let with = leaf.geometries.iter().enumerate().filter(|(i, _)| leaf.which >> i & 1 != 0);
-                        let geometries = with.map(|(_, g)| its(g.triangles())).zip(masks).collect();
-                        // (It ends with us.)
-                        let _ = self.work.send(Work { entry, id: leaf.id, geometries });
+                        let leaves = with.map(|(_, g)| its(g.triangles())).zip(masks).collect();
+                        self.works.give(Work { entry, id: leaf.id, leaves, there: Arc::downgrade(&leaf.there) });
                         leaf.step = Step::Baking;
                     }
                     b.back().free(back, now);
                 }
-                Step::Baked(ready) => {
+                Step::Baked(ready, sum) => {
                     let triangles = leaf.triangles(!0);
                     if !leaf.same(views) {
                         // (It is asked again.)
-                    } else if built != 0 && built + triangles > BUILT {
-                        leaf.step = Step::Baked(ready);
+                    } else if built != 0 && built + triangles > BUILT || !leaf.moves && b.arrays.get(&sum).is_some_and(|(_, since)| since + FRAMES > now) {
+                        // (Or another list is just making its micromaps, for one that is like it.)
+                        leaf.step = Step::Baked(ready, sum);
                     } else {
                         built += triangles;
                         let made = if leaf.moves {
-                            self.link(&mut *b, leaf, ready, structures, now).map(|link| todo.links.push(link))
+                            self.link(&mut *b, leaf, (ready, sum), structures, now).map(|link| todo.links.push(link))
                         } else {
-                            self.double(&mut *b, leaf, ready, structures, now).map(|double| todo.doubles.push(double))
+                            self.double(&mut *b, leaf, (ready, sum), structures, now).map(|double| todo.doubles.push(double))
                         };
                         if made.is_none() {
                             leaf.step = Step::Without(Why::Failed);
@@ -1230,31 +1286,32 @@ impl Micromaps {
         (array, rays::ask(&self.device, &rays::inputs(BOTTOM, flags, of.all.len() as u32, 0, &of.all)))
     }
 
-    /// Counts what the thread made.
-    fn made(&self, leaf: &Leaf, ready: &Ready) {
+    /// Counts what a thread made. `first`: no other structure has the same.
+    fn made(&self, leaf: &Leaf, ready: &Ready, first: bool) {
         self.counts.baked.fetch_add(1, Relaxed);
+        self.counts.alike.fetch_add((!first).into(), Relaxed);
         self.counts.triangles.fetch_add(leaf.triangles(leaf.which).into(), Relaxed);
         self.counts.nothing.fetch_add((1000.0 * ready.nothing) as u64, Relaxed);
     }
 
     /// The build of the micromaps of a structure that moves, with memory for them and for its double. `None`: there is none.
-    fn link(&self, b: &mut Books, leaf: &mut Leaf, ready: Ready, structures: &Field, now: u64) -> Option<Linking> {
+    fn link(&self, b: &mut Books, leaf: &mut Leaf, (ready, sum): (Arc<Ready>, u64), structures: &Field, now: u64) -> Option<Linking> {
         // (Built once and gone through in every frame: to be traced fast. Never made smaller: it would be built for that.)
         let flags = leaf.flags & !(ALLOW_COMPACTION | FAST_BUILD) | FAST_TRACE | ALLOW_UPDATE | ALLOW_WITHOUT;
         let ([array_bytes, array_notes, _], [bytes, whole, again]) = self.sizes_with(leaf, &ready, structures, flags);
         let (from, length) = ready.part();
         let length = length.next_multiple_of(ALIGN);
         let lists = if b.kept + length <= KEPT { self.kept.take(length).ok() } else { None };
-        let array = lists.and_then(|_| b.piece(structures, array_bytes));
+        let array = lists.and_then(|_| b.array(structures, sum, array_bytes, now));
         let double = array.and_then(|_| b.piece(structures, bytes));
-        let (Some(lists), Some(array), Some(double)) = (lists, array, double) else {
+        let (Some(lists), Some((array, first)), Some(double)) = (lists, array, double) else {
             lists.inspect(|&at| self.kept.leave(at, length, now));
-            b.pieces(structures, &array.into_iter().collect::<Vec<_>>(), now);
+            b.pieces(structures, &array.into_iter().map(|a| a.0).collect::<Vec<_>>(), now);
             self.counts.left_alone[3].fetch_add(1, Relaxed);
             return None;
         };
         b.kept += length;
-        self.made(leaf, &ready);
+        self.made(leaf, &ready, first);
         let its = |piece: Piece| if piece.1 != 0 { structures.va + piece.0 } else { 0 };
         let link = Link {
             which: leaf.which,
@@ -1267,34 +1324,35 @@ impl Micromaps {
             lists: (lists, length),
         };
         leaf.step = Step::Linked { since: now, link: Arc::new(link) };
-        Some(Linking { from, to: lists, bytes: ready.memory.bytes - from, array: its(array), notes: array_notes, ready })
+        Some(Linking { from, to: lists, bytes: ready.memory.bytes - from, array: its(array), notes: if first { array_notes } else { 0 }, first, ready })
     }
 
     /// The build of a structure's double, with memory for it. `None`: there is none.
-    fn double(&self, b: &mut Books, leaf: &mut Leaf, ready: Ready, structures: &Field, now: u64) -> Option<Double> {
+    fn double(&self, b: &mut Books, leaf: &mut Leaf, (ready, sum): (Arc<Ready>, u64), structures: &Field, now: u64) -> Option<Double> {
         let (kept, _) = leaf.kept?;
         debug_assert!(leaf.places.iter().flatten().all(|at| *at >= kept));
         let ([array_bytes, array_notes, _], [bytes, notes, _]) = self.sizes_with(leaf, &ready, structures, FLAGS);
         let size = b.back().take(8)?;
-        let array = b.piece(structures, array_bytes);
+        let array = b.array(structures, sum, array_bytes, now);
         let double = array.and_then(|_| b.piece(structures, bytes));
-        let (Some(array), Some(double)) = (array, double) else {
+        let (Some((array, first)), Some(double)) = (array, double) else {
             b.back().free(size, now);
-            b.pieces(structures, &array.into_iter().collect::<Vec<_>>(), now);
+            b.pieces(structures, &array.into_iter().map(|a| a.0).collect::<Vec<_>>(), now);
             self.counts.left_alone[3].fetch_add(1, Relaxed);
             return None;
         };
-        self.made(leaf, &ready);
+        self.made(leaf, &ready, first);
         leaf.step = Step::Builds { since: now, array, double, size };
         Some(Double {
             ready,
+            first,
             geometries: leaf.geometries.clone(),
             moved: leaf.moved.clone(),
             places: leaf.places.clone(),
             which: leaf.which,
             double: structures.va + double.0,
             array: if array.1 != 0 { structures.va + array.0 } else { 0 },
-            notes: [array_notes, notes],
+            notes: [if first { array_notes } else { 0 }, notes],
             size_back: size,
         })
     }
@@ -1317,7 +1375,7 @@ impl Micromaps {
         let mut text = String::new();
         for leaf in b.leaves.iter().flatten() {
             let is = match leaf.step {
-                Step::Waits if leaf.seen => "waits for its materials",
+                Step::Waits if leaf.seen.is_some() => "waits for its materials",
                 Step::Waits => "waits for an instance",
                 Step::There { .. } | Step::Moves { .. } => "has micromaps",
                 Step::Linked { .. } => "has them when it moves",
@@ -1349,7 +1407,7 @@ impl Micromaps {
         for leaf in b.leaves.iter().flatten() {
             steps[match leaf.step {
                 Step::Waits => {
-                    unseen += u32::from(!leaf.seen);
+                    unseen += u32::from(leaf.seen.is_none());
                     0
                 }
                 Step::There { .. } | Step::Moves { .. } => {
@@ -1371,7 +1429,7 @@ impl Micromaps {
         format!(
             "; micromaps: since the start {} structures with triangles that are not solid ({} of them move), and {} left alone ({} of too many geometries, {} of too many triangles, {} of a few out of a long list of corners, {} without memory); \
              now {} wait for their materials ({unseen} in no list of instances yet), {} in the making, {} until they move, {} with micromaps ({moving} of them move; {triangles} triangles), {} without ({material} of materials without a picture of holes, {unsaid} that never said theirs, \
-             {holes} with too few holes, {changes} whose materials keep changing, {failed} failed); in the last lists {} got theirs, {} had other materials; doubles moved {} times in the place of the first; {baked} made ({} triangles, {:.1} % of their pictures nothing), {} made again, {} failed; {} MiB of them, {} MiB of geometry kept, {} textures looked at",
+             {holes} with too few holes, {changes} whose materials keep changing, {failed} failed); in the last lists {} got theirs, {} had other materials; doubles moved {} times in the place of the first; {} wait for a thread; worked out {:.1} s after the first instance was seen, {:.1} s at the most; {baked} made ({} like another, {} triangles, {:.1} % of their pictures nothing), {} made again, {} failed; {} MiB of them, {} MiB of geometry kept, {} textures looked at",
             n(&c.wanted),
             n(&c.moving),
             left_alone.iter().sum::<u64>(),
@@ -1387,6 +1445,10 @@ impl Micromaps {
             n(&c.got),
             n(&c.others),
             n(&c.moved),
+            self.works.waiting(),
+            n(&c.took[0]) as f64 / 1000.0 / n(&c.took[1]).max(1) as f64,
+            n(&c.took[2]) as f64 / 1000.0,
+            n(&c.alike),
             n(&c.triangles),
             n(&c.nothing) as f64 / 10.0 / baked.max(1) as f64,
             n(&c.again),

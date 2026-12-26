@@ -691,6 +691,12 @@ picture and say whether something is there. RTX cards from the 40 series on can 
   as always, its geometry is kept, and `instances` of `rays.hlsl` notes which records it is used with. Then the card looks at the pictures and the
   places in them, a thread makes the micromap, and the card builds the structure a second time with it, its *double*, and makes that smaller. All
   of it takes some fifty frames, a few structures at a time, and nothing waits for it.
+* **A place the player comes to has hundreds at once** (`micromaps_work.rs`). Up to four threads take them, the smallest first. How finely a structure is cut is
+  settled before anything is looked at: a tree of 25,000 triangles, each with a large piece of the picture for itself, comes to 4 MiB at the most. A triangle
+  is cut only where its picture has both holes and leaf in it, which counts of holes by blocks of 4 by 4 tell at once. (With one thread, first come first
+  served and every small triangle looked at, such a tree took minutes, and all others waited behind it.) And structures of the same triangles
+  with the same picture, as each tree in the wind has one of its own, share what was made for the first, on the card as well. The line `structures:` says
+  how many wait for a thread, and how long it took from the first instance seen.
 * **An instance gets the double only if its records are those it was made by** (`instances` compares a sum over the words that matter). With other
   materials, or a texture that came anew, it gets the plain one, and the double is made again.
 * **Leaves that move** (the engine brings their structure up to date in every frame) keep their places in the pictures, so their micromaps stay. Only

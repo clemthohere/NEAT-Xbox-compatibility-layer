@@ -80,6 +80,48 @@ fn a_small_triangle_is_nothing_only_where_every_cell_is_a_hole() {
     assert_eq!(b.kinds.iter().map(|k| k[0]).sum::<u32>() as usize, b.each.len());
 }
 
+/// What is told by the blocks and by the first look is what a look at every cell says.
+#[test]
+fn a_quick_look_says_the_same() {
+    let leaves = mask(|x, y| {
+        let (cx, cy) = (x / 90, y / 60);
+        let (dx, dy) = (f64::from(x % 90) - 45.0 + f64::from((cx + cy) % 11), f64::from(y % 60) - 30.0);
+        (dx / 38.0).powi(2) + (dy / 14.0).powi(2) > 1.0
+    });
+    let mut random = 12345u64;
+    let mut next = |to: f64| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((random >> 40) as f64 / f64::from(1 << 24) * to * PARTS).round() / PARTS
+    };
+    let (mut nothing, mut unknown) = (0, 0);
+    for size in [30.0, 200.0, 900.0, 2500.0].into_iter().cycle().take(60) {
+        let t: [[f64; 2]; 3] = std::array::from_fn(|_| [next(size) - 100.0, next(size) + 900.0]);
+        let level = 4;
+        let mut states = Vec::new();
+        states_of(&t, level, &leaves, &mut states);
+        assert_eq!(states.len(), 256);
+        for (n, state) in states.into_iter().enumerate() {
+            let small = corners_of(n as u32, level).map(|c| {
+                let [u, v] = c.map(|c| f64::from(c) / 16.0);
+                [0, 1].map(|i| t[0][i] + u * (t[1][i] - t[0][i]) + v * (t[2][i] - t[0][i]))
+            });
+            let want = if leaves.nothing_in(&small) { NOTHING } else { UNKNOWN };
+            assert_eq!(state, want, "{n} of {t:?}");
+            if want == NOTHING { nothing += 1 } else { unknown += 1 }
+        }
+    }
+    assert!(nothing > 1000 && unknown > 1000, "{nothing} {unknown}");
+}
+
+/// A tree of many large triangles, each with its own piece of the picture, is cut less finely, and at once.
+#[test]
+fn a_large_tree_is_known_to_be_large() {
+    let m = mask(|x, _| x % 64 < 32);
+    let tree: Vec<[f32; 6]> = (0..20_000).map(|i| i as f32 / 40_000.0).map(|x| [x, 0.0, x + 0.4, 0.0, x, 0.4]).collect();
+    let b = bake(&[(&tree, Some(&m))]).expect("holes");
+    assert!(b.states.len() <= MOST && b.each.iter().all(|e| e[1] & 0xffff == 4), "{} {:?}", b.states.len(), b.kinds);
+}
+
 #[test]
 fn what_is_not_known_stays_unknown() {
     let (holes, leaf) = (mask(|_, _| true), mask(|_, _| false));

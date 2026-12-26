@@ -163,7 +163,8 @@ fn hit_the_same_leaves(moves: bool) {
     let mut leafy = s.geometry([57, 6], [6 * leaves, 4 * leaves], 0, INDICES, PLACES, 12);
     leafy[0] = 0;
     let wall = s.geometry([0, 6], [0, 3], 0, 0, PLACES + 48 * u64::from(leaves), 12);
-    let (a, a_at) = s.record(if moves { 7 } else { 4 }, &[leafy, wall], 0);
+    let flags = if moves { 7 } else { 4 };
+    let (a, a_at) = s.record(flags, &[leafy, wall], 0);
     // SAFETY: records of the test's.
     unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
     s.top(&[(0.0, 1, a_at)]);
@@ -174,7 +175,7 @@ fn hit_the_same_leaves(moves: bool) {
     // Whatever is there by now, rays hit the same in every frame.
     let hit = |[t, what]: [u32; 2], frame: u32| (if what == 0 { 0.0 } else { f32::from_bits(t) - far(frame) }, what);
     let mut frame = 0;
-    let mut run = |s: &mut Scene, whole: bool, until: &str| {
+    let mut run = |s: &mut Scene, (a, a_at): (usize, u64), whole: bool, until: &str| {
         for _ in 0..600 {
             s.d.r.frame();
             frame += 1;
@@ -195,30 +196,42 @@ fn hit_the_same_leaves(moves: bool) {
         }
         panic!("never {until:?}: {}", s.d.r.rays.line());
     };
-    let fewer = run(&mut s, false, "in the last lists 1 got theirs, 0 had other");
+    let fewer = run(&mut s, (a, a_at), false, "in the last lists 1 got theirs, 0 had other");
     eprintln!("the program was asked {asked} times without micromaps, {fewer} times with: {}", s.d.r.rays.line());
     assert!(3 * fewer < 2 * asked, "asked {fewer} times, not much less than {asked}");
     if moves {
         // Only the double moves by now. The engine may build the structure anew in its place: it keeps its micromaps.
         assert!(!s.d.r.rays.line().contains("doubles moved 0 times"), "{}", s.d.r.rays.line());
         for whole in [true, false, true, true, false] {
-            let again = run(&mut s, whole, "since the start 1 structures");
+            let again = run(&mut s, (a, a_at), whole, "since the start 1 structures");
             assert!(3 * again < 2 * asked, "asked {again} times, not much less than {asked}: {}", s.d.r.rays.line());
         }
+    }
+
+    // Another structure of the same leaves gets the same micromaps, and keeps them when the first one goes.
+    let b = s.record(flags, &[leafy, wall], 0);
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[b.0], &[b.1], &[0]) };
+    let alike = run(&mut s, b, false, "in the last lists 2 got theirs, 0 had other");
+    assert!(3 * alike < 2 * asked && s.d.r.rays.line().contains("2 made (1 like another"), "asked {alike} times: {}", s.d.r.rays.line());
+    assert!(s.d.r.rays.given_back(a_at, ""));
+    for _ in 0..20 {
+        let alike = run(&mut s, b, false, "structures: ");
+        assert!(3 * alike < 2 * asked, "asked {alike} times, not much less than {asked}: {}", s.d.r.rays.line());
     }
 
     // A material that changed: the double is not taken for it (or without its micromaps), and after a while there is one that fits again.
     record[21] = 0.05f32.to_bits();
     s.d.write(RECORDS_AT, &record);
-    let without = run(&mut s, false, "in the last lists 0 got theirs, 1 had other");
+    let without = run(&mut s, b, false, "in the last lists 0 got theirs, 1 had other");
     // (Another structure is gone through in another order: not quite as often.)
     assert!(4 * without > 3 * asked, "{without} of {asked}");
-    run(&mut s, false, " 1 made again");
-    let again = run(&mut s, false, "in the last lists 1 got theirs, 0 had other");
+    run(&mut s, b, false, " 1 made again");
+    let again = run(&mut s, b, false, "in the last lists 1 got theirs, 0 had other");
     assert!(if moves { 3 * again < 2 * asked } else { again == fewer }, "asked {again} times, and {fewer} before");
 
     // The engine gives it back: nothing is left of it.
-    assert!(s.d.r.rays.given_back(a_at, ""));
+    assert!(s.d.r.rays.given_back(b.1, ""));
     (0..20).for_each(|_| s.d.r.frame());
     let line = s.d.r.rays.line();
     for none in ["now 0 wait for their materials", " 0 in the making, 0 until they move, 0 with micromaps", " 0 without ("] {

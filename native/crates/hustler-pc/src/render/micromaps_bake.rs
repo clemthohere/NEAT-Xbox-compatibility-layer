@@ -4,7 +4,8 @@
 //! ([`Mask`], `shaders/micromaps.hlsl`). A triangle is cut into small ones, four for one at each level, in the order the API has them in
 //! ([`corners_of`]). A small one all of whose cells are holes is *nothing*, every other one stays *unknown*: there the program that traces
 //! asks the texture itself, as it always did. So a micromap never changes an answer, it only saves the question.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 /// Cells of a texture, each way.
 pub(super) const CELLS: u32 = 1024;
@@ -21,6 +22,9 @@ const PARTS: f64 = 32.0;
 const WORTH: f64 = 1.0 / 32.0;
 /// The most bytes of the micromaps of one structure. (They are cut less finely then.)
 const MOST: usize = 4 << 20;
+/// Cells of a block, each way, whose holes are counted together ([`Mask`]).
+const BLOCK: u32 = 4;
+const BLOCKS: usize = (CELLS / BLOCK) as usize;
 
 /// What the API has for a triangle that is all one, and its states of a small one.
 pub(super) const ALL_NOTHING: u32 = -1i32 as u32;
@@ -94,19 +98,78 @@ pub(super) fn sum(records: &[Record], which: u32) -> u32 {
     sum
 }
 
-/// Where a texture has nothing: a bit for each cell, 32 a word, row by row.
-pub(super) struct Mask(Box<[u32]>);
+/// Where a texture has nothing.
+pub(super) struct Mask {
+    /// A bit for each cell, 32 a word, row by row.
+    cells: Box<[u32]>,
+    /// How many holes there are above and left of each block, a row and a column more than there are blocks.
+    before: Box<[u32]>,
+    /// A number for what is in it.
+    pub(super) sum: u64,
+}
+
+/// What is in some cells.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum In {
+    Holes,
+    Leaf,
+    Both,
+}
 
 impl Mask {
     /// From the card's words. `None`: there was no texture.
     pub(super) fn new(words: &[u32]) -> Option<Mask> {
-        (words.len() > MASK_WORDS && words[MASK_WORDS] != 0).then(|| Mask(words[..MASK_WORDS].into()))
+        if words.len() <= MASK_WORDS || words[MASK_WORDS] == 0 {
+            return None;
+        }
+        let cells: Box<[u32]> = words[..MASK_WORDS].into();
+        let mut before = vec![0u32; (BLOCKS + 1) * (BLOCKS + 1)];
+        for y in 0..BLOCKS {
+            let mut row = 0;
+            for x in 0..BLOCKS {
+                let (word, shift) = (x * BLOCK as usize / 32, x as u32 * BLOCK % 32);
+                let line = |l: u32| cells[(y as u32 * BLOCK + l) as usize * (CELLS / 32) as usize + word] >> shift & ((1 << BLOCK) - 1);
+                row += (0..BLOCK).map(|l| line(l).count_ones()).sum::<u32>();
+                before[(y + 1) * (BLOCKS + 1) + x + 1] = before[y * (BLOCKS + 1) + x + 1] + row;
+            }
+        }
+        let mut sum = std::hash::DefaultHasher::new();
+        cells.hash(&mut sum);
+        Some(Mask { cells, before: before.into(), sum: sum.finish() })
+    }
+
+    /// The holes in all blocks before one, counted on through the repeated texture.
+    fn holes_before(&self, x: i64, y: i64) -> i64 {
+        let n = BLOCKS as i64;
+        let at = |x: i64, y: i64| i64::from(self.before[(y * (n + 1) + x) as usize]);
+        let (over, down, x, y) = (x.div_euclid(n), y.div_euclid(n), x.rem_euclid(n), y.rem_euclid(n));
+        let mut all = at(x, y);
+        if over != 0 || down != 0 {
+            all += over * at(n, y) + down * at(x, n) + over * down * at(n, n);
+        }
+        all
+    }
+
+    /// What is in and just around a triangle, as far as the blocks it may touch say it.
+    fn in_blocks(&self, t: &[[f64; 2]; 3]) -> In {
+        let of = |axis: usize| {
+            let [a, b, c] = [t[0][axis], t[1][axis], t[2][axis]];
+            let block = |v: f64| (v.floor() as i64).div_euclid(BLOCK.into());
+            (block(a.min(b).min(c) - MARGIN), block(a.max(b).max(c) + MARGIN) + 1)
+        };
+        let ((left, right), (top, bottom)) = (of(0), of(1));
+        let holes = self.holes_before(right, bottom) - self.holes_before(left, bottom) - self.holes_before(right, top) + self.holes_before(left, top);
+        match holes {
+            0 => In::Leaf,
+            all if all == (right - left) * (bottom - top) * i64::from(BLOCK * BLOCK) => In::Holes,
+            _ => In::Both,
+        }
     }
 
     /// Every cell of a row from `from` to `to` is a hole. (The texture goes on beyond its edges.)
     fn holes(&self, row: i64, from: i64, to: i64) -> bool {
         let row = row.rem_euclid(CELLS.into()) as usize * (CELLS / 32) as usize;
-        let row = &self.0[row..row + (CELLS / 32) as usize];
+        let row = &self.cells[row..row + (CELLS / 32) as usize];
         if to - from >= i64::from(CELLS) - 1 {
             return row.iter().all(|w| *w == !0);
         }
@@ -120,6 +183,26 @@ impl Mask {
             })
         };
         if last < CELLS { part(first, last) } else { part(first, CELLS - 1) && part(0, last - CELLS) }
+    }
+
+    /// Something is in the cell of a place.
+    fn leaf_at(&self, at: [f64; 2]) -> bool {
+        let [x, y] = at.map(|v| (v.floor() as i64).rem_euclid(CELLS.into()) as u32);
+        self.cells[(y * (CELLS / 32) + x / 32) as usize] >> (x % 32) & 1 == 0
+    }
+
+    /// [`Self::nothing_in`] of a small one, most of which are quickly told: something is at a corner or in the middle, or nothing is anywhere near.
+    fn nothing_in_small(&self, t: &[[f64; 2]; 3]) -> bool {
+        let [a, b, c] = *t;
+        if [a, b, c, [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0]].into_iter().any(|at| self.leaf_at(at)) {
+            return false;
+        }
+        let of = |axis: usize| {
+            let [a, b, c] = [a[axis], b[axis], c[axis]];
+            ((a.min(b).min(c) - MARGIN).floor() as i64, (a.max(b).max(c) + MARGIN).floor() as i64)
+        };
+        let ((left, right), (top, bottom)) = (of(0), of(1));
+        (top..=bottom).all(|row| self.holes(row, left, right)) || self.nothing_in(t)
     }
 
     /// Nothing but holes lie in and just around a triangle.
@@ -154,6 +237,8 @@ impl Mask {
 ///
 /// The API's order is a curve that goes through all of them, each touching the one before. At every level a triangle's four parts are: the one
 /// at its first corner, the one in the middle, the one at its second and the one at its third, and each part is walked in its own direction.
+/// ([`states_of`] goes the same way.)
+#[cfg(test)]
 pub(super) fn corners_of(n: u32, level: u32) -> [[u32; 2]; 3] {
     // The corners in the order the curve goes by them: it begins at the first and ends at the last.
     let one = 1u32 << level;
@@ -212,28 +297,44 @@ fn cells(t: &[f32; 6]) -> Option<[i32; 6]> {
     Some(std::array::from_fn(|i| ((f64::from(t[i]) - from[i % 2]) * f64::from(CELLS) * PARTS).round() as i32))
 }
 
+/// How often a triangle with these corners is cut at the most.
+fn level_of(t: &[i32; 6]) -> u32 {
+    let of = |a: usize, b: usize| f64::from(t[a] - t[b]) / PARTS;
+    let area = (of(2, 0) * of(5, 1) - of(3, 1) * of(4, 0)).abs() / 2.0;
+    (((area / (EDGE * EDGE / 2.0)).max(1.0).log2() / 2.0).ceil() as u32).min(LEVELS)
+}
+
+/// The states of the small triangles of `t`, which is cut `level` times from here on, in their order ([`corners_of`]).
+fn states_of(t: &[[f64; 2]; 3], level: u32, mask: &Mask, to: &mut Vec<u8>) {
+    let state = match mask.in_blocks(t) {
+        In::Holes => NOTHING,
+        In::Leaf => UNKNOWN,
+        In::Both if level == 0 => {
+            if mask.nothing_in_small(t) { NOTHING } else { UNKNOWN }
+        }
+        In::Both => {
+            let half = |a: [f64; 2], b: [f64; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let [a, b, c] = *t;
+            let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a));
+            [[a, ab, ca], [ca, bc, ab], [ab, b, bc], [bc, ca, c]].iter().for_each(|part| states_of(part, level - 1, mask, to));
+            return;
+        }
+    };
+    to.resize(to.len() + (1 << (2 * level)), state);
+}
+
 fn look(t: &[i32; 6], mask: &Mask, levels: u32) -> Triangle {
     let corner = |i: usize| [f64::from(t[2 * i]) / PARTS, f64::from(t[2 * i + 1]) / PARTS];
-    let [a, b, c] = [corner(0), corner(1), corner(2)];
-    let (ab, ac) = ([b[0] - a[0], b[1] - a[1]], [c[0] - a[0], c[1] - a[1]]);
-    if mask.nothing_in(&[a, b, c]) {
+    let t3 = [corner(0), corner(1), corner(2)];
+    if mask.nothing_in(&t3) {
         return Triangle::Nothing;
     }
-    let area = (ab[0] * ac[1] - ab[1] * ac[0]).abs() / 2.0;
-    let level = ((area / (EDGE * EDGE / 2.0)).max(1.0).log2() / 2.0).ceil() as u32;
-    let mut level = level.min(levels);
+    let mut level = level_of(t).min(levels);
     if level == 0 {
         return Triangle::Unknown;
     }
-    let part = 1.0 / f64::from(1u32 << level);
-    let state = |n: u32| {
-        let small = corners_of(n, level).map(|[u, v]| {
-            let (u, v) = (f64::from(u) * part, f64::from(v) * part);
-            [a[0] + u * ab[0] + v * ac[0], a[1] + u * ab[1] + v * ac[1]]
-        });
-        if mask.nothing_in(&small) { NOTHING } else { UNKNOWN }
-    };
-    let mut states: Vec<u8> = (0..1u32 << (2 * level)).map(state).collect();
+    let mut states = Vec::with_capacity(1 << (2 * level));
+    states_of(&t3, level, mask, &mut states);
     let share = states.iter().filter(|s| **s == NOTHING).count() as f64 / states.len() as f64;
     if share < WORTH {
         return Triangle::Unknown;
@@ -249,10 +350,16 @@ fn look(t: &[i32; 6], mask: &Mask, levels: u32) -> Triangle {
 
 /// The micromaps of a structure's geometries. `None`: it has no holes worth one.
 pub(super) fn bake(geometries: &[Leaves]) -> Option<Baked> {
-    (2..=LEVELS).rev().find_map(|levels| match bake_to(geometries, levels) {
-        Some(b) if b.states.len() > MOST && levels > 2 => None,
-        other => Some(other),
-    })?
+    // (Many large triangles, each with its own piece of a texture, would take minutes as fine as one of them can be: what they would come to is known
+    // before any is looked at, at the most.)
+    let mut each = [0usize; LEVELS as usize + 1];
+    for (triangles, _) in geometries.iter().filter(|(_, mask)| mask.is_some()) {
+        let mut seen = HashSet::new();
+        triangles.iter().filter_map(cells).filter(|t| seen.insert(*t)).for_each(|t| each[level_of(&t) as usize] += 1);
+    }
+    let bytes = |levels: u32| (0..=LEVELS).map(|l| each[l as usize] * bytes_of(l.min(levels))).sum::<usize>();
+    let finest = (2..=LEVELS).rev().find(|&levels| bytes(levels) <= MOST).unwrap_or(2);
+    bake_to(geometries, finest)
 }
 
 fn bake_to(geometries: &[Leaves], levels: u32) -> Option<Baked> {

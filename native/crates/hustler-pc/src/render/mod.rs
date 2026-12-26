@@ -74,6 +74,7 @@ pub mod meshtrim;
 mod met;
 mod micromaps;
 mod micromaps_bake;
+mod micromaps_work;
 mod mirror_leaves;
 pub(crate) mod ngx;
 mod objects;
