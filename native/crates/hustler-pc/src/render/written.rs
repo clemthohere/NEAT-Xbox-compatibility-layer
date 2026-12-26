@@ -110,6 +110,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// For tests of the hooks: the calls, and the bytes there.
+#[cfg(test)]
+pub(super) fn places() -> Vec<(usize, &'static [u8])> {
+    CALLS.iter().map(|&(at, ..)| (at, &*Box::leak(Box::new(call(at, UNLOCK))) as &[u8])).collect()
+}
+
 /// For tests of what copies: this thread's next unlock is of so many bytes.
 #[cfg(test)]
 pub(super) fn say(bytes: u64) {
