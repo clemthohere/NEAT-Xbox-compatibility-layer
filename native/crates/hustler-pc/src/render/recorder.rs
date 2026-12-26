@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::apart::Later;
 use super::bindings::EVERY_ENTRY;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
@@ -165,6 +166,14 @@ pub(crate) trait Lists: Send + Sync {
     fn open(&self, compute: bool) -> Result<Open, String>;
     /// The list is closed and runs in front of the engine's list `token`.
     fn send(&self, open: Open, token: usize);
+    /// The same for one that somebody still writes.
+    fn later(&self, later: Arc<Later>, token: usize) {
+        match later.take() {
+            Some(Ok(open)) => self.send(open, token),
+            Some(Err(open)) => self.waste(open),
+            None => {}
+        }
+    }
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to

@@ -131,7 +131,8 @@ impl Pace {
     }
 }
 
-fn sleep(time: Duration) {
+/// Sleeps so long, and no longer.
+pub(super) fn sleep(time: Duration) {
     if time.is_zero() {
         return;
     }

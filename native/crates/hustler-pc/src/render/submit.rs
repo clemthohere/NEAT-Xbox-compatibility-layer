@@ -25,7 +25,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::Interface;
 
-use super::clock;
+use super::apart::Later;
+use super::{clock, copies};
 use super::files::word;
 use super::labels;
 use super::mapper::Mapper;
@@ -51,6 +52,8 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) enum Order {
     /// Run a list of ours.
     Run(Open),
+    /// The same, for one that somebody may still be writing.
+    Later(Arc<Later>),
     /// Go on when the word there is at least so much.
     Wait { address: u64, value: u64 },
     /// Write it when all before is done. Others may wait for it.
@@ -120,6 +123,7 @@ impl Word {
         }
         SLEPT.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Card, since.elapsed());
+        super::tickpace::card_awaited(since);
         over(if late { 3 } else { 2 });
     }
 
@@ -254,26 +258,18 @@ impl Submission {
         let mut g = lock(&card.going);
         for order in orders {
             match order {
-                Order::Run(open) => {
-                    let kind = {
-                        let pair = &mut lock(&self.pairs)[open.number];
-                        pair.sent = true;
-                        pair.kind
-                    };
-                    match open.list.cast::<ID3D12CommandList>() {
-                        Ok(list) if kind == card.kind => {
-                            super::listing::ran(open.name, which);
-                            labels::went("run", which, open.name, 0);
-                            g.group.push(Some(list));
-                            g.ran.push((open.number, open.marks));
-                            self.counts.ran[which].fetch_add(1, Relaxed);
-                        }
-                        _ => self.lost(open, &self.counts.wrong),
-                    }
-                }
+                Order::Run(open) => self.runs(which, &mut g, open),
+                Order::Later(later) => match later.take() {
+                    Some(Ok(open)) => self.runs(which, &mut g, open),
+                    Some(Err(open)) => self.lost(open, &self.counts.wrong),
+                    None => {}
+                },
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
+                    if which == 0 {
+                        super::queued::waits(address, value);
+                    }
                     self.signals.wait(&card.queue, address, value);
                 }
                 Order::Write { address, value } => {
@@ -283,6 +279,25 @@ impl Submission {
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
+        }
+    }
+
+    /// A list goes out with the next call.
+    fn runs(&self, which: usize, g: &mut Going, open: Open) {
+        let kind = {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            pair.kind
+        };
+        match open.list.cast::<ID3D12CommandList>() {
+            Ok(list) if kind == self.cards[which].kind => {
+                super::listing::ran(open.name, which);
+                labels::went("run", which, open.name, 0);
+                g.group.push(Some(list));
+                g.ran.push((open.number, open.marks));
+                self.counts.ran[which].fetch_add(1, Relaxed);
+            }
+            _ => self.lost(open, &self.counts.wrong),
         }
     }
 
@@ -297,12 +312,17 @@ impl Submission {
         }
         let queue = &self.cards[which].queue;
         let began = Instant::now();
+        // (What the lists read is there.)
+        copies::all_made();
         // (If that fails the device is gone, and the next call says it.)
         let _ = self.mapper.before(queue);
         // (Reflex: the first flush of a frame opens its submission; this is where ours execute.)
         super::reflex::submit_begin();
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        if which == 0 {
+            super::queued::sent(queue);
+        }
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
         g.group.clear();
         self.counts.calls[which].fetch_add(1, Relaxed);
@@ -328,6 +348,9 @@ impl Submission {
     /// The engine's processor wrote a word that a queue may wait for.
     pub(crate) fn told(&self, address: u64, value: u64) {
         labels::went("told", 0, address, value);
+        // (Lists that wait for it may read what was written before it.)
+        copies::all_made();
+        super::queued::told(address, value);
         self.signals.told(address, value);
     }
 
@@ -464,8 +487,14 @@ impl Submission {
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
         for order in orders {
-            if let Order::Run(open) = order {
-                self.lost(open, &self.counts.stale);
+            match order {
+                Order::Run(open) => self.lost(open, &self.counts.stale),
+                Order::Later(later) => {
+                    if let Some(Ok(open) | Err(open)) = later.take() {
+                        self.lost(open, &self.counts.stale);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -543,6 +572,18 @@ impl Lists for Submission {
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Run(open)),
             None => self.lost(open, &self.counts.nowhere),
+        }
+    }
+
+    fn later(&self, later: Arc<Later>, token: usize) {
+        // SAFETY: as above.
+        match unsafe { objects::List::at(token) } {
+            Some(list) => list.put(Order::Later(later)),
+            None => {
+                if let Some(Ok(open) | Err(open)) = later.take() {
+                    self.lost(open, &self.counts.nowhere);
+                }
+            }
         }
     }
 

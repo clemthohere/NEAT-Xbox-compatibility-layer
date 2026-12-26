@@ -77,6 +77,24 @@ turn of the picture, for which it does wait before each present. One clock stand
 its start, so being late once does not add up; an event happens once a tick; and what has happened since the last wait is not waited for again. The
 engine's settings end at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
 
+### Reflex
+
+`reflex.rs`, `tickpace.rs`, `queued.rs`. With the `reflex` setting on, each game tick waits before it reads the pads, for as long as the frame loses
+nothing by it. How long that is, the engine and the card say:
+
+* **The threads.** The update thread's tick ends where it needs the render thread (`sync_render`), and has it as the frame heaps turn; the render
+  thread's frame ends in `await_update`. Whichever is there first stands. The wait is the shortest of the last twelve that would have had the update
+  thread there just in time, less 1.5 ms.
+* **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
+  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later. From that a tick has its
+  time of the day, some frames ahead, and is let go so much sooner that the card stands no more than 0.4 ms a frame.
+
+The longer of the two waits is given. The driver's own (`NvAPI_D3D_Sleep`) begins a tick for when the card is through with the frame before, which
+is too late for an engine that sends its lists all through a frame: threads and card then stand. It is used where NVIDIA's frame generation makes
+frames, and with `LARP_REFLEX_PACE=driver`. While ours is used the driver's mode is off (without its sleep it would hold frames back in the present)
+and the markers go on. With the rate, every five seconds, the log has a line of the ticks: the waits, who stood for whom, and how old the input was
+when the card was through with its frame.
+
 ## Memory
 
 `space.rs`. The engine has one address for processor and card, does arithmetic on it and stores it in views. So the card has the same space:
@@ -162,7 +180,9 @@ six frames after the last one went (frames that count, see below). It is card me
 * **What is to be mapped goes to that queue in one go.** One call and its signal take 40 to 60 us, for one tile or a hundred, and until 12-23 each buffer had
   its own, under the lock all others wait at: when a street came into sight, 283 of them took 12 ms of a frame of 38. Now it is only written down, and a thread
   that does nothing else takes it to the queue a moment later, or whoever submits lists before that. Of a place that was asked for twice the last counts.
-* A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`).
+* A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`). From 256 KiB on a thread of ours (`pc-copies`) copies
+  what was unlocked while the engine's goes on, and whoever hands lists to the card, or gives such memory back, first sees to it that it is done (`copies.rs`).
+  An unlock all but never says which part was written: 36 MiB a frame in the city. `LARP_PC_RENDER_COPIES=0` copies on the engine's threads.
 * Memory both read and write at any time is shown to the card where it lies (a placed cross-adapter buffer over it). That takes whole granules of
   64 KiB that Windows gave in one piece. The title commits its heap for both processors page by page, so for this mode it is laid out larger and
   committed in granules, and those the card sees are not given back (`system/memory.rs`).
@@ -490,6 +510,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
+* **A long row of builds is written beside the job** (`apart.rs`). In the city the engine brings some 320 structures up to date in the middle of the lighting's
+  recording job, which is the longest of the frame. From 24 builds on, a row gets a list of its own, which a thread of ours (`pc-builds`) writes while
+  the job goes on. Its place in the engine's order is taken from the beginning (`Order::Later`), and whoever hands it to the card waits until it is written.
+  What an update needs is also remembered with the structure instead of asked of the driver again. `LARP_PC_RENDER_BUILDS=0` goes back to both. The line
+  "structures" in the log says how long the recording threads and the writing took either way, and how long a queue stood for it.
+
 A program names a structure by a view in a table; it is bound as a root view (`t248` and on). `rt_pack.py` of the notes puts these rows into the
 binding data. `LARP_PC_RENDER_RAYS=0` builds nothing: every structure is an empty one.
 
@@ -644,6 +670,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`); unset is 1, every pixel (the title's own number is two thirds) |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh |
+| `LARP_REFLEX_PACE=driver`, `=none` | with Reflex on: the driver's sleep before a game tick, or none, in the place of our own wait ("Reflex") |
+| `LARP_REFLEX_LEAD=0` | our wait goes by the engine's threads alone, not by the card |
+| `LARP_REFLEX_STANDS_US=<n>` | how long the card may stand in a frame for the input to be younger (400) |
+| `LARP_REFLEX_TRACE=1` | every frame's numbers in the log, and the card is looked at whoever paces |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F9) are there from the start |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16); also for samplers that only mix two levels |
@@ -653,6 +683,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_RAW_SHADOWS=0`, `=sun` | the shadows stay as the title smooths them while Ray Reconstruction makes the picture; only the sun's do not |
 | `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
+| `LARP_PC_RENDER_BUILDS=0` | whoever records a job writes the builds of structures in it, and the driver is asked for the size of each |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
@@ -683,5 +715,5 @@ may make the same one at once; the first in stays), and each of the engine's sha
 
 ## Not done yet
 
-* DLSS, frame generation, ray reconstruction and Reflex in our lists.
+* DLSS, frame generation and ray reconstruction in our lists.
 * HDR on a screen that has it: only the shader is tested, and the engine is told that there is none.
