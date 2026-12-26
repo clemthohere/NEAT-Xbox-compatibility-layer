@@ -57,7 +57,9 @@ fn main() {
                 && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
                 "Invalid Whiskey update repository");
         }
-        assert!(!repo.eq_ignore_ascii_case("skuza-oss/vodka"), "Use your Whiskey fork");
+        // Their servers may hand out tampered files.
+        let name = repo.to_ascii_lowercase();
+        assert!(!name.contains("skuza") && !name.contains("vodka"), "NEAT takes no updates from VODKA");
     }
     println!("cargo:rustc-env=WHISKEY_UPDATE_REPO={repo}");
     emit_shipped_shaders();

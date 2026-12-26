@@ -251,7 +251,6 @@ async fn install_update(
 
 /// External setup links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
-    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("fork-github", "https://github.com/clemthohere/NEAT-Xbox-compatibility-layer"),
 ];
