@@ -243,6 +243,8 @@ pub(super) struct Built {
     pub(super) flags: u32,
     /// See [`Inputs::sum`].
     pub(super) sum: u64,
+    /// See [`Rays::sizes`]. Another with the same sum has the same.
+    pub(super) sizes: [u64; 3],
     /// Made smaller since.
     pub(super) small: bool,
 }
@@ -287,6 +289,9 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
+    /// Nanoseconds that whoever records a job spent on them, and that writing them took (in it, or beside it: [`super::apart`]).
+    pub(super) recording: AtomicU64,
+    pub(super) writing: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -718,7 +723,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory",
+             {} sizes asked, {} taken, {} given back, {} without memory; {:.1} ms of the recording threads' time, {:.1} ms to write them, {}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -737,7 +742,10 @@ impl Rays {
             n(&c.asked),
             n(&c.taken),
             n(&c.given_back),
-            n(&c.refused)
+            n(&c.refused),
+            n(&c.recording) as f64 / 1e6,
+            n(&c.writing) as f64 / 1e6,
+            super::apart::line()
         )
     }
 }

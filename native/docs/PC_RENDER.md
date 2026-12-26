@@ -77,6 +77,24 @@ turn of the picture, for which it does wait before each present. One clock stand
 its start, so being late once does not add up; an event happens once a tick; and what has happened since the last wait is not waited for again. The
 engine's settings end at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
 
+### Reflex
+
+`reflex.rs`, `tickpace.rs`, `queued.rs`. With the `reflex` setting on, each game tick waits before it reads the pads, for as long as the frame loses
+nothing by it. How long that is, the engine and the card say:
+
+* **The threads.** The update thread's tick ends where it needs the render thread (`sync_render`), and has it as the frame heaps turn; the render
+  thread's frame ends in `await_update`. Whichever is there first stands. The wait is the shortest of the last twelve that would have had the update
+  thread there just in time, less 1.5 ms.
+* **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
+  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later. From that a tick has its
+  time of the day, some frames ahead, and is let go so much sooner that the card stands no more than 0.4 ms a frame.
+
+The longer of the two waits is given. The driver's own (`NvAPI_D3D_Sleep`) begins a tick for when the card is through with the frame before, which
+is too late for an engine that sends its lists all through a frame: threads and card then stand. It is used where NVIDIA's frame generation makes
+frames, and with `LARP_REFLEX_PACE=driver`. While ours is used the driver's mode is off (without its sleep it would hold frames back in the present)
+and the markers go on. With the rate, every five seconds, the log has a line of the ticks: the waits, who stood for whom, and how old the input was
+when the card was through with its frame.
+
 ## Memory
 
 `space.rs`. The engine has one address for processor and card, does arithmetic on it and stores it in views. So the card has the same space:
@@ -162,7 +180,9 @@ six frames after the last one went (frames that count, see below). It is card me
 * **What is to be mapped goes to that queue in one go.** One call and its signal take 40 to 60 us, for one tile or a hundred, and until 12-23 each buffer had
   its own, under the lock all others wait at: when a street came into sight, 283 of them took 12 ms of a frame of 38. Now it is only written down, and a thread
   that does nothing else takes it to the queue a moment later, or whoever submits lists before that. Of a place that was asked for twice the last counts.
-* A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`).
+* A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`). From 256 KiB on a thread of ours (`pc-copies`) copies
+  what was unlocked while the engine's goes on, and whoever hands lists to the card, or gives such memory back, first sees to it that it is done (`copies.rs`).
+  An unlock all but never says which part was written: 36 MiB a frame in the city. `LARP_PC_RENDER_COPIES=0` copies on the engine's threads.
 * Memory both read and write at any time is shown to the card where it lies (a placed cross-adapter buffer over it). That takes whole granules of
   64 KiB that Windows gave in one piece. The title commits its heap for both processors page by page, so for this mode it is laid out larger and
   committed in granules, and those the card sees are not given back (`system/memory.rs`).
@@ -471,9 +491,9 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   engine asks for the copy.
 * **Packed geometry.** Triangles packed by the console's tool and positions of 8 bytes are unpacked on the card before the build
   (`triangles`, `corners` of `rays.hlsl`).
-* **Corners.** One program (reflections) also looks up where the corners of the triangle lie that a ray hit. Each structure of triangles has them
-  in a pool (`u254`), and a top level has a list, one word for each instance, of where (`u248`, `u249`). The word is `all ones` where there is
-  none: the program has a path for it.
+* **Which way a triangle faces.** Some programs (reflections) look that up for the triangle a ray hit, on the console from its corners. Each
+  structure of triangles has it in a pool (`u254`), a word a triangle (`rt_normal.hlsli`), and a top level has a list, one word for each instance,
+  of where (`u248`, `u249`). The word is `all ones` where there is none: the program has a path for it.
 * **Smaller copies.** A finished size is written into the engine's own buffer for it; nought there means "not yet, ask again". On NVIDIA cards an update
   neither carries the flag for this nor asks for a size: the driver may hang.
 * **What cannot be built** becomes an empty structure and is counted, so that rays come through.
@@ -490,6 +510,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
+* **A long row of builds is written beside the job** (`apart.rs`). In the city the engine brings some 320 structures up to date in the middle of the lighting's
+  recording job, which is the longest of the frame. From 24 builds on, a row gets a list of its own, which a thread of ours (`pc-builds`) writes while
+  the job goes on. Its place in the engine's order is taken from the beginning (`Order::Later`), and whoever hands it to the card waits until it is written.
+  What an update needs is also remembered with the structure instead of asked of the driver again. `LARP_PC_RENDER_BUILDS=0` goes back to both. The line
+  "structures" in the log says how long the recording threads and the writing took either way, and how long a queue stood for it.
+
 A program names a structure by a view in a table; it is bound as a root view (`t248` and on). `rt_pack.py` of the notes puts these rows into the
 binding data. `LARP_PC_RENDER_RAYS=0` builds nothing: every structure is an empty one.
 
@@ -502,7 +528,34 @@ an entry counts as "a number only" when nothing asks for its top bit. All 64 pro
 the six that do not convert at all (their data comes from their `.interface` files), so no program of the game is missing.
 
 What to look at when rays go wrong: `LARP_PC_RENDER_LOOK=rays` with a `shot` keeps all structures of the frame, each one's life (`-past.txt`), the lists of
-instances and the corners.
+instances and which way the triangles face.
+
+### Shadows for Ray Reconstruction
+
+While Ray Reconstruction makes the picture, the traces of the sun's and the lamps' shadows run in raw versions (`shaders/replace/raw`, form 3 of the
+pack): one ray a pixel, no history, no filter. The passes behind them that only smooth are left out. The first trace of a chain decides for all of it
+(`raw_shadows.rs`). The sun's traces at the full rate have no raw version; they do the same by a word of ours (`sun_rr.hlsli`). The line
+`raw shadows:` of the log counts both ways.
+
+### Path traced light
+
+`path_tracing` in the menu (`LARP_PATH_TRACING`; off, light, normal, high, max; `render/paths.rs`) puts our own light in the place of the engine's:
+what bounces, what mirrors, the lamps, the sun's shadows, glass, water and the light of the surfaces in the haze. The programs come from VIPT 0.3.4 by
+noasden (`shaders/paths`, `compile.ps1` compiles them; 70 for each of two sizes of picture, up to 2.1 and up to 5 million pixels). They ask for rays in
+compute programs, one bounce of all of them after the other, and reuse what they found: light reservoirs over frames and neighbours (ReSTIR), hints of where light
+came from, and a cache of light by place.
+
+- **Where they run**: beside dispatches of the engine's known by their hashes (`Role`). Before one, a program of ours runs with the tables of
+  that dispatch and copies what it reads into our buffer (`tables.rs`: hand-made bindings, `paths/recorded.rs`: when). Behind the engine's last pass over
+  its light, its mirrors, its glass or its water another writes ours over its picture.
+- **What they hit**: the near structures the engine's probes are traced through, each triangle's side from our list of triangles, the sizes for the
+  levels of textures from the vertices themselves.
+- **What is left out**: the engine's probes and its reflections.
+- **What it needs**: an NVIDIA RTX card, DLSS and Ray Reconstruction, which it turns on. What the denoiser is told of comes from the paths: how far
+  mirrored things are, the surfaces' relief, how quickly the light changes (`rr_decode.hlsl` with `PATHS`). While something is missing the engine's own
+  light stays and the menu says why (`hindered`).
+- **What it takes**: a buffer of 435 MiB (966 for the larger size), only while it is on. A driver that has never seen the programs needs half a minute for them; the
+  game goes on with its own light meanwhile. The line `path tracing:` of the log says how many rays there were and what they met.
 
 ## Copies
 
@@ -585,7 +638,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
   of our textures it named, whole: `HTEX`, then width, height, depth, format, bytes of a row and rows as words, then the rows.
   Its buffers are there as they were right behind the call, in `<shot>-<program>-<entry>.buf`.
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
-  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), the corners of every triangle (`-corners.bin`) and
+  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), which way every triangle faces (`-corners.bin`) and
   where each structure's are (`-places.bin`).
 * `LARP_D3D12_DRED=1`: when the card is lost, the host's failure line says which command of which of our lists it was at, by name (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
@@ -617,13 +670,21 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`); unset is 1, every pixel (the title's own number is two thirds) |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh |
+| `LARP_REFLEX_PACE=driver`, `=none` | with Reflex on: the driver's sleep before a game tick, or none, in the place of our own wait ("Reflex") |
+| `LARP_REFLEX_LEAD=0` | our wait goes by the engine's threads alone, not by the card |
+| `LARP_REFLEX_STANDS_US=<n>` | how long the card may stand in a frame for the input to be younger (400) |
+| `LARP_REFLEX_TRACE=1` | every frame's numbers in the log, and the card is looked at whoever paces |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F9) are there from the start |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16); also for samplers that only mix two levels |
 | `LARP_MIP_BIAS=auto-soft`, `=<levels>` | textures one level softer than the engine asks for while the picture is enlarged; so many levels more or less. Without it they are as sharp as the engine asks for, which is what DLSS wants |
 | `LARP_SECONDARY_MIP_BIAS=0` | what the engine asks for while the picture is enlarged is not looked at (textures a level or two too soft) |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
+| `LARP_RAW_SHADOWS=0`, `=sun` | the shadows stay as the title smooths them while Ray Reconstruction makes the picture; only the sun's do not |
+| `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
+| `LARP_PC_RENDER_BUILDS=0` | whoever records a job writes the builds of structures in it, and the driver is asked for the size of each |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
@@ -654,5 +715,5 @@ may make the same one at once; the first in stays), and each of the engine's sha
 
 ## Not done yet
 
-* DLSS, frame generation, ray reconstruction and Reflex in our lists.
+* DLSS, frame generation and ray reconstruction in our lists.
 * HDR on a screen that has it: only the shader is tested, and the engine is told that there is none.

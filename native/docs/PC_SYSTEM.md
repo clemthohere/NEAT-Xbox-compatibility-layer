@@ -250,7 +250,8 @@ was writing. At most 8 GB (`LARP_DSTORAGE_CACHE_GB`; 0 = none).
 
 `system/window.rs`. The engine makes one window and asks for its messages once a frame, on the same thread. The window is made here: over the whole
 screen it is on, or an ordinary one with an edge; Alt+Enter changes that, and it follows to another screen, or to another size of its own, also if that
-changed while it was minimised. A wish to close it ends the game. Keys and the mouse go to the input side first.
+changed while it was minimised. On a screen of another shape it keeps the shape of the pictures, and a black window of ours lies behind it, over
+the rest of the screen; the two lie over the taskbar as long as the game is in front. A wish to close it ends the game. Keys and the mouse go to the input side first.
 
 Another thread of the engine's ends the game when the first one has not come by for half a minute. Windows holds that thread for as long as a menu of the
 window is open or somebody holds its title or an edge. So none of the ways to such a menu opens one, and while the window is moved a timer says for the

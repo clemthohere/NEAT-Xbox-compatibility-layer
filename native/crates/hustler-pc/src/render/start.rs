@@ -23,6 +23,7 @@ use super::pack::Pack;
 use super::pipelines::{Pipelines, kept_here};
 use super::prepare;
 use super::programs::Programs;
+use super::queued;
 use super::recorder::Renderer;
 use super::sampler_places;
 use super::screen::{Asked, Screen};
@@ -152,6 +153,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-landed".into(), Box::new(move || l.work()))?;
         let l = lists.clone();
         thread("pc-lists".into(), Box::new(move || l.make_ready()))?;
+        queued::start(&device)?;
+        super::apart::start().and_then(|()| super::copies::start()).map_err(|e| format!("PC renderer: a thread: {e}"))?;
     }
     {
         let (r, mapper) = (r.clone(), r.space.mapper().clone());

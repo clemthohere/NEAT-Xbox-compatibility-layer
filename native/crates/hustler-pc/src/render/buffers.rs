@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
-use super::files;
+use super::{copies, files};
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
 use crate::system::pieces;
@@ -164,6 +164,8 @@ impl Buffers {
     /// # Safety
     /// `from` is readable for `len` bytes.
     unsafe fn put(&self, address: u64, from: usize, len: u64) {
+        // (An older copy of the same bytes does not come behind this one.)
+        copies::none_left_in(address, len);
         // SAFETY: the caller's.
         match unsafe { self.space.write(address, from as *const u8, len) } {
             Ok(()) => _ = self.counts.bytes.fetch_add(len, Relaxed),
@@ -296,8 +298,15 @@ impl Buffers {
         self.counts.parts.fetch_add(u64::from(part), Relaxed);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
-        // SAFETY: the memory of the lock, or the part of it that was written.
-        unsafe { self.put(address + at, from + at as usize, len) };
+        // SAFETY: the memory of the lock, or the part of it that was written; and what the thread is given are bytes of the title's that the console's card
+        // reads in place, so the engine leaves them as they are until the card is through with them, or says that they go.
+        unsafe {
+            if from as u64 == address && copies::takes(&self.space, address + at, len) {
+                self.counts.bytes.fetch_add(len, Relaxed);
+            } else {
+                self.put(address + at, from + at as usize, len);
+            }
+        }
         self.took(began);
     }
 
@@ -328,6 +337,7 @@ impl Buffers {
         }
         let held = self.books().remove(object);
         if let Some((address, len)) = held {
+            copies::none_left_in(address, len);
             self.space.let_go(address, len);
         }
         held.is_some()
@@ -335,6 +345,7 @@ impl Buffers {
 
     /// Streamed memory goes back: the buffers that lie in it are gone, whatever becomes of their objects.
     pub(crate) fn streamed_out(&self, address: u64, len: u64) {
+        copies::none_left_in(address, len.max(1));
         let gone: Vec<(u64, u64)> = {
             let mut b = self.books();
             let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
@@ -384,7 +395,7 @@ impl Buffers {
         let held = self.books().by_object.len();
         format!(
             "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part), \
-             {} filled; {} MiB copied, {:.1} ms; {:?}",
+             {} filled; {} MiB copied, {:.1} ms; {}; {:?}",
             n(&c.made),
             n(&c.shown),
             n(&c.beside),
@@ -397,6 +408,7 @@ impl Buffers {
             n(&c.filled),
             n(&c.bytes) >> 20,
             n(&c.microseconds) as f64 / 1000.0,
+            copies::line(),
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
         )
     }
@@ -582,6 +594,48 @@ mod tests {
         let e = object(AT + (64 << 20), 4, 4, 0, 0);
         unsafe { buffers.created(at(&e)) };
         assert_eq!(buffers.whys.lock().unwrap().keys().cloned().collect::<Vec<_>>(), ["memory the processor cannot read"]);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn a_big_buffer_is_there_before_the_card_gets_a_list() {
+        let Some(gpu) = Gpu::get() else { return };
+        const AT: usize = 0x9_5000_0000;
+        const BYTES: usize = 4 << 20;
+        let m = memory(AT, BYTES);
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        let buffers = Buffers::new(space.clone(), Box::new(|_| {}), Box::new(|_, _| {}));
+        // SAFETY: the card's memory behind an address the test has backed.
+        let on_card = |at: usize| unsafe { space.pointer(at as u64).expect("memory of the card's").cast::<u32>().read_unaligned() };
+        copies::start().unwrap();
+        let o = object(m, BYTES as u32 / 4, 4, 0, 0);
+        let object = o.as_ptr() as usize;
+        let last = m + BYTES - 4;
+        // SAFETY: objects and locks of the test's, here and below.
+        unsafe { buffers.created(object) };
+        for i in 1..=100u32 {
+            // All of it, and at once a few bytes of the same, which come last.
+            put(m, i);
+            put(last, i);
+            unsafe { buffers.unlocked(lock(m, object, [0, 0], 2).as_ptr() as usize) };
+            put(m, 1000 * i);
+            unsafe { buffers.unlocked(lock(m, object, [0, 4], 2).as_ptr() as usize) };
+            copies::all_made();
+            assert_eq!((on_card(m), on_card(last)), (1000 * i, i));
+        }
+        // Its memory may go as soon as it is released, and as soon as it was streamed out.
+        for gone in [true, false] {
+            unsafe { buffers.unlocked(lock(m, object, [0, 0], 2).as_ptr() as usize) };
+            if gone { buffers.released(object) } else { buffers.streamed_out(m as u64, BYTES as u64) }
+            // SAFETY: memory of the test's that nobody has any more; and it is there again.
+            unsafe {
+                VirtualFree(m as *mut _, BYTES, MEM_DECOMMIT).expect("the pages go");
+                assert!(!VirtualAlloc(Some(m as *const _), BYTES, MEM_COMMIT, PAGE_READWRITE).is_null());
+                buffers.created(object);
+            }
+        }
+        copies::all_made();
+        assert!(copies::line().contains(", 0 without memory)"), "{}", copies::line());
         assert!(gpu.complaints().is_empty());
     }
 }

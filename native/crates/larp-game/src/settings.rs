@@ -45,6 +45,8 @@ pub enum Target {
     /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
     /// 0 AMD RCAS (default), 1 AMD CAS.
     Sharpener,
+    /// Path traced light in the place of the title's own: 0 off, 1 light to 4 the most.
+    PathTracing,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
     /// How the rays of reflections find what they show, under Ray Reconstruction: 0 in the picture first (the title's way), 1 every ray traced.
@@ -129,7 +131,7 @@ impl Target {
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("on with DLSS"),
             Target::RrRaw => Some("on"),
-            Target::BeerRr | Target::RrRtBlend | Target::RtUltra => Some("off"),
+            Target::PathTracing | Target::BeerRr | Target::RrRtBlend | Target::RtUltra => Some("off"),
             Target::ReflectionRays => Some("full"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
@@ -178,6 +180,7 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
+            | Target::PathTracing
             | Target::RayReconstruction
             | Target::ReflectionRays
             | Target::BeerRr
@@ -807,6 +810,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("rcas", 0.0), c("cas", 1.0)],
         when: When::Now,
         env: Some("LARP_SHARPENER"),
+    },
+    Setting {
+        key: "path_tracing",
+        page: Page::Picture,
+        label: "Path tracing",
+        about: "All light, shadows and reflections follow real rays. The best picture there is, for about half more time a frame. Needs an NVIDIA RTX card and DLSS, and turns Ray Reconstruction on.",
+        target: Target::PathTracing,
+        choices: &[c("off", 0.0), c("light", 1.0), c("normal", 2.0), c("high", 3.0), c("max", 4.0)],
+        when: When::Now,
+        env: Some("LARP_PATH_TRACING"),
     },
     Setting {
         key: "ray_reconstruction",
@@ -1454,6 +1467,19 @@ mod tests {
         assert_eq!(def.target.layer_default(), Some("full"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert_eq!(def.when, When::Now);
+        assert!(lines(def.about, 74) <= 3, "{}", def.about);
+    }
+
+    #[test]
+    fn path_tracing_is_a_live_picture_choice_in_front_of_ray_reconstruction() {
+        let at = |key: &str| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("path_tracing") + 1, at("ray_reconstruction"));
+        let def = &SETTINGS[at("path_tracing")];
+        assert_eq!((def.page, def.target, def.when), (Page::Picture, Target::PathTracing, When::Now));
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("off", 0.0), ("light", 1.0), ("normal", 2.0), ("high", 3.0), ("max", 4.0)]);
         assert!(lines(def.about, 74) <= 3, "{}", def.about);
     }
 

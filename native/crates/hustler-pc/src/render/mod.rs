@@ -22,12 +22,14 @@
 //! * [`reflex`]: NVIDIA Reflex (the driver's low latency mode) through NVAPI, where the driver has it. [`skodar`]: DLSS frame
 //!   generation through NVIDIA Streamline and its proxy swap chain, where the player asked for it at the start.
 mod ahead;
+mod apart;
 pub mod bindings;
 pub(crate) mod buffers;
 mod cached;
 mod card;
 pub(crate) mod clock;
 pub(crate) mod compiled;
+mod copies;
 mod crash;
 mod driver;
 mod driver_profile;
@@ -37,6 +39,7 @@ mod device;
 pub mod formats;
 pub mod joined;
 pub mod pack;
+pub(crate) mod paths;
 pub mod pipelines;
 pub mod plan;
 pub(crate) mod pool;
@@ -79,6 +82,7 @@ mod screen;
 mod sheet;
 pub(crate) mod places;
 mod prepare;
+mod queued;
 pub(crate) mod programs;
 pub(crate) mod rays;
 pub(crate) mod read_back;
@@ -100,6 +104,7 @@ mod stock;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+mod tickpace;
 mod tokens;
 mod trial;
 mod turns;

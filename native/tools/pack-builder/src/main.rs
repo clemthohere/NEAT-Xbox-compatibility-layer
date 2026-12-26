@@ -664,12 +664,17 @@ fn hustler_host(mut host: HostShader) -> HostShader {
 /// written by hand stands in place of the translation's code, and keeps only
 /// the roots that code binds (`shader_replace::bound`, as `pack_piece`'s
 /// finishing does in LarpSandwich_Native's `larp-gpu`).
-fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool) -> Result<EntryOut, String> {
+/// (`raw`: the other code that runs with the same roots, [`FORM_RAW`].)
+fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Option<&[u8]>) -> Result<EntryOut, String> {
     if ours {
-        let (read, written) = (
+        let (mut read, mut written) = (
             larp_gpu::shader_replace::bound(&host.dxil, 't')?,
             larp_gpu::shader_replace::bound(&host.dxil, 'u')?,
         );
+        if let Some(raw) = raw {
+            read.extend(larp_gpu::shader_replace::bound(raw, 't')?);
+            written.extend(larp_gpu::shader_replace::bound(raw, 'u')?);
+        }
         host.root_srvs.retain(|&t| read.contains(&u32::from(t)));
         host.root_uavs.retain(|&u| written.contains(&u32::from(u)));
     }
@@ -1076,7 +1081,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         // What the renderer cannot bind is no reason to go without the program where there is a translation of it.
         if ours
             && untranslated.is_none()
-            && let Err(why) = finished(f.hash, stage_byte, by_hand.clone(), true)
+            && let Err(why) = finished(f.hash, stage_byte, by_hand.clone(), true, None)
         {
             notes.push(format!("{hex}: the hand-written program is not taken: {why}"));
             ours = false;
@@ -1088,7 +1093,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                 Err(why) => notes.push(format!("{hex}: no raw version: {why}")),
             }
             if stage == HwStage::Ps && untranslated.is_none() {
-                spare = finished(f.hash, stage_byte, host.clone(), false).ok();
+                spare = finished(f.hash, stage_byte, host.clone(), false, None).ok();
             }
         }
         let host = if ours {
@@ -1132,7 +1137,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
             ));
         }
         if usable {
-            match finished(f.hash, stage_byte, host, ours) {
+            match finished(f.hash, stage_byte, host, ours, raw.as_deref()) {
                 Ok(e) => {
                     if only {
                         if let Some(text) = &mut info {
@@ -1162,7 +1167,7 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
     }
     if stage == HwStage::Ps {
         match run(true, false) {
-            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false) {
+            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false, None) {
                 Ok(e) => entries.push(e),
                 Err(why) => failures.push(format!("{:016x} quad: {why}", f.hash)),
             },
@@ -1570,10 +1575,13 @@ fn run() -> Result<(), String> {
     // The per-program failure lines name one program each; print them grouped by their reason.
     // These are real errors (a program a PC pipeline wants and cannot have): `refused`, as in
     // LarpSandwich_Native 7294279's tally, never the expected-skip wording above.
-    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-    for why in failures.keys() {
-        let reason = why.split_once(": ").map_or(why.as_str(), |(_, rest)| rest);
-        *reasons.entry(reason.to_owned()).or_default() += failures[why];
+    // With the reason, the programs: which they are says whether anybody misses them.
+    let mut reasons: BTreeMap<&str, (usize, Vec<&str>)> = BTreeMap::new();
+    for (why, n) in &failures {
+        let (program, reason) = why.split_once(": ").unwrap_or(("", why));
+        let of = reasons.entry(reason).or_default();
+        of.0 += n;
+        of.1.push(program);
     }
     for text in &infos {
         println!("{text}");
@@ -1586,8 +1594,9 @@ fn run() -> Result<(), String> {
     for note in done.iter().flat_map(|d| &d.notes) {
         println!("by hand      {note}");
     }
-    for (why, n) in reasons.iter().take(20) {
+    for (why, (n, programs)) in reasons.iter().take(20) {
         println!("refused      {n:>6}  {why}");
+        println!("             {}", programs.iter().take(40).copied().collect::<Vec<_>>().join(", "));
     }
     if reasons.len() > 20 {
         println!(
@@ -1996,7 +2005,7 @@ mod tests {
     fn a_written_pack_is_found_by_the_renderer() {
         let mut host = empty_host(HwStage::Ps);
         host.dxil = b"DXBCfake".to_vec();
-        let entry = finished(7, STAGE_PIXEL, host, false).unwrap();
+        let entry = finished(7, STAGE_PIXEL, host, false, None).unwrap();
         let dir = std::env::temp_dir().join(format!("pack-builder-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("render.pack");
