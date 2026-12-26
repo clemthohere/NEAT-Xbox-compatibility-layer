@@ -156,7 +156,7 @@ use hustler_pc::render::joined;
 use hustler_pc::render::pack::Pack;
 use larp_game::sgd5;
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, SLOT_RT_COUNTS, USER_RTAS};
-use larp_shader::emit::{self, HostShader};
+use larp_shader::emit::{self, HostShader, SLOT_TABLES};
 use larp_shader::{Container, FourCC, HwStage, RootType};
 
 /// The HDR words the joined programs read are the renderer's (`render::hdr::FIRST`, Sandwich
@@ -180,6 +180,8 @@ const FORM_RAW: u8 = 3;
 const FORM_PACKED: u8 = 4;
 const FORM_WRITTEN: u8 = 5;
 const FORM_WRITTEN_PACKED: u8 = 6;
+/// Of a program there is a translation of and one written by hand: the one that is not the usual form, with bindings of its own.
+const FORM_OTHER: u8 = 7;
 /// The PC renderer's view heap (`render/views.rs`: `SLOTS`, `TITLE`/`NULL`).
 const VIEW_SLOTS: u32 = 1_000_000;
 const VIEW_TITLE: u32 = 606_782;
@@ -692,6 +694,10 @@ fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool, raw: Op
         }
         host.root_srvs.retain(|&t| read.contains(&u32::from(t)));
         host.root_uavs.retain(|&u| written.contains(&u32::from(u)));
+        // (It takes no word of a table then, so none needs to be made for it.)
+        if !host.root_srvs.contains(&SLOT_TABLES) {
+            host.slot_views.clear();
+        }
     }
     if host.root_uavs.contains(&SLOT_RT_COUNTS) {
         return Err("it counts its rays, for which there is no buffer".into());
@@ -1105,7 +1111,18 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                 .is_some_and(|s| larp_gpu::shader_replace::apply(&hex, s, &mut by_hand).is_some());
         let traces = one_of(&hex, &ATLAS_FILTERS)
             || (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).any(|t| by_hand.root_srvs.contains(&t));
+        let fits = ours;
         ours = ours && (untranslated.is_some() || traces || !(only_tracing() || translated_here(f.hash, stage)));
+        // (Where the two may stand for each other: a filter of the shadows' atlas reads what one kind alone wrote.)
+        let mut other = if untranslated.is_some() || traces || !matches!(stage, HwStage::Cs | HwStage::Ps) {
+            None
+        } else if ours {
+            Some(finished(f.hash, stage_byte, host.clone(), false, None, named))
+        } else if fits && emit::hdr_join::ALL.contains(&f.hash) {
+            Some(finished(f.hash, stage_byte, by_hand.clone(), true, None, false))
+        } else {
+            None
+        };
         // What the renderer cannot bind is no reason to go without the program where there is a translation of it.
         if ours
             && untranslated.is_none()
@@ -1119,6 +1136,9 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                 Ok(None) => {}
                 Ok(Some(code)) => raw = Some(code),
                 Err(why) => notes.push(format!("{hex}: no raw version: {why}")),
+            }
+            if raw.is_some() {
+                other = None;
             }
             if stage == HwStage::Ps && untranslated.is_none() {
                 spare = finished(f.hash, stage_byte, host.clone(), false, None, named).ok();
@@ -1194,6 +1214,11 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                     }
                     by_hand_here = ours;
                     entries.push(e);
+                    match other {
+                        Some(Ok(e)) => entries.push(EntryOut { form: FORM_OTHER, ..e }),
+                        Some(Err(why)) => notes.push(format!("{hex}: no second version: {why}")),
+                        None => {}
+                    }
                 }
                 Err(why) => {
                     failures.push(format!("{:016x} {:?}: {why}", f.hash, stage));
@@ -1889,6 +1914,9 @@ fn run() -> Result<(), String> {
     }
     let written = entries.iter().filter(|e| e.form == FORM_WRITTEN).count();
     println!("meshes       {written} written by hand, {} of them with two halves to a word too", entries.iter().filter(|e| e.form == FORM_WRITTEN_PACKED).count());
+
+    let others = entries.iter().filter(|e| e.form == FORM_OTHER).count();
+    println!("others       {others} programs both as we wrote them and as they are translated");
 
     let out_dir = args.out.clone().expect("checked above");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;

@@ -8,13 +8,14 @@
 //! It is mapped, not read: 800 MB of which a place of the game needs a few dozen, and the driver takes the code from where it lies.
 //! A program's binding data is read when it is first asked for and kept.
 //!
-//! Of the forms six are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
+//! Of the forms seven are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose. [`RAW`] is other code
 //! for a compute program written by hand, bound as its usual form too ([`super::raw_shadows`]). [`PACKED`] is one half of a pair of which the
 //! card holds more groups of the mesh program at a time ([`super::meshtrim`]), bound so too, and [`WRITTEN`] and [`WRITTEN_PACKED`] are a mesh
-//! program written by hand for the place of the usual form and of the packed one.
+//! program written by hand for the place of the usual form and of the packed one. [`OTHER`] is a whole program with bindings of its own: the
+//! translation where the usual form is written by hand, and the other way round for those that make the picture for a screen in HDR.
 use std::cmp::Ordering;
 use std::fs::File;
 use std::ops::Deref;
@@ -48,11 +49,31 @@ const PACKED: u8 = 4;
 /// A mesh program of ours in the terms of the translation, for the place of the usual form and of the packed one.
 const WRITTEN: u8 = 5;
 const WRITTEN_PACKED: u8 = 6;
+/// Of a program there is a translation of and one written by hand: the one that is not the usual form.
+const OTHER: u8 = 7;
 
 /// Whether the mesh programs written by hand run in the place of their translations. `LARP_NATIVE_MESHES=0`: the translations do.
 fn written_meshes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_NATIVE_MESHES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
+}
+
+/// Whether program `hash` runs in its [`OTHER`] form. The programs that make the picture do where there is no screen in HDR: only their translation
+/// takes the settings for one. `LARP_PC_RENDER_TITLES` asks for the translations, to tell whose a fault is or what a program saves: `1` for all of
+/// them, or hashes with `+` between them.
+fn other_wanted(hash: u64) -> bool {
+    static ASKED: OnceLock<(bool, Vec<u64>)> = OnceLock::new();
+    let (all, some) = ASKED.get_or_init(|| asked(&std::env::var("LARP_PC_RENDER_TITLES").unwrap_or_default()));
+    runs_other(hash, *all || some.contains(&hash), super::hdr::never)
+}
+
+fn runs_other(hash: u64, translated: bool, never_hdr: impl FnOnce() -> bool) -> bool {
+    if larp_shader::emit::hdr_join::ALL.contains(&hash) { !translated && never_hdr() } else { translated }
+}
+
+fn asked(list: &str) -> (bool, Vec<u64>) {
+    let hashes = list.split('+').map(str::trim).filter(|h| h.len() == 16).filter_map(|h| u64::from_str_radix(h, 16).ok());
+    (list.trim() == "1", hashes.collect())
 }
 
 /// The file in memory, for as long as anything of it is in use.
@@ -201,14 +222,24 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
-        let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
+        let other = self.second(hash, stage);
+        let usual = || self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)));
+        let entry = other.map_or_else(usual, Ok)?;
         let bindings = entry.read.get_or_init(|| {
             let read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         });
         let bindings = bindings.clone().map_err(|e| format!("{} program {hash:016x}: {e}", name(stage)))?;
+        if other.is_some() {
+            return Ok(Program { code: self.code(entry), bindings });
+        }
         Ok(Program { code: self.other(hash, stage, "").or_else(|| self.ours(hash, stage, WRITTEN)).unwrap_or_else(|| self.code(entry)), bindings })
+    }
+
+    /// Its other form, if that is the one to run.
+    fn second(&self, hash: u64, stage: Stage) -> Option<&Entry> {
+        self.entry((hash, stage, OTHER)).filter(|_| other_wanted(hash))
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
@@ -226,7 +257,7 @@ impl Pack {
     /// `<hash>.<stage>-packed.dxil`.)
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
         let packed = || self.ours(hash, stage, WRITTEN_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
-        self.other(hash, stage, "-packed").or_else(packed)
+        self.second(hash, stage).is_none().then(|| self.other(hash, stage, "-packed").or_else(packed)).flatten()
     }
 
     /// The mesh program written by hand for the place of `hash`, if the pack has one and the translation is not asked for.
@@ -285,7 +316,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if matches!(form, USUAL | JOINED | RAW | PACKED | WRITTEN | WRITTEN_PACKED) {
+        if matches!(form, USUAL | JOINED | RAW | PACKED | WRITTEN | WRITTEN_PACKED | OTHER) {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
@@ -394,6 +425,24 @@ pub(crate) mod tests {
         assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], &pack.packed(7, Stage::Pixel).unwrap()[..]), (&b"usual"[..], &b"packed"[..]));
         assert!(pack.packed(8, Stage::Pixel).is_none() && pack.packed(7, Stage::Quad).is_none());
         assert_eq!(pack.programs().count(), 2);
+    }
+
+    #[test]
+    fn a_program_runs_in_its_other_form_where_that_is_asked_for() {
+        assert_eq!(asked(""), (false, vec![]));
+        assert_eq!(asked("1"), (true, vec![]));
+        assert_eq!(asked("915ed81ea580a276 + 00000000000000ff+ff"), (false, vec![0x915e_d81e_a580_a276, 0xff]));
+        // The one that makes the picture runs as we wrote it while there is no screen in HDR, every other one always.
+        let picture = 0x7c64_9c42_2f62_08e4;
+        assert_eq!([(false, true), (false, false), (true, true)].map(|(translated, never)| runs_other(picture, translated, || never)), [true, false, false]);
+        assert_eq!([false, true].map(|translated| runs_other(9, translated, || true)), [false, true]);
+        // Both stand in the pack, each with its own bindings, and the usual one is found.
+        let words = |n| Data::of(PIXEL).with_words(n).written();
+        let pack = pack("other", &[(9, 2, USUAL, words(3), b"ours".to_vec()), (9, 2, OTHER, words(6), b"the title's".to_vec()), (9, 2, PACKED, vec![], b"packed".to_vec())]);
+        let found = pack.find(9, Stage::Pixel).unwrap();
+        assert_eq!((&found.code[..], found.bindings.word_count()), (&b"ours"[..], 4));
+        assert_eq!(&pack.packed(9, Stage::Pixel).unwrap()[..], b"packed");
+        assert_eq!(pack.programs().count(), 1);
     }
 
     #[test]

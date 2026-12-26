@@ -127,6 +127,12 @@ pub(crate) fn range() -> Option<[f32; 3]> {
     Some([screens[0], most, screens[2].min(most)])
 }
 
+/// Whether the game is never to draw for a screen in HDR in this run. If it was not asked for by now, that settles it ([`range`]).
+pub(super) fn never() -> bool {
+    let settled = if ON.load(Relaxed) { RANGE.get() } else { Some(RANGE.get_or_init(|| None)) };
+    settled.is_some_and(Option::is_none)
+}
+
 /// Whether the pack carries the HDR-joined forms (every one of
 /// `larp_shader::emit::hdr_join::ALL` reads the HDR words). A pack built
 /// before the join landed has the plain forms instead: drawing those into
