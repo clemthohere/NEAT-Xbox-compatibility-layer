@@ -625,7 +625,7 @@ pub(crate) struct Recorder {
     /// ([`super::rrhit::word`]).
     word: Option<(u32, u32)>,
     /// More of them, for the shadows of the sun and for mirrors, whose programs want nothing of the engine's in their place
-    /// ([`super::raw_shadows::word`], [`super::mirror_leaves::word`]).
+    /// ([`super::raw_shadows::word`], [`super::mirror_leaves::words`]).
     sun: [(u32, u32); 2],
     /// How the shadows go that the list in progress makes.
     chains: super::raw_shadows::Chains,
@@ -1199,9 +1199,9 @@ impl Recorder {
             if let Some(of) = shadow {
                 self.sun = super::raw_shadows::word(hash, of, raw, super::frames::now());
             }
-            let mirror = super::mirror_leaves::word(hash);
-            if let Some(word) = mirror {
-                self.sun[0] = word;
+            let mirror = super::mirror_leaves::words(hash);
+            if let Some(words) = mirror {
+                self.sun = words;
             }
             let there = self.arguments(&list, pipe, made, 0);
             self.word = None;

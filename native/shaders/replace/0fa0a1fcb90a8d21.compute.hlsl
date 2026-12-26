@@ -500,10 +500,11 @@ void comp_main()
             float _1048 = _832 * _1046;
             float _1050 = _1047 * clamp(_1048, 0.0f, 1.0f);
             float _1051 = _1050 + _1045;
-            // Ours, here and in the test below: leaves in mirrors (mirror_leaves.hlsli).
-            uint _1053 = mirror_leaves(asuint(_65_m0[0u].x), _173, uint(ceil(_1051)));
+            // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
+            mirror_leaves_ray(_65_m0[0u].xy, _173, _832);
+            uint _1053 = mirror_leaves_holes(uint(ceil(_1051)));
             uint _1088;
-            if (!mirror_leaves(asuint(_65_m0[0u].x), _173) && ((1u == (1u & (_444 >> 27u))) ? (!(0u != _1053)) : true))
+            if (!mirror_leaves_on && ((1u == (1u & (_444 >> 27u))) ? (!(0u != _1053)) : true))
             {
                 _1088 = 0u;
             }
@@ -2778,7 +2779,7 @@ void comp_main()
                                                             float _4952 = _4867 + _4867;
                                                             float _4955 = (-1.0f) + log2(((_4947 & 2147483647u) == 0u) ? asfloat(_4947) : min(_4944, _4942));
                                                             float _4956 = (-5.0f) + _4955;
-                                                            float _4959 = 7.0f + log2(_4952);
+                                                            float _4959 = 7.0f + log2(mirror_leaves_width(_3967, _4952));
                                                             float _4965 = ((asuint(_4956) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4956);
                                                             float _4970 = ((asuint(_4959) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4959);
                                                             uint _4973 = asuint(_4970) | asuint(_4965);

@@ -551,10 +551,11 @@ void comp_main()
             float _1055 = _834 * _1053;
             float _1057 = _1054 * clamp(_1055, 0.0f, 1.0f);
             float _1058 = _1057 + _1052;
-            // Ours, here and in the test below: leaves in mirrors (mirror_leaves.hlsli).
-            uint _1060 = mirror_leaves(asuint(_65_m0[0u].x), _173, uint(ceil(_1058)));
+            // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
+            mirror_leaves_ray(_65_m0[0u].xy, _173, _834);
+            uint _1060 = mirror_leaves_holes(uint(ceil(_1058)));
             uint _1095;
-            if (!mirror_leaves(asuint(_65_m0[0u].x), _173) && ((1u == (1u & (_446 >> 27u))) ? (!(0u != _1060)) : true))
+            if (!mirror_leaves_on && ((1u == (1u & (_446 >> 27u))) ? (!(0u != _1060)) : true))
             {
                 _1095 = 0u;
             }
@@ -5628,7 +5629,7 @@ void comp_main()
                                                                     float _4978 = _4893 + _4893;
                                                                     float _4981 = (-1.0f) + log2(((_4973 & 2147483647u) == 0u) ? asfloat(_4973) : min(_4968, _4970));
                                                                     float _4982 = (-5.0f) + _4981;
-                                                                    float _4985 = 7.0f + log2(_4978);
+                                                                    float _4985 = 7.0f + log2(mirror_leaves_width(_3997, _4978));
                                                                     float _4991 = ((asuint(_4982) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4982);
                                                                     float _4996 = ((asuint(_4985) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4985);
                                                                     uint _4999 = asuint(_4996) | asuint(_4991);
@@ -7243,7 +7244,7 @@ void comp_main()
                                                                         float _10351 = _10267 + _10267;
                                                                         float _10354 = (-1.0f) + log2(((_10346 & 2147483647u) == 0u) ? asfloat(_10346) : min(_10341, _10343));
                                                                         float _10355 = (-5.0f) + _10354;
-                                                                        float _10357 = 7.0f + log2(_10351);
+                                                                        float _10357 = 7.0f + log2(mirror_leaves_width(_9384, _10351));
                                                                         float _10362 = ((asuint(_10355) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _10355);
                                                                         float _10367 = ((asuint(_10357) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _10357);
                                                                         uint _10370 = asuint(_10367) | asuint(_10362);
@@ -8049,7 +8050,7 @@ void comp_main()
                                                                                     float _14480 = _14396 + _14396;
                                                                                     float _14483 = (-1.0f) + log2(((_14475 & 2147483647u) == 0u) ? asfloat(_14475) : min(_14470, _14472));
                                                                                     float _14484 = (-5.0f) + _14483;
-                                                                                    float _14486 = 7.0f + log2(_14480);
+                                                                                    float _14486 = 7.0f + log2(mirror_leaves_width(_13516, _14480));
                                                                                     float _14491 = ((asuint(_14484) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _14484);
                                                                                     float _14496 = ((asuint(_14486) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _14486);
                                                                                     uint _14499 = asuint(_14496) | asuint(_14491);

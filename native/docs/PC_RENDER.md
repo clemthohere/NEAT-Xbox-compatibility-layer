@@ -576,10 +576,12 @@ picture and say whether something is there. RTX cards from the 40 series on can 
 
 ### Leaves in mirrors
 
-The title counts the holes in leaves that a ray of its reflections goes through: none for some pixels, one for others, a few for the best, by a word of the
-pass before and by its constants. The next leaf is taken whole, so trees in a window are made of blocks with straight edges. A console has no time for
-more. Here the six programs that trace the reflections go through 24 (`shaders/replace/mirror_leaves.hlsli`), by a word of ours in the place of one of the
-engine's that they do not read (`mirror_leaves.rs`). `LARP_MIRROR_LEAVES=0`: as the title has it.
+The title saves twice where a ray of its reflections meets leaves. It counts the holes the ray goes through (none for some pixels, one for others, a few
+for the best, by a word of the pass before and by its constants) and takes the next leaf whole. And it reads the leaves' pictures at a level that fits a
+ray as wide as one of its constants says, for every size of the screen. So trees in a window are ragged clumps, while solid things beside them have clean
+edges. Here the six programs that trace the reflections go through 24 holes, and while Ray Reconstruction makes the picture a ray is no wider at a leaf than
+a pixel of the finished picture (`shaders/replace/mirror_leaves.hlsli`). Two words of ours say so, in the place of two of the engine's that the programs do
+not read (`mirror_leaves.rs`). `LARP_MIRROR_LEAVES=0`: as the title has it.
 
 ### Shadows for Ray Reconstruction
 
@@ -737,7 +739,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_MICROMAPS=0` | the card is not told where leaves and fences have holes: rays ask the program at each |
-| `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, and takes the next leaf whole |
+| `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, takes the next leaf whole, and reads the pictures as coarse |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
 | `LARP_PC_RENDER_BARRIERS=draws`, `dispatches`, `every` | each of these waits for all before it, to see what waiting costs the card (a frame written down says at each call what it waited for: `WAITS`) |
