@@ -758,6 +758,9 @@ came from, and a cache of light by place.
 - **What it takes**: a buffer of 435 MiB (966 for the larger size), only while it is on. A driver that has never seen the programs needs half a minute for them; the
   game goes on with its own light meanwhile. The line `path tracing:` of the log says how many rays there were and what they met.
 
+**Its one buffer** is bound by its address alone, so the card holds no program to its end. A place in the row of rays that nobody had written was taken for a ray,
+which can lead 100 MB past the end: most likely that is how the card was lost at `high`. `shaders/paths/bounds.hlsli` stands before every access now: what lies past the end is the end.
+
 ## Copies
 
 `transfer.rs`: clears with the values the engine keeps for them, copies between textures, buffers and rows of texels in memory, and queries with
@@ -832,6 +835,19 @@ as well as at the frames in a second.
 The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=says`: the log has every reason to wait there is, with the
 list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch. `old=end` in `LARP_PC_TURNS` puts Ray Reconstruction back on
 the engine's queue for as long as the turn lasts; the window keeps the queue it has.
+
+### Shifts
+
+DLSS makes detail out of pictures that are each shifted by another part of a pixel: 32 shifts for twice the size, from the title's number of the picture.
+In some stretches of a run that number goes on by two at a time. The shifts to the side alternate between the left and the right half of a pixel, so all
+of them were in one half then: every second column of the 4K picture had no samples of its own, edges had steps, and fine texture was gone, with Super
+Resolution as with Ray Reconstruction. It came and went within a run and from run to run.
+
+`shifts.rs` reads how far the number went from the shifts that come back with the pictures, and gives each picture the next one, whatever the step is. With
+every `shot` of a scene the log says how many different shifts the last 64 pictures had and by how much the title's number goes on.
+
+To see it in a picture: the mean step in brightness between neighbours, by the column's place modulo 4. Even columns and odd ones differ by a few hundredths
+in a good picture, by a third and more in one with half the shifts.
 
 ### Sharpening
 

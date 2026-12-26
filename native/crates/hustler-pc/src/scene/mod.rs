@@ -511,6 +511,7 @@ impl Scene {
                 Doing::Shot { name, path, since_ms } => match self.pictures.answer(path) {
                     Some(Ok(())) => {
                         tracing::info!("scene: shot {name} written to {}, {}", path.display(), stamp(frame));
+                        tracing::info!("scene: shot {name}: {}", crate::render::detail());
                         self.doing = Doing::Next;
                     }
                     Some(Err(why)) => return Some(End::Lost(format!("shot {name}: {why}"))),

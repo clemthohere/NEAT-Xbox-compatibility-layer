@@ -2,7 +2,8 @@
 //!
 //! It describes one in the console's words, which name the fields of the card there, and has 16 bytes for it, into which a description of the PC's
 //! does not fit. So what is written there is a number: which one of those made so far it is.
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -52,6 +53,27 @@ impl Samplers {
     pub(super) fn read(&self, r: &Record) -> Option<&Desc> {
         (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()
     }
+}
+
+/// What is added to the level each sampler of the engine's heap reads, by its slot, as it was written last (a float's bits; none: not written).
+static ADDED: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn wrote(slot: u32, words: &Desc) {
+    ADDED.lock().unwrap_or_else(PoisonError::into_inner).insert(slot, words[4]);
+}
+
+/// How many of the engine's samplers read how much finer (below 0) or coarser than the picture asks for: for the log.
+pub(crate) fn added() -> String {
+    let mut kinds: Vec<(f32, u32)> = Vec::new();
+    for &bits in ADDED.lock().unwrap_or_else(PoisonError::into_inner).values() {
+        let level = f32::from_bits(bits);
+        match kinds.iter_mut().find(|(l, _)| *l == level) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((level, 1)),
+        }
+    }
+    kinds.sort_by(|a, b| a.0.total_cmp(&b.0));
+    kinds.iter().map(|(level, n)| format!("{n} at {level:+}")).collect::<Vec<_>>().join(", ")
 }
 
 /// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `LARP_ANISO_ALL=1`: the others, too.

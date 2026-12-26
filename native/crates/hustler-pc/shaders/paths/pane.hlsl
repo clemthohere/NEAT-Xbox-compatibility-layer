@@ -11,7 +11,8 @@
 #include "shared.hlsli"
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 cbuffer CbMain : register(b128, space1) { uint4 cbMain_d[43]; };
-RWByteAddressBuffer world : register(u247, space1);
+RWByteAddressBuffer worldBytes : register(u247, space1);
+#include "bounds.hlsli"
 #ifdef WATER
 #define G(at) (OFF_WATER + (at))
 ByteAddressBuffer lists : register(t252, space1);

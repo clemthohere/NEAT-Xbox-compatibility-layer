@@ -20,7 +20,8 @@ Texture2D<float4> cloudMap : register(t20, space2);
 Texture1D<float4> airLut : register(t21, space2);
 TextureCube<float4> skyCube : register(t33, space2);
 SamplerState linearClamp : register(s2, space0);
-RWByteAddressBuffer world : register(u247, space1);
+RWByteAddressBuffer worldBytes : register(u247, space1);
+#include "bounds.hlsli"
 
 uint bias(uint shift) { return (ud[2].y >> shift) & 12u; }
 uint expBias() { return (ud[2].y & 3u) << 2; }

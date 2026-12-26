@@ -87,6 +87,7 @@ mod listing;
 mod looks;
 mod screen;
 mod sheet;
+mod shifts;
 pub(crate) mod places;
 mod prepare;
 mod queued;
@@ -141,6 +142,11 @@ pub fn card() -> Result<(), String> {
 /// Wants pictures of everything this renderer draws into, at the end of the next frame: files whose names begin with `path`.
 pub fn contact_sheet(path: &std::path::Path) {
     sheet::ask(path);
+}
+
+/// What the picture's detail comes from, for the log: the last pictures as DLSS got them, and how fine the textures are read.
+pub(crate) fn detail() -> String {
+    format!("{}; the engine's samplers by what is added to their level: {}", dlss::lately(), samplers::added())
 }
 
 /// How many of the engine's pipelines are asked for and not made yet.

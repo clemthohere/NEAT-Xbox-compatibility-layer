@@ -826,11 +826,11 @@ pub(crate) extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -
             if count <= 0 || x.is_null() || y.is_null() {
                 return FFX_PARAMETER;
             }
-            let i = index.rem_euclid(count) + 1;
+            let shift = super::shifts::ask(index, count, |which| [halton(which + 1, 2) - 0.5, halton(which + 1, 3) - 0.5]);
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(shift[0]);
+                y.write(shift[1]);
             }
             FFX_OK
         }
@@ -1016,6 +1016,7 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             *j = 0.0;
         }
     });
+    super::shifts::came(jitter);
     let mut mv_scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     mv_scale.iter_mut().for_each(|s| {
         if !s.is_finite() || *s == 0.0 {
@@ -1354,6 +1355,7 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
     turn(list, &back);
     // (The word the reflection programs read goes by whether this dispatch was Ray Reconstruction's.)
     super::rrhit::took(evaluated_rr);
+    note(input, evaluated_rr);
     IN_A_ROW.store(if evaluated_rr && !input.reset { IN_A_ROW.load(Relaxed) + 1 } else { 0 }, Relaxed);
     if evaluated_rr {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1462,6 +1464,52 @@ static IN_A_ROW: AtomicU32 = AtomicU32::new(0);
 /// Before the evaluation goes beside the next frame there were as many.
 const STEADY: u32 = 8;
 
+/// One picture as DLSS was given it, for [`lately`].
+#[derive(Clone, Copy)]
+struct Given {
+    jitter: [f32; 2],
+    ms: f32,
+    reset: bool,
+    rr: bool,
+}
+/// As many as [`lately`] looks back on.
+const LOOKS_BACK: usize = 64;
+static GIVEN: Mutex<std::collections::VecDeque<Given>> = Mutex::new(std::collections::VecDeque::new());
+
+fn note(input: &Inputs, rr: bool) {
+    let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if given.len() == LOOKS_BACK {
+        given.pop_front();
+    }
+    given.push_back(Given { jitter: input.jitter, ms: input.frame_ms, reset: input.reset, rr });
+}
+
+/// What the last pictures were made from, in one line: a picture that stands still gets its detail only from many shifts of less than a pixel, one after
+/// the other, and from a history nobody throws away.
+pub(crate) fn lately() -> String {
+    let said = said(&GIVEN.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect::<Vec<_>>());
+    format!("{said}; {}", super::shifts::line())
+}
+
+fn said(given: &[Given]) -> String {
+    let mut shifts: Vec<[u32; 2]> = given.iter().map(|g| g.jitter.map(f32::to_bits)).collect();
+    shifts.sort_unstable();
+    shifts.dedup();
+    let of = |of: fn(&Given) -> bool| given.iter().filter(|g| of(g)).count();
+    let last: Vec<String> = given.iter().rev().take(4).map(|g| format!("{:.3} {:.3}", g.jitter[0], g.jitter[1])).collect();
+    let ms = given.iter().map(|g| g.ms);
+    format!(
+        "the last {} pictures: {} different shifts (newest first {}), {} resets, {} by Ray Reconstruction, {:.1} to {:.1} ms each",
+        given.len(),
+        shifts.len(),
+        last.join(", "),
+        of(|g| g.reset),
+        of(|g| g.rr),
+        ms.clone().fold(f32::INFINITY, f32::min),
+        ms.fold(0.0, f32::max),
+    )
+}
+
 /// What [`decodes`] leaves for [`evaluates`].
 pub(super) struct Halfway(RrStuff, RrDone);
 
@@ -1509,6 +1557,7 @@ pub(super) fn evaluates(list: &ID3D12GraphicsCommandList7, input: &Inputs, Halfw
     let done = evaluate_rr(list, ngx, input, rr_raw_route(), guides, &stuff, bound);
     turn(list, &turns.iter().rev().map(Turn::back).collect::<Vec<_>>());
     super::rrhit::took(done.is_ok());
+    note(input, done.is_ok());
     IN_A_ROW.store(if done.is_ok() { IN_A_ROW.load(Relaxed) + 1 } else { 0 }, Relaxed);
     done.map_err(|fail| {
         note_rr_fallback(fail.permanent(), fail.why());
@@ -1911,6 +1960,14 @@ fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_pictures_are_told_in_one_line() {
+        let of = |x: f32, reset, rr| Given { jitter: [x, -0.25], ms: 30.0 + x, reset, rr };
+        let line = said(&[of(0.0, true, false), of(0.5, false, true), of(0.0, false, true)]);
+        assert!(line.starts_with("the last 3 pictures: 2 different shifts (newest first 0.000 -0.250, 0.500 -0.250, 0.000 -0.250), 1 resets, 2 by Ray"), "{line}");
+        assert!(line.ends_with("30.0 to 30.5 ms each"), "{line}");
+    }
 
     #[test]
     fn quality_follows_the_ratio_and_dlaa_is_only_native() {
