@@ -87,6 +87,9 @@ impl Wait {
     /// Everything before, for everything after.
     pub(crate) const FULL: Wait = Wait { sync: [ALL; 2], access: [COMMON; 2] };
 
+    /// Behind a dispatch, for another that writes the same memory.
+    pub(crate) const REWRITTEN: Wait = Wait { sync: [COMPUTE; 2], access: [WRITTEN; 2] };
+
     /// Behind a copy, for whatever comes.
     pub(crate) const COPIED: Wait = Wait { sync: [COPY, ALL], access: [COPIES, COMMON] };
 
@@ -259,6 +262,7 @@ mod tests {
         let w = |s0, s1, a0, a1| Wait::of([s0, s1], [a0, a1]);
         // Shaders wrote, shaders read.
         assert_eq!(w(COMPUTE, PIXEL, WRITTEN, READ), Some(Wait { sync: [COMPUTE, PIXEL], access: [WRITTEN, READ] }));
+        assert_eq!(w(COMPUTE, COMPUTE, WRITTEN, WRITTEN), Some(Wait::REWRITTEN));
         // Nothing waits, or nothing is waited for.
         assert_eq!(w(0, COMPUTE, NO_ACCESS, READ), None);
         assert_eq!(w(COMPUTE, 0, WRITTEN, NO_ACCESS), None);
