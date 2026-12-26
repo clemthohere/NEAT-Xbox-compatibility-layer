@@ -1,0 +1,68 @@
+# Rain by day is as dark as dusk under the closed sky: about fifty times less light than under the title's own, of which the exposure gives back two
+# thirds. Which number of the engine's brings grey daylight back, and how much of it? Needs no build of its own: any from build 9 on can run it.
+#   LARP_SCENE_END=quit
+# The camera, the clock and the weather are the same for all; the exposure has 25 seconds each time. To be compared with "title": the ground and the
+# walls should come near it, without its white opening in the sky. Lamps must not burn out, and nothing may get a sharp shadow.
+#   title              the title's own rain, its sky open
+#   now                as it is
+#   sun-10, sun-50     the sun that lights the sky above the clouds, so many times as strong; what falls on the ground stays (0xAB493F0, 0xAB48D4C)
+#   clouds-10, -50     the light of the sky inside the clouds (0xAB495EC); "-later" is 20 seconds on: does it go on growing?
+#   clouds-50-ground   and twice the sky's light on the ground and the walls (0xAB48E00)
+#   exposure           one stop more, for comparison: lamps burn out (0xAB499AC)
+#   storm, storm-clouds-50, storm-sun-50   the thunderstorm, which the title wants dark
+empty on
+go street -652.87 -182.82 2.39 0
+clock 12:00
+weather rain
+set rain_fix off
+camera -652.87 -185.7 3.9 -6 0
+wait 90
+ready 60
+clock 12:00
+wait 5
+shot title
+set rain_fix on
+wait 60
+clock 12:00
+wait 25
+shot now
+set timecycle 0xAB493F0 x10
+set timecycle 0xAB48D4C x0.1
+wait 25
+shot sun-10
+set timecycle 0xAB493F0 x50
+set timecycle 0xAB48D4C x0.02
+wait 25
+shot sun-50
+set timecycle off
+clock 12:00
+set timecycle 0xAB495EC x10
+wait 25
+shot clouds-10
+set timecycle 0xAB495EC x50
+wait 25
+shot clouds-50
+wait 20
+shot clouds-50-later
+set timecycle 0xAB48E00 x2
+wait 15
+shot clouds-50-ground
+set timecycle off
+clock 12:00
+set timecycle 0xAB499AC 1
+wait 25
+shot exposure
+set timecycle off
+weather thunderstorm
+wait 45
+clock 12:00
+wait 5
+shot storm
+set timecycle 0xAB495EC x50
+wait 25
+shot storm-clouds-50
+set timecycle off
+set timecycle 0xAB493F0 x50
+set timecycle 0xAB48D4C x0.02
+wait 25
+shot storm-sun-50
