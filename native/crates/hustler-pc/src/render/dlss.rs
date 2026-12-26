@@ -170,9 +170,9 @@ fn rr_raw_route() -> RrRawRoute {
 /// `engine::reflections`, asked for at the engine's install and at each frame's begin: at a change of any of
 /// those settings the engine is asked to make its pictures anew, and the change counts from there on. Whether
 /// every ray is traced then is the `reflection_rays` setting's (`engine::reflections::ask`), picked up at the
-/// engine's next frame. (Path traced light has reflections of its own.)
+/// engine's next frame. (Path traced light has reflections of its own, once it is there.)
 pub(crate) fn own_rays() -> bool {
-    active() && !super::paths::on() && rr_wanted() && !RR_BROKEN.load(Relaxed) && rr_raw_route().raw_reflections
+    active() && !super::paths::ready() && rr_wanted() && !RR_BROKEN.load(Relaxed) && rr_raw_route().raw_reflections
 }
 
 /// Whether the recorder notes G-buffer binds now ([`RR_WATCHING`]).

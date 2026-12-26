@@ -56,9 +56,9 @@ impl Size {
         let hints = stuff + n * 4;
         let seen = hints + HINTS * (16 + 512 + 512 + 32) + n * 4;
         let glass = seen + 256 + n / 4 * 16 + 16384 * 16 + n / 4 * 3 + 49152 + 17664 + 133120;
-        let rise = glass + 256 + n * 36 + n / 8 + 8192 + 4096;
+        let rise = glass + 256 + n * 20 + n / 8 + 8192 + 4096;
         let sea = rise + 16 + n / 4 + 16384;
-        Areas { face: FACE, light: FACE + n * 16, mirrored: FACE + n * 24, sun: FACE + n * 36, stuff, rise, sea, end: sea + 256 + n * 16 }
+        Areas { face: FACE, light: FACE + n * 16, mirrored: FACE + n * 24, sun: FACE + n * 36, stuff, glass, rise, sea, end: sea + 256 + n * 16 + CELLS_LIT * 20 }
     }
 }
 
@@ -73,6 +73,8 @@ pub(crate) struct Areas {
     pub(crate) sun: u64,
     /// What is woven or velvet, 4 bytes.
     pub(crate) stuff: u64,
+    /// Glass in front of the picture.
+    pub(crate) glass: u64,
     /// Where the light of each tile comes from.
     pub(crate) rise: u64,
     /// Water in front of the picture.
@@ -225,6 +227,25 @@ pub(crate) fn hindered() -> Option<&'static str> {
     if !on() {
         return None;
     }
+    unready().or_else(|| {
+        if crate::engine::reflections::full() {
+            // (Asked for as soon as the rest is there: [`ready`].)
+            Some("waiting for the engine's reflections to rest")
+        } else if !super::rrhit::taken() {
+            Some("waiting for Ray Reconstruction")
+        } else {
+            None
+        }
+    })
+}
+
+/// Ours is wanted, and nothing that lasts is in its way: the engine's own reflections need not be fine any more. Until then the player has them.
+pub(crate) fn ready() -> bool {
+    on() && unready().is_none()
+}
+
+/// What keeps ours away for longer than a few frames.
+fn unready() -> Option<&'static str> {
     if let Some(why) = REFUSED.get() {
         Some(why)
     } else if !super::dlss::active() {
@@ -235,8 +256,6 @@ pub(crate) fn hindered() -> Option<&'static str> {
         Some("the picture is too large: lower the upscaler mode")
     } else if !there().is_some_and(|(world, _)| super::rrdecode::paths_ready(world.size)) {
         Some("getting ready, longer the first time")
-    } else if !super::rrhit::taken() {
-        Some("waiting for Ray Reconstruction")
     } else {
         None
     }
@@ -513,11 +532,13 @@ mod tests {
             let seen = hinted + n * 4 + 16384 * 32;
             let even = seen + 256 + n / 4 * 16 + 16384 * 16;
             let shore = even + n / 4 * 3 + 49152 + 17664;
-            let fit = shore + 133120 + 256 + n * 36;
+            let glass = shore + 133120;
+            let fit = glass + 256 + n * 20;
             let rise = fit + n / 8 + 8192 + 4096;
             let water = rise + 16 + n / 4 + 16384;
             let a = size.areas();
-            assert_eq!([a.face, a.light, a.mirrored, a.sun, a.stuff, a.rise, a.sea, a.end], [65536, light, glow, sun, stuff, rise, water, water + 256 + n * 16]);
+            assert_eq!([a.face, a.light, a.mirrored, a.sun, a.stuff], [65536, light, glow, sun, stuff]);
+            assert_eq!([a.glass, a.rise, a.sea, a.end], [glass, rise, water, water + 256 + n * 16 + 131072 * 20]);
             assert!(a.end < 1 << 32, "the programs count its bytes in 32 bits");
         }
     }

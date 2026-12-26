@@ -57,6 +57,11 @@ static REQUEST: AtomicUsize = AtomicUsize::new(0);
 static BEGINS: AtomicUsize = AtomicUsize::new(0);
 static ANEW: AtomicUsize = AtomicUsize::new(0);
 
+/// The engine's reflections are at full size now.
+pub(crate) fn full() -> bool {
+    FULL.load(Relaxed)
+}
+
 /// The player's choice: 0 the engine's way, else every ray traced.
 pub(crate) fn ask(which: Option<f64>) {
     ALL.store(which != Some(0.0), Relaxed);

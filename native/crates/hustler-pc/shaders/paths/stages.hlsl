@@ -23,10 +23,7 @@
 #define PART (((mode >> 24) & 3u) * PIXELS)
 #define KNOWN 0x10000000u
 #define OF_CELL 0x20000000u                    // not of a pixel: of a cell of the light cache, by its place in OFF_TODO
-// For each cell that gets light: the place its rays start from (what they meet
-// moves the cells' own), then where they are in the row.
-#define OFF_FROM (OFF_GLOW + PIXELS * 2u)
-#define OFF_FIRST (OFF_FROM + TODO_MAX * 16u)
+#define CELL_RAYS 4u                           // for each cell of the light cache that gets light
 #define OFF_LEAVES OFF_GLOW                    // the lists of "shade": written
 #define OFF_GOING (OFF_GLOW + PIXELS * 4u)     // over by "settle"
 // The rays that "shade" leaves to "shadeHeavy", from the end of the same place on. No
@@ -37,7 +34,9 @@
 uint rowOf(uint3 group, uint lane) { return (group.y * 256u + group.x) * 64u + lane; }
 uint3 groupsFor(uint n) { uint g = (n + 63u) / 64u; return uint3(min(g, 256u), (g + 255u) / 256u, 1u); }
 uint3 packsFor(uint n) { uint g = (n + PACK - 1u) / PACK; return uint3(min(g, 256u), (g + 255u) / 256u, 1u); }
-uint inPart() { uint n = min(world.Load(OFF_RAYS), RAYS); return n > PART ? min(n - PART, PIXELS) : 0u; }
+// The cells' rays are the first in the row, then come the picture's.
+uint cellRays() { return CELL_RAYS * min(world.Load(OFF_CACHE), TODO_MAX); }
+uint inPart() { uint n = min(cellRays() + world.Load(OFF_RAYS), RAYS); return n > PART ? min(n - PART, PIXELS) : 0u; }
 void seedFor(uint2 ray, uint stage)
 {
     uint own = ray.x & ~KNOWN;
@@ -105,15 +104,12 @@ void tallyMore()
     dump.Store3(SORTED_HEAVY, uint3(min(world.Load(OFF_RAYS + 32u), PIXELS), 1u, 1u));
 }
 
-// The row empty again, for the next to fill it.
-[RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void tallyNone() { world.Store(OFF_RAYS, 0u); }
-
 // ----------------------------------------------------------- the light cache
 // The cells that get new light in this frame (cache.hlsli, "cellsFind"): their
-// rays go the same way as those of the picture, before them.
-struct Cell { float count; uint cell, turns; // "count": for how many turns these rays stand
+// rays go in one row with those of the picture. What they find is on the cells for
+// the next frame: a run of rays of their own before the picture's cost four times
+// as much, and what a new cell takes over from the one before it hides the wait.
+struct Cell { float count; uint cell; // "count": for how many turns these rays stand
     float3 p, n; float size, sure; uint4 was, was1; };
 bool cellAsked(uint at, bool aimed, out Cell c)
 {
@@ -130,8 +126,8 @@ bool cellAsked(uint at, bool aimed, out Cell c)
     if (!all(isfinite(asfloat(c.was.xyz))) || !all(isfinite(asfloat(c.was1.xyz)))) c.sure = 0.0;
     // One that was not lit for long has forgotten most of it.
     if (((gTick - (c.was.w >> 16)) & 65535u) > 90u) c.sure = min(c.sure, 2.0);
-    // Four rays each time, that count as one turn: less noise, not later.
-    c.turns = 4u; c.count = c.sure < CELL_SURE ? 4.0 : 1.0;
+    // All rays of a time count as one turn: less noise, not later.
+    c.count = c.sure < CELL_SURE ? 4.0 : 1.0;
     return all(isfinite(c.p));
 }
 [RootSignature(RS)]
@@ -141,13 +137,14 @@ void cellsAim(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     header();
     uint at = (group.y * 64u + group.x) * 64u + lane;
     if (at - lane >= min(world.Load(OFF_CACHE), TODO_MAX)) return;
+    if (at >= min(world.Load(OFF_CACHE), TODO_MAX)) return;
     Cell c;
-    uint n = cellAsked(at, false, c) ? c.turns : 0u;
-    uint all_ = WaveActiveSum(n), first = 0u, before = WavePrefixSum(n);
-    if (all_ && WaveIsFirstLane()) world.InterlockedAdd(OFF_RAYS, all_, first);
-    first = WaveReadLaneFirst(first) + before;
-    if (!n) return;
-    world.Store(OFF_FIRST + at * 4u, first);
+    if (!cellAsked(at, false, c))
+    {
+        // (Its place in the row stays empty: nothing traces what is known.)
+        [unroll] for (uint e = 0; e < CELL_RAYS; e++) world.Store2(rayAt(at * CELL_RAYS + e), uint2(at | OF_CELL | KNOWN, 0u));
+        return;
+    }
     gSeed = hash32(c.cell * 0x9e3779b1u + 0x3c6ef372u) ^ hash32(gTick >> 10u);
     gDimension = 0u;
     uint level, hint = USE_HINTS ? hintAt(asfloat(world.Load3(OFF_FROM + at * 16u)), c.n, length(c.p), false) : NO_HINT;
@@ -156,8 +153,8 @@ void cellsAim(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (hint != NO_HINT) { [loop] for (uint b = 0; b < 64u; b++) { worths[b] = asfloat(world.Load(OFF_HINT_WAY + hint * 512u + b * 8u)) * hintFaces(hintWay(b, 0.5), c.n); sum_ += worths[b]; } }
     uint hinted = 0u;
     if (hint != NO_HINT && sum_ > 1e-12 && isfinite(sum_)) { hinted = hint << 18 | asuint(sum_) >> 13; sum_ = hintTotal(hinted); }
-    world.Store(OFF_FIRST + TODO_MAX * 4u + at * 4u, hinted);
-    [loop] for (uint i = 0; i < n; i++)
+    world.Store(OFF_WENT + at * 4u, hinted);
+    [loop] for (uint i = 0; i < CELL_RAYS; i++)
     {
         float2 u = rnd2();
         float3 d;
@@ -169,7 +166,7 @@ void cellsAim(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             d = hintWay(b, u);
         }
         else d = cosineSample(c.n, u);
-        world.Store2(rayAt(first + i), uint2(at | i << 25 | OF_CELL, packNormal(d)));
+        world.Store2(rayAt(at * CELL_RAYS + i), uint2(at | i << 25 | OF_CELL, packNormal(d)));
     }
 }
 [RootSignature(RS)]
@@ -185,14 +182,14 @@ void cellsSettle(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     gSeed = hash32(c.cell * 0x9e3779b1u + 0x1b873593u) ^ hash32(gTick >> 10u);
     gDimension = 0u;
     float3 before = asfloat(c.was.xyz), before1 = asfloat(c.was1.xyz), sun = 0.0, rest = 0.0;
-    float sure = c.sure, turns = float(c.turns);
+    float sure = c.sure, turns = float(CELL_RAYS);
     // Only what no light is gets cut: beside a lamp close to its wall rays often find a
     // thousand times what is usual, and all places that wall lights went without it.
     float top = 8.0 * clampMax * gLevel / max(gCam.exposure, 1e-20);
-    uint first = world.Load(OFF_FIRST + at * 4u), hinted = USE_HINTS ? world.Load(OFF_FIRST + TODO_MAX * 4u + at * 4u) : 0u;
+    uint first = at * CELL_RAYS, hinted = USE_HINTS ? world.Load(OFF_WENT + at * 4u) : 0u;
     gWorth = 0.5 * INV_PI * gCam.exposure / gLevel;
-    sun = direct<4>(c.p, c.n, c.n, c.turns, min(0.09 * c.size * c.size, 1.0), false);
-    [loop] for (uint i = 0; i < c.turns; i++)
+    sun = direct<4>(c.p, c.n, c.n, CELL_RAYS, min(0.09 * c.size * c.size, 1.0), false);
+    [loop] for (uint i = 0; i < CELL_RAYS; i++)
     {
         float3 came = unpack9(world.Load(foundAt(first + i))) / gCam.exposure;
         if (hinted)
@@ -257,9 +254,9 @@ uint waysAsked(Pixel s) { return min(samples * (s.person && s.z < 14.0 ? 2u : 1u
 // at 1712 x 960, where that room is its bound (2.6): a finer picture needs fewer
 // for each, not more.
 #ifdef BIG
-uint rayShare() { return clamp(gFull.x * gFull.y / 8u * 21u, 4194304u, RAYS); }
+uint rayShare() { return min(clamp(gFull.x * gFull.y / 8u * 21u, 4194304u, RAYS), RAYS - cellRays()); }
 #else
-uint rayShare() { return RAYS; }
+uint rayShare() { return RAYS - cellRays(); }
 #endif
 uint waysOf(Pixel s, uint2 at)
 {
@@ -273,8 +270,8 @@ uint waysOf(Pixel s, uint2 at)
 bool beamsAsked() { return world.Load(OFF_SLOT + 1040u) + 1u == gTick && world.Load(896) == 1u && all(world.Load2(900) == gFull); }
 groupshared uint gsWant, gsFrom, gsAsked;
 groupshared uint gsHintPick[2], gsHint[2];
-groupshared float3 gsHintAt[2], gsHintNormal[2], gsHintWay[64];
-groupshared float gsHintWorth[128];
+groupshared float3 gsHintAt[2], gsHintNormal[2];
+groupshared float4 gsHintWay[128]; // the way; what it is worth
 bool hintFits(uint which, float3 p, float3 n, float z) { return gsHint[which] != NO_HINT && dot(n, gsHintNormal[which]) > 0.5 && abs(dot(p - gsHintAt[which], gsHintNormal[which])) < 0.02 * z + 0.1; }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -315,8 +312,7 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
         gsHint[1] = hintNear(gsHintAt[0], gsHintNormal[0], length(gsHintAt[0]), hash32(turn + 7u));
     }
     GroupMemoryBarrierWithGroupSync();
-    gsHintWay[lane] = hintWay(lane, 0.5);
-    [unroll] for (uint v = 0; v < 2u; v++) gsHintWorth[v * 64u + lane] = gsHint[v] == NO_HINT ? 0.0 : asfloat(world.Load(OFF_HINT_WAY + gsHint[v] * 512u + lane * 8u));
+    [unroll] for (uint v = 0; v < 2u; v++) gsHintWay[v * 64u + lane] = float4(hintWay(lane, 0.5), gsHint[v] == NO_HINT ? 0.0 : asfloat(world.Load(OFF_HINT_WAY + gsHint[v] * 512u + lane * 8u)));
     GroupMemoryBarrierWithGroupSync();
     uint2 mine[9];
     uint2 done = 0u; // what plants of the picture alone gave, for the last ray that met some
@@ -338,12 +334,16 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
             rest = recallPath(s, way, far, face, had, stands, age);
         }
         uint ways = waysOf(s, id.xy), count = 2u * ways, hinted = 0u;
-        float all_ = 0.0;
+        float all_ = 0.0, rows[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
         uint which = hash32(index ^ gTick * 0x9e3779b9u) >> 31;
         if (!hintFits(which, its, itsNormal, z)) which = hintFits(which ^ 1u, its, itsNormal, z) ? which ^ 1u : 2u;
         if (which < 2u)
         {
-            [loop] for (uint b = 0; b < 64u; b++) all_ += gsHintWorth[which * 64u + b] * hintFaces(gsHintWay[b], s.n);
+            [unroll] for (uint r = 0; r < 8u; r++)
+            {
+                [unroll] for (uint b = 0; b < 8u; b++) { float4 v = gsHintWay[which * 64u + r * 8u + b]; rows[r] += v.w * hintFaces(v.xyz, s.n); }
+                all_ += rows[r];
+            }
             if (all_ > 1e-12 && isfinite(all_)) { hinted = gsHint[which] << 18 | asuint(all_) >> 13; all_ = hintTotal(hinted); }
         }
         if (USE_HINTS) world.Store(OFF_HINTED + index * 4u, hinted);
@@ -371,8 +371,10 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
                 if (kind == 0u && hinted && rnd() < HINT_SHARE)
                 {
                     float left = rnd() * all_;
-                    uint b = 0u;
-                    [loop] for (; b < 63u; b++) { left -= gsHintWorth[which * 64u + b] * hintFaces(gsHintWay[b], s.n); if (left < 0.0) break; }
+                    // The row of eight first, then the one in it.
+                    uint b = 0u, end;
+                    [unroll] for (uint r = 0; r < 7u; r++) if (b == r * 8u && left >= rows[r]) { left -= rows[r]; b += 8u; }
+                    [loop] for (end = b + 7u; b < end; b++) { float4 v = gsHintWay[which * 64u + b]; left -= v.w * hintFaces(v.xyz, s.n); if (left < 0.0) break; }
                     d = hintWay(b, u);
                 }
                 float nl = dot(d, s.n);
@@ -404,7 +406,7 @@ void aim(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group 
         InterlockedAdd(gsAsked, (2u * n * waysAsked(s) + ways) / (2u * ways));
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u) { uint from = 0u; if (gsWant) world.InterlockedAdd(OFF_RAYS, gsWant, from); gsFrom = from; if (gsAsked) world.InterlockedAdd(OFF_RAYS + 24u, gsAsked, from); }
+    if (lane == 0u) { uint from = 0u; if (gsWant) world.InterlockedAdd(OFF_RAYS, gsWant, from); gsFrom = cellRays() + from; if (gsAsked) world.InterlockedAdd(OFF_RAYS + 24u, gsAsked, from); }
     GroupMemoryBarrierWithGroupSync();
     if (!known) return;
     // No room for more: this pixel does without in this frame. "settle" has to know
@@ -657,7 +659,7 @@ void settle(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 gro
         world.Store(OFF_PATH + 400u, gTick);
         if (KEEP_PATHS) world.Store(OFF_SLOT + 1032u + 4u * (gTick & 1u), gTick);
         uint unused;
-        world.InterlockedAdd(OFF_CNT, min(world.Load(OFF_RAYS), RAYS), unused);
+        world.InterlockedAdd(OFF_CNT, min(cellRays() + world.Load(OFF_RAYS), RAYS), unused);
     }
     if (any(id.xy >= gFull)) return;
     uint index = id.y * gFull.x + id.x, side = gTick & 1u;

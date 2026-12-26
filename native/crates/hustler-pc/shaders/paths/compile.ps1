@@ -17,7 +17,6 @@ path skin skin
 path fog fog
 stages tally tally
 stages tallyMore tallyMore
-stages tallyNone tallyNone
 stages cellsAim cellsAim
 stages cellsSettle cellsSettle
 stages hints hints
@@ -79,7 +78,6 @@ pane waterPut waterPut -DPUT -DWATER
 glass glassFind glassFind
 glass glassTally glassTally
 glass glassTrace glassTrace
-glass glassMix glassMix
 glass waterFind waterFind -DWATER
 glass waterTally waterTally -DWATER
 glass waterTrace waterTrace -DWATER
