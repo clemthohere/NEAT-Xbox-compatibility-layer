@@ -90,7 +90,7 @@ const PACKAGES: &[Package] = &[
                 "66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40",
             ),
             Member::new(
-                "LICENSE.txt",
+                "sdl3-license.txt",
                 "LICENSE.txt",
                 "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
             ),
@@ -555,6 +555,16 @@ mod tests {
         assert!(!theirs(crate::updater::REPO), "{}", crate::updater::REPO);
         for (name, url) in crate::COMMUNITY_LINKS {
             assert!(!theirs(url), "{name}: {url}");
+        }
+    }
+
+    /// What get-runtimes.ps1 puts there is what the launcher looks for: the same files under the same names.
+    #[test]
+    fn the_script_installs_the_same_files() {
+        let script = include_str!("../../../scripts/get-runtimes.ps1").to_ascii_lowercase();
+        for member in PACKAGES.iter().flat_map(|package| package.members) {
+            let line = format!("'{}' '{}'", member.name, member.sha256).to_ascii_lowercase();
+            assert!(script.contains(&line), "{}", member.name);
         }
     }
 
