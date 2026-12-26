@@ -33,7 +33,6 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("dark_edges", "off"),
     ("heat_haze", "off"),
     ("first_person", "off"),
-    ("neural_rendering", "off"),
     // [untested]
     ("desired_fps", "60"),
     ("global_illumination_quality", "high"),
@@ -681,7 +680,7 @@ mod tests {
     fn default_settings_validate_round_trip_and_seed_only_when_missing() {
         let temp = tempfile::tempdir().unwrap();
         let expected = default_values();
-        assert_eq!(expected.len(), 46);
+        assert_eq!(expected.len(), 45);
 
         let seeded = load_or_seed(temp.path()).unwrap();
         assert_eq!(seeded, expected);

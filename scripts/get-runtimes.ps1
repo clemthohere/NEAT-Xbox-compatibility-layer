@@ -5,12 +5,12 @@ Downloads and verifies the Windows x64 runtimes from their publishers.
 Directory containing neat.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install as an array or comma-separated list.
-Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
-Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
+Defaults to D3D12, DLSS, Streamline, FSR, XeSS, and SDL3.
+Use DLSSRR to install Ray Reconstruction.
 .EXAMPLE
-.\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
+.\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,SDL3
 .EXAMPLE
-.\scripts\get-runtimes.ps1 -Components DLSSRR,DLSSINT8
+.\scripts\get-runtimes.ps1 -Components DLSS,DLSSRR
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Destination F:\Games\larp-60fps -WhatIf
 #>
@@ -19,9 +19,9 @@ param(
     [string]$Destination,
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
+        'D3D12', 'DLSS', 'DLSSRR', 'Streamline', 'FSR', 'XeSS', 'SDL3' -like "$word*"
     })]
-    [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
+    [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
 )
 
@@ -72,23 +72,6 @@ $runtimes = @{
             (New-RuntimeFile 'nvngx_dlssd.dll' 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee')
         )
     }
-    DLSSINT8 = @{
-        Label = 'DLSS INT8 Accelerator 0.4.3-bugfix2'
-        Folder = 'dlss-int8'
-        Archive = 'https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip'
-        ArchiveSha256 = '032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860'
-        Files = @(
-            (New-RuntimeFile 'dlssg_sm86.dll' '898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56' 'version.dll')
-            (New-RuntimeFile 'dlssg_sm86/backend/sm86_backend.dll' '2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb')
-            (New-RuntimeFile 'dlssg_sm86/kernels/fg_kernels.dll' '1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3')
-            (New-RuntimeFile 'dlssg_sm86/runtime/nvngx_dlssg.dll' 'cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72')
-            (New-RuntimeFile 'dlssg_sm86/sr/nvngx_dlss.dll' '858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2')
-            (New-RuntimeFile 'dlssg_sm86/sr/sr_kernels.dll' 'da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c')
-            (New-RuntimeFile 'dlssg_sm86/rr/nvngx_dlssd.dll' '8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf')
-            (New-RuntimeFile 'dlssg_sm86/rr/rr_kernels.dll' '66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a')
-            (New-RuntimeFile 'THIRD_PARTY_NOTICES.txt' '4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9')
-        )
-    }
     Streamline = @{
         Label = 'NVIDIA Streamline 2.14.16'
         Folder = 'streamline'
@@ -106,15 +89,6 @@ $runtimes = @{
             (New-RuntimeFile '3rd-party-licenses.md' 'CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA')
             (New-RuntimeFile 'nvngx_dlss.license.txt' '3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294' 'bin/x64/nvngx_dlss.license.txt')
             (New-RuntimeFile 'reflex.license.txt' 'EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE' 'bin/x64/reflex.license.txt')
-        )
-    }
-    MFG = @{
-        Label = 'Universal MFG-Unlocker 1.7.3 (dashdogy/MFG-Unlocker)'
-        Folder = 'mfg'
-        Archive = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
-        ArchiveSha256 = '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222'
-        Files = @(
-            (New-RuntimeFile 'MFGUnlocker.dll' 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C')
         )
     }
     FSR = @{
