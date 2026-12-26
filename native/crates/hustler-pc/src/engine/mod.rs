@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod batch_contexts;
+mod beside;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
@@ -129,6 +130,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         title_pools::install(base);
         hair::install(base);
         mirror_trees::install(base);
+        beside::install(base);
         occlusion::install(base);
         water_order::install(base, image_bytes(base));
     }
