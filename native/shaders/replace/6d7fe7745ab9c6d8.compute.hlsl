@@ -485,7 +485,7 @@ void comp_main()
                 float _829 = _826 * clamp(_827, 0.0f, 1.0f);
                 float _830 = _829 + _824;
                 // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
-                mirror_leaves_ray(_67_m0[0u].xy, _191, _623);
+                mirror_leaves_ray(_67_m0[0u].xy, _623);
                 uint _832 = mirror_leaves_holes(uint(ceil(_830)));
                 uint _857;
                 if (!mirror_leaves_on && ((1u == (1u & (_266 >> 27u))) ? (!(0u != _832)) : true))
@@ -1019,7 +1019,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_742), rq_ray);
+                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
                                                     // The title's stop (console 0xD44-0xD6C): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
@@ -2724,7 +2724,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene1, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_742), rq_ray);
+                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0x2530-0x2538, 0x26F4): a pass a candidate; the query goes on while the cap
@@ -3590,7 +3590,7 @@ void comp_main()
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_742), rq_ray);
+                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // The title's stop (console 0x62A8-0x62B0, 0x646C): a pass a candidate; the query goes on while the cap
@@ -5343,7 +5343,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_742), rq_ray);
+                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
                                                     // The title's stop (console 0x39D4-0x39FC): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
@@ -5458,7 +5458,7 @@ void comp_main()
                                                                     float4 _3233 = asfloat(uint4(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, _3220 * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_3220 + 1u) * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_3220 + 2u) * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_3220 + 3u) * 4 + 0))));
                                                                     float _3236 = _3233.z;
                                                                     uint _3237 = asuint(_3236);
-                                                                    float _3244 = mirror_leaves_limit(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 84u) >> 2u) * 4 + 0))), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_3165 >> 2u) * 4 + 0)));
+                                                                    float _3244 = asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 84u) >> 2u) * 4 + 0)));
                                                                     uint _3355;
                                                                     if (_3069)
                                                                     {
@@ -7012,7 +7012,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene1, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_742), rq_ray);
+                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0x50C8-0x50D0, 0x528C): a pass a candidate; the query goes on while the cap
@@ -7136,7 +7136,7 @@ void comp_main()
                                                                         float4 _7534 = asfloat(uint4(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, _7521 * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_7521 + 1u) * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_7521 + 2u) * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_7521 + 3u) * 4 + 0))));
                                                                         float _7537 = _7534.z;
                                                                         uint _7538 = asuint(_7537);
-                                                                        float _7545 = mirror_leaves_limit(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 84u) >> 2u) * 4 + 0))), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_7469 >> 2u) * 4 + 0)));
+                                                                        float _7545 = asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 84u) >> 2u) * 4 + 0)));
                                                                         uint _7656;
                                                                         if (_7371)
                                                                         {
@@ -7809,7 +7809,7 @@ void comp_main()
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_742), rq_ray);
+                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // The title's stop (console 0x79D8-0x79E0, 0x7B9C): a pass a candidate; the query goes on while the cap
@@ -7918,7 +7918,7 @@ void comp_main()
                                                                                     float4 _10567 = asfloat(uint4(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, _10554 * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_10554 + 1u) * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_10554 + 2u) * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_10554 + 3u) * 4 + 0))));
                                                                                     float _10570 = _10567.z;
                                                                                     uint _10571 = asuint(_10570);
-                                                                                    float _10578 = mirror_leaves_limit(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 84u) >> 2u) * 4 + 0))), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_10502 >> 2u) * 4 + 0)));
+                                                                                    float _10578 = asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 84u) >> 2u) * 4 + 0)));
                                                                                     uint _10689;
                                                                                     if (_10406)
                                                                                     {

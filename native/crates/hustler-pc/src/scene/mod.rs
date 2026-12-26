@@ -78,7 +78,7 @@ enum Step {
 }
 
 /// What `set` takes besides the player's settings.
-const MIRRORS: &str = "mirror_leaves";
+const MIRRORS: &str = "mirror_levels";
 const TIMECYCLE: &str = "timecycle";
 
 /// The keys a scene can press, by name.
@@ -1035,7 +1035,7 @@ mod tests {
             match parse(&std::fs::read_to_string(&file).unwrap()) {
                 Err(why) => wrong.push(format!("{}: {why}", file.display())),
                 Ok(steps) => wrong.extend(steps.iter().filter_map(|step| match step {
-                    Step::Set(key, value) if key == MIRRORS => crate::render::mirror_leaves::said(value).is_none().then(|| format!("{}: {value}", file.display())),
+                    Step::Set(key, value) if key == MIRRORS => crate::render::mirror_leaves::levels(value).err().map(|why| format!("{}: {why}", file.display())),
                     Step::Set(key, value) if key == TIMECYCLE => (!crate::engine::timecycle::can_be(value)).then(|| format!("{}: {value}", file.display())),
                     Step::Set(key, value) => Some(format!("{}: {}", file.display(), crate::settings::named(key, value).err()?)),
                     _ => None,

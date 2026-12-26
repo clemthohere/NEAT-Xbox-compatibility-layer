@@ -448,7 +448,7 @@ void comp_main()
                 float _876 = _873 * clamp(_874, 0.0f, 1.0f);
                 float _877 = _876 + _871;
                 // Ours, here, in the test below and at the leaves' pictures: leaves in mirrors (mirror_leaves.hlsli).
-                mirror_leaves_ray(_65_m0[0u].xy, _189, _657);
+                mirror_leaves_ray(_65_m0[0u].xy, _657);
                 uint _879 = mirror_leaves_holes(uint(ceil(_877)));
                 uint _915;
                 if (!mirror_leaves_on && ((1u == (1u & (_262 >> 27u))) ? (!(0u != _879)) : true))
@@ -786,7 +786,7 @@ void comp_main()
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_800), rq_ray);
+                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
                                             while (rq.Proceed())
                                             {
                                                 // The title's stop (console 0x1E4C, v_cmp_le_u32 s67, v21; s67 = cb +0x1AC, _1005): a lane whose count has
@@ -2314,7 +2314,7 @@ void comp_main()
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            rq.TraceRayInline(scene0, mirror_leaves_flags(RAY_FLAG_CULL_BACK_FACING_TRIANGLES), mirror_leaves_mask(_800), rq_ray);
+                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
                                             while (rq.Proceed())
                                             {
                                                 // The title's stop (console 0x35B4, v_cmp_le_u32 s67, v21; s67 = cb +0x1AC, _1005): a lane whose count has
@@ -2469,7 +2469,7 @@ void comp_main()
                                                                 uint _4078 = asuint(_4077);
                                                                 uint _4080 = _3974 + 84u;
                                                                 uint _4082 = _4080 + _4023;
-                                                                float _4089 = mirror_leaves_limit(asfloat(heap_ByteAddressBuffer(_4027).Load<uint>((min(((_4082 < _4023) ? _4080 : _4082), 2147483584u) >> 2u) * 4 + 0)), heap_ByteAddressBuffer(_4027).Load<uint>((min((((_4082 < _4023) ? _4080 : _4082) - 84u), 2147483584u) >> 2u) * 4 + 0));
+                                                                float _4089 = asfloat(heap_ByteAddressBuffer(_4027).Load<uint>((min(((_4082 < _4023) ? _4080 : _4082), 2147483584u) >> 2u) * 4 + 0));
                                                                 uint _4209;
                                                                 if (_3873)
                                                                 {

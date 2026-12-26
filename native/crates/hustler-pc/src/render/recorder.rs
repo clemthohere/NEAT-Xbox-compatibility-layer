@@ -694,6 +694,8 @@ pub(crate) struct Recorder {
     frame: u64,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
     beside: Map<(u64, u32), (u64, u64)>,
+    /// The last of [`Self::narrower`] in this list: whose they are, with which width, and where.
+    narrow: Option<(u64, u32, u64)>,
     /// Queries that have begun in this list.
     asking: Vec<Asking>,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
@@ -808,6 +810,7 @@ impl Recorder {
             went: 0,
             frame: 0,
             beside: Map::default(),
+            narrow: None,
             asking: Vec::new(),
             piece: (0, PIECE),
             ring: (0, BLOCK),
@@ -934,6 +937,7 @@ impl Recorder {
         self.targets_of = None;
         self.runs.clear();
         self.beside.clear();
+        self.narrow = None;
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
         // view was then.)
         let frame = r.ends.all();
@@ -1520,6 +1524,9 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
+            }
+            if super::mirror_leaves::finer() && super::mirror_leaves::traces(hash) {
+                self.widths(pipe, &made.plan);
             }
             if super::rrhit::notes(hash)
                 && super::dlss::watching()
@@ -2459,6 +2466,60 @@ impl Recorder {
         Some(found)
     }
 
+    /// How wide the rays get that the program of this dispatch traces for mirrors ([`super::mirror_leaves`]).
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`].
+    unsafe fn widths(&mut self, pipe: Pipe, plan: &Plan) {
+        let by = plan.stages.iter().filter_map(|s| s.words.as_ref()).flat_map(|w| &w.from).find_map(|&(i, from)| match from {
+            Source::Table { slot, .. } if i == 4 => Some(slot),
+            _ => None,
+        });
+        // SAFETY: the caller's.
+        let (Some(slot), Some(roots)) = (by, unsafe { pipe.roots(self.ctx) }) else { return };
+        let (entry, places) = super::mirror_leaves::CONSTANTS;
+        let mut look = Look { recorder: self, roots };
+        super::mirror_leaves::as_wide_as([0, 1, 2].map(|i| super::rrhit::Given::constants(&mut look, slot, entry, places[i]).map_or(0.0, |w| w[0])));
+    }
+
+    /// An entry's constants once more with a narrower ray, if they are those that say how wide the rays for mirrors get: their address on the card.
+    ///
+    /// # Safety
+    /// As [`Self::stage`], for a dispatch.
+    unsafe fn narrower(&mut self, i: usize, entry: u32) -> Option<u64> {
+        use super::mirror_leaves::WIDTH_AT;
+        // SAFETY: the caller's: a record the engine wrote, and bytes the card would read; the room is as long as they are.
+        unsafe {
+            let record = self.cell(1, i, entry).record;
+            if record == 0 {
+                return None;
+            }
+            let (address, size) = Views::constants_at(record)?;
+            let (address, size) = (self.r.space.title_address(address), size.min(65536));
+            let mut width = 0f32;
+            if (size as usize) < WIDTH_AT + 4 || !self.r.space.read(address + WIDTH_AT as u64, (&raw mut width).cast(), 4) {
+                return None;
+            }
+            let ours = super::mirror_leaves::narrower(width)?;
+            // (Hundreds of programs in a row have the same.)
+            if let Some((for_address, for_width, va)) = self.narrow
+                && (for_address, for_width) == (address, ours.to_bits())
+            {
+                return Some(va);
+            }
+            let (at, to) = self.room(u64::from(size), 256);
+            if !self.r.space.read(address, to.cast(), u64::from(size)) {
+                return None;
+            }
+            to.byte_add(WIDTH_AT).write(ours.to_bits());
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("mirrors: entry {entry} of a program's table {i} says how wide the rays get: {width}, and {ours} from us"));
+            let va = self.r.views.tables.va + at;
+            self.narrow = Some((address, ours.to_bits(), va));
+            Some(va)
+        }
+    }
+
     /// `count` slots of the ring in a row.
     fn ring_slots(&mut self, count: u32) -> u32 {
         debug_assert!(count <= BLOCK);
@@ -2693,6 +2754,8 @@ impl Recorder {
                     },
                     None => 0,
                 };
+                // (A test: the pictures on what mirrors show, finer than the title has them.)
+                let va = if n == 1 && super::mirror_leaves::finer() { roots.table_at(v.slot).and_then(|i| self.narrower(i, v.entry)).unwrap_or(va) } else { va };
                 if va == 0 {
                     let c = roots.table_at(v.slot).map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
                     let says = c.and_then(|c| Views::constants_at(c.record));
