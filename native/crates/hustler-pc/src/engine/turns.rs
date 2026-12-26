@@ -3,8 +3,11 @@
 //! The cores of a chip share a cache, and what lies in the other chip's takes four times as long to come. The console's processor has all its cores
 //! near each other, so the engine's threads know nothing of it, and Windows puts them wherever there is room. But they are two groups: the update
 //! thread and the workers share what they make, and so do the threads that record, the one that gives the lists to the card, and the driver's. So once
-//! the world is drawn each group has a chip of its own ([`usual`]). On a Ryzen 9 8940HX at a noon street in 2560x1440, a frame took 22.5 ms in place
-//! of 24.6, and 99 of 100 came within 27 ms in place of 35. While the game loads, all go wherever they like.
+//! the world is drawn each group has a chip of its own ([`usual`]). On a Ryzen 9 8940HX at a noon street in 2560x1440, by turns for five minutes, a
+//! frame took 23.2 ms in place of 24.4, and 99 of 100 came within 30 ms in place of 34; on the test route 19.2 in place of 19.6, and 95 of 100 within
+//! 22.6 in place of 24.1. While the game loads, all go wherever they like.
+//!
+//! Sixteen workers beside it brought 0.1 ms more. They stay the engine's thirteen: each may have a file open, and there is room for sixteen in all.
 //!
 //! `LARP_PC_CHIPS=any` leaves them to Windows, always; `one`, `two` and `swapped` are the ways below, on any processor of more than one chip.
 //!
