@@ -82,6 +82,7 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
+    vendor: u32,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -92,6 +93,11 @@ static DRIVER: OnceLock<u64> = OnceLock::new();
 /// The driver's number as NVIDIA writes it, without the point (62147 for 621.47); 0: not known.
 pub(super) fn nvidia_driver() -> u32 {
     DRIVER.get().map_or(0, |&d| nvidia_number(d))
+}
+
+/// Whether the card is one of NVIDIA's.
+pub(super) fn is_nvidias() -> bool {
+    get().is_some_and(|c| c.vendor == driver_profile::NVIDIA)
 }
 
 fn nvidia_number(driver: u64) -> u32 {
@@ -305,7 +311,7 @@ pub(super) fn make() -> Result<(), String> {
         let _ = DRIVER.set(driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, _samplers: samplers });
         // (NVIDIA Reflex, once the device it is given to is there: where the player wants it
         // and the driver has it, and quietly where it has not. With Skodar's Streamline in
         // it defers to Streamline instead: see `super::reflex`.)

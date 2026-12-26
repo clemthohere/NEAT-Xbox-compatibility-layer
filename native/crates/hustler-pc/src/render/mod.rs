@@ -37,6 +37,7 @@ mod device;
 pub mod formats;
 pub mod joined;
 pub mod pack;
+pub(crate) mod paths;
 pub mod pipelines;
 pub mod plan;
 pub(crate) mod pool;

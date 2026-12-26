@@ -137,9 +137,10 @@ pub(crate) fn rr_broken() -> bool {
 /// dispatch while Ray Reconstruction is wanted with DLSS and not latched off, so binds go unexamined otherwise.
 static RR_WATCHING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the player asked for Ray Reconstruction (`ray_reconstruction = on`, or Beer RR composes it on).
+/// Whether the player asked for Ray Reconstruction (`ray_reconstruction = on`, or Beer RR composes it on), or for
+/// path traced light, whose rays nothing else makes a picture of ([`super::paths`]).
 pub(crate) fn rr_wanted() -> bool {
-    crate::settings::wanted(Target::RayReconstruction) == Some(1.0)
+    crate::settings::wanted(Target::RayReconstruction) == Some(1.0) || super::paths::on()
 }
 
 /// Beer RR's raw-reflections route, at its effective values (`crate::settings` composes Beer RR there): raw
@@ -168,9 +169,10 @@ fn rr_raw_route() -> RrRawRoute {
 /// not latched off, and raw reflections effectively on (Beer RR composes that on). It is the gate of
 /// `engine::reflections::size`, asked for at every dispatch (and once at the engine's install), so a change
 /// of any of those settings counts at the next dispatch; whether every ray is traced then is the
-/// `reflection_rays` setting's (`engine::reflections::ask`), picked up at the engine's next frame.
+/// `reflection_rays` setting's (`engine::reflections::ask`), picked up at the engine's next frame. (Path traced light
+/// has reflections of its own.)
 pub(crate) fn own_rays() -> bool {
-    active() && rr_wanted() && !RR_BROKEN.load(Relaxed) && rr_raw_route().raw_reflections
+    active() && !super::paths::on() && rr_wanted() && !RR_BROKEN.load(Relaxed) && rr_raw_route().raw_reflections
 }
 
 /// Whether the recorder notes G-buffer binds now ([`RR_WATCHING`]).
@@ -1061,6 +1063,7 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         transparency: resource(0x108),
     };
     let was_active = active();
+    super::paths::upscaled(render, upscale);
     RR_WATCHING.store(rr_wanted() && was_active && !RR_BROKEN.load(Relaxed), Relaxed);
     // (Reflections traced at the drawn size while the raw route is on, the engine's own sizes otherwise:
     // asked for afresh here, as the old PC renderer asks at its frame reset.)
@@ -1264,6 +1267,8 @@ struct RrDone {
     mask: bool,
     hit: bool,
     spec_mv: bool,
+    /// How quickly to follow the light: path traced light only.
+    quick: bool,
 }
 
 /// What a Ray Reconstruction dispatch needs beyond the common pictures:
@@ -1272,6 +1277,8 @@ struct RrDone {
 struct RrStuff {
     decoded: Arc<super::rrdecode::Outputs>,
     mask: Option<Arc<super::rrmask::MaskOut>>,
+    /// The light of this picture is path traced: what that knows of it.
+    paths: Option<super::paths::Guides>,
 }
 
 /// Evaluates DLSS on `list`, which is open and ours: the feature for these sizes made if it is not there yet, the pictures put in
@@ -1289,10 +1296,11 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
     let mut stuff: Option<RrStuff> = None;
     if rr_ready(ngx, input) {
         let device = super::card::get().map(|c| c.device.clone());
+        let paths = super::paths::guides();
         let made = device
             .ok_or_else(|| RrFail::Transient("DLSS: there is no device yet".into()))
             .and_then(|device| {
-                let decoded = super::rrdecode::outputs_for(&device, input.render).map_err(|e| {
+                let decoded = super::rrdecode::outputs_for(&device, input.render, paths.is_some()).map_err(|e| {
                     if e.permanent() {
                         RrFail::Permanent(e.why().into())
                     } else {
@@ -1307,7 +1315,7 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
                 } else {
                     None
                 };
-                Ok(RrStuff { decoded, mask })
+                Ok(RrStuff { decoded, mask, paths })
             });
         match made {
             Ok(got) => stuff = Some(got),
@@ -1357,6 +1365,9 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
         ] {
             rr_turns.push(uav_turn(resource, true));
         }
+        if let Some(quick) = &stuff.decoded.quick {
+            rr_turns.push(uav_turn(quick.as_raw(), true));
+        }
         if let Some(mask) = &stuff.mask {
             rr_turns.push(uav_turn(mask.resource.as_raw(), true));
         }
@@ -1387,6 +1398,9 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
                 }
                 if bound.spec_mv {
                     second.push(turn_uav_to_srv(stuff.decoded.specular_mv.as_raw()));
+                }
+                if bound.quick && let Some(quick) = &stuff.decoded.quick {
+                    second.push(turn_uav_to_srv(quick.as_raw()));
                 }
                 if bound.mask && let Some(mask) = &stuff.mask {
                     second.push(turn_uav_to_srv(mask.resource.as_raw()));
@@ -1493,7 +1507,7 @@ fn rr_dispatches(
         },
         None => super::rrdecode::Extra { hit: None, hit_size: [0; 2], mirror: false, vectors: None, water: None, water_rays: None, glass: None, glass_rays: None, bias: 0.0 },
     };
-    let hit_bound = extra.hit.is_some();
+    let hit_bound = extra.hit.is_some() || stuff.paths.is_some();
     let colour_tex = input.color_tex.as_ref().expect("hooks resolves the dispatch's colour");
     let colour_format = colour_tex.view(None, false).map(|(words, _)| words[0]).filter(|&f| f != 0).unwrap_or(colour_tex.format);
     let colour = super::rrdecode::Input { resource: colour_tex.viewed(false, 0), format: colour_format };
@@ -1519,6 +1533,7 @@ fn rr_dispatches(
         input.planes,
         input.flags & FFX_DEPTH_INVERTED != 0,
         camera,
+        stuff.paths.as_ref(),
     )
     .map_err(|e| {
         if e.permanent() {
@@ -1537,7 +1552,8 @@ fn rr_dispatches(
                 device,
                 reactive,
                 transparency,
-                input.color_tex.as_ref().map(|t| super::rrmask::Input { resource: t.viewed(false, 0), format: t.format }),
+                // (Path traced light is as noisy where it is bright as elsewhere: not past the denoiser for that.)
+                input.color_tex.as_ref().filter(|_| stuff.paths.is_none()).map(|t| super::rrmask::Input { resource: t.viewed(false, 0), format: t.format }),
                 &mask.resource,
                 input.render,
             ) {
@@ -1553,7 +1569,7 @@ fn rr_dispatches(
         }
         None => false,
     };
-    Ok(RrDone { mask: mask_bound, hit: hit_bound, spec_mv: spec_mv.is_some() })
+    Ok(RrDone { mask: mask_bound, hit: hit_bound, spec_mv: spec_mv.is_some(), quick: stuff.paths.is_some() })
 }
 
 /// The index in `made` of the feature for these sizes and kind, made on
@@ -1701,10 +1717,11 @@ fn evaluate_rr(
         std::ptr::null_mut()
     };
     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_ptr);
-    // (Both null here as in LarpSandwich Native's evaluation: no skin guide, and the combined bias
-    // mask above is the mask Ray Reconstruction is given, not a responsivity one.)
+    // (Null here as in LarpSandwich Native's evaluation: no skin guide. The combined bias mask above is
+    // the mask Ray Reconstruction is given, and a responsivity one only with path traced light.)
     map.set_resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", std::ptr::null_mut());
-    map.set_resource(c"DLSSD.ResponsivityMask", std::ptr::null_mut());
+    let quick = stuff.decoded.quick.as_ref().filter(|_| bound.quick);
+    map.set_resource(c"DLSSD.ResponsivityMask", quick.map_or(std::ptr::null_mut(), |q| q.as_raw()));
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", stuff.decoded.albedo.as_raw());
     map.set_resource(c"DLSS.Input.SpecularAlbedo", stuff.decoded.specular.as_raw());
     map.set_resource(c"GBuffer.Normals", stuff.decoded.normal_roughness.as_raw());

@@ -511,6 +511,26 @@ pack): one ray a pixel, no history, no filter. The passes behind them that only 
 (`raw_shadows.rs`). The sun's traces at the full rate have no raw version; they do the same by a word of ours (`sun_rr.hlsli`). The line
 `raw shadows:` of the log counts both ways.
 
+### Path traced light
+
+`path_tracing` in the menu (`LARP_PATH_TRACING`; off, light, normal, high, max; `render/paths.rs`) puts our own light in the place of the engine's:
+what bounces, what mirrors, the lamps, the sun's shadows, glass, water and the light of the surfaces in the haze. The programs come from VIPT 0.3.4 by
+noasden (`shaders/paths`, `compile.ps1` compiles them; 70 for each of two sizes of picture, up to 2.1 and up to 5 million pixels). They ask for rays in
+compute programs, one bounce of all of them after the other, and reuse what they found: light reservoirs over frames and neighbours (ReSTIR), hints of where light
+came from, and a cache of light by place.
+
+- **Where they run**: beside dispatches of the engine's known by their hashes (`Role`). Before one, a program of ours runs with the tables of
+  that dispatch and copies what it reads into our buffer (`tables.rs`: hand-made bindings, `paths/recorded.rs`: when). Behind the engine's last pass over
+  its light, its mirrors, its glass or its water another writes ours over its picture.
+- **What they hit**: the near structures the engine's probes are traced through, each triangle's side from our list of triangles, the sizes for the
+  levels of textures from the vertices themselves.
+- **What is left out**: the engine's probes and its reflections.
+- **What it needs**: an NVIDIA RTX card, DLSS and Ray Reconstruction, which it turns on. What the denoiser is told of comes from the paths: how far
+  mirrored things are, the surfaces' relief, how quickly the light changes (`rr_decode.hlsl` with `PATHS`). While something is missing the engine's own
+  light stays and the menu says why (`hindered`).
+- **What it takes**: a buffer of 435 MiB (966 for the larger size), only while it is on. A driver that has never seen the programs needs half a minute for them; the
+  game goes on with its own light meanwhile. The line `path tracing:` of the log says how many rays there were and what they met.
+
 ## Copies
 
 `transfer.rs`: clears with the values the engine keeps for them, copies between textures, buffers and rows of texels in memory, and queries with

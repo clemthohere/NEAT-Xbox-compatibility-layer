@@ -32,6 +32,7 @@ use super::kept::Kept;
 use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
+use super::paths;
 use super::hdr;
 use super::listing;
 use super::pipelines::{Made, Rectangles};
@@ -436,6 +437,7 @@ impl Renderer {
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
+        paths::frame(&self.device, self.rays.on());
     }
 
     pub(crate) fn line(&self) -> String {
@@ -619,6 +621,9 @@ pub(crate) struct Recorder {
     sun: [(u32, u32); 2],
     /// How the shadows go that the list in progress makes.
     chains: super::raw_shadows::Chains,
+    /// What of the path traced light is in this segment, and the address of its buffer ([`paths`]).
+    done: recorded::Done,
+    world: u64,
     program: Option<(usize, Arc<Program>)>,
     /// Runs of views put together in this list, with their raw views' shifts: by run and the tables' stamps.
     runs: Map<(usize, [u64; 4]), (u32, u32)>,
@@ -661,6 +666,8 @@ mod transfer;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
+#[path = "paths/recorded.rs"]
+mod recorded;
 
 /// What a dispatch's program is given, for Ray Reconstruction to look at ([`super::rrhit`]).
 struct Look<'a> {
@@ -726,6 +733,8 @@ impl Recorder {
             word: None,
             sun: [super::raw_shadows::NO_WORD; 2],
             chains: Default::default(),
+            done: Default::default(),
+            world: 0,
             program: None,
             runs: Map::default(),
             copies: Map::default(),
@@ -938,6 +947,7 @@ impl Recorder {
     pub(crate) fn segment(&mut self) {
         self.end();
         self.tracker.segment();
+        self.done = Default::default();
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
         self.program = None;
@@ -1147,6 +1157,11 @@ impl Recorder {
                 return;
             };
             let list = self.list();
+            // (Path traced light: ours before this one, in its place, and behind it.)
+            let role = if paths::on() { paths::Role::of(hash) } else { None };
+            if let Some(role) = role {
+                self.before(&list, pipe, role);
+            }
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
@@ -1179,7 +1194,9 @@ impl Recorder {
                 window_cull_barrier(&list, true);
             }
             let began = slow::begins();
+            let skipped = role.is_some_and(paths::Role::skipped);
             match indirect {
+                _ if skipped => {}
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
                     if !self.indirect(&list, 2, address) {
@@ -1194,6 +1211,9 @@ impl Recorder {
                 window_cull_barrier(&list, false);
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
+            if let Some(role) = role {
+                self.behind(&list, pipe, role);
+            }
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
@@ -1653,28 +1673,43 @@ impl Recorder {
     /// Sets a pipeline, its root signature and everything its plan names. `false`: it cannot run.
     unsafe fn arguments(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, made: &Made, quad: u32) -> bool {
         let (Some(state), Some(signature)) = (made.state(), made.signature.as_ref()) else { return false };
-        let n = usize::from(pipe != Pipe::Graphics);
         // SAFETY: the caller's.
-        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else {
-            self.r.why("a draw or dispatch without the engine's layout");
-            return false;
-        };
-        for i in 0..4 {
-            // SAFETY: the caller's.
-            unsafe { self.table(pipe, n, i, &roots) };
-        }
+        let Some(roots) = (unsafe { self.tables_now(pipe) }) else { return false };
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
             if self.state != state.as_raw() as usize {
                 self.state = state.as_raw() as usize;
                 made.set(&list);
             }
+            self.inputs(list, pipe, &roots, signature, &made.plan, quad);
+        }
+        true
+    }
+
+    /// Brings the engine's tables up to date for what runs next. None: it has no layout for them.
+    unsafe fn tables_now(&mut self, pipe: Pipe) -> Option<Roots> {
+        // SAFETY: the caller's.
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else {
+            self.r.why("a draw or dispatch without the engine's layout");
+            return None;
+        };
+        for i in 0..4 {
+            // SAFETY: the caller's.
+            unsafe { self.table(pipe, usize::from(pipe != Pipe::Graphics), i, &roots) };
+        }
+        Some(roots)
+    }
+
+    /// Sets a root signature and everything its plan names.
+    unsafe fn inputs(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, roots: &Roots, signature: &ID3D12RootSignature, plan: &Plan, quad: u32) {
+        let n = usize::from(pipe != Pipe::Graphics);
+        // SAFETY: objects that live as long as the pipelines do; a list of ours.
+        unsafe {
             if self.sets[n].signature != signature.as_raw() as usize {
                 self.sets[n].anew(signature.as_raw() as usize);
                 if n == 0 { list.SetGraphicsRootSignature(signature) } else { list.SetComputeRootSignature(signature) }
             }
         }
-        let plan = &made.plan;
         if let Some(param) = plan.system
             && !self.sets[n].system
         {
@@ -1684,9 +1719,8 @@ impl Recorder {
         }
         for stage in &plan.stages {
             // SAFETY: the caller's.
-            unsafe { self.stage(list, pipe, n, &roots, plan, stage, quad) };
+            unsafe { self.stage(list, pipe, n, roots, plan, stage, quad) };
         }
-        true
     }
 
     #[inline]
@@ -2078,6 +2112,10 @@ impl Recorder {
                 [(&stage.root_srvs, roots.shader, shader, Kind::Shader), (&stage.root_uavs, roots.unordered, unordered, Kind::Unordered)]
             {
                 for v in all {
+                    if v.slot == paths::tables::WORLD {
+                        self.set(list, n, v.param, kind, self.world);
+                        continue;
+                    }
                     let i = v.slot.wrapping_sub(first);
                     let mut va = 0;
                     if i < count {

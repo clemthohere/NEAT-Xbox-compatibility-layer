@@ -76,6 +76,12 @@ pub(crate) fn raw() -> bool {
     TAKES.load(Relaxed) && super::dlss::watching()
 }
 
+/// The last upscaling was Ray Reconstruction's.
+#[inline]
+pub(crate) fn taken() -> bool {
+    TAKES.load(Relaxed)
+}
+
 /// The last upscaling was Ray Reconstruction's, or it was Super Resolution's.
 pub(crate) fn took(it: bool) {
     TAKES.store(it, Relaxed);
