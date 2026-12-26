@@ -635,7 +635,7 @@ fn idle(of: &Setting) -> bool {
     // (`engine::reflections`, gated here by `reflection_rays`). Beer RR's composite counts at read time in
     // `effective`, which is what `render::dlss` asks for.)
     // (`frame_generation`/`frame_generator` do something now: with
-    // `frame_generator = skodar` Streamline's frame generation runs over
+    // `frame_generator = dlss` or `skodar` Streamline's frame generation runs over
     // DLSS's depth and motion vectors, at the count `frame_generation`
     // asks for, read at every present (`render::skodar`); with `xess`,
     // Intel's swap chain stands in for the window's and counts at once
@@ -685,13 +685,6 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let def = o.def;
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
     if def.target == Target::FrameGenerator
-        && pick.is_some_and(|i| def.choices[i].value == crate::render::skodar::GENERATOR_SKODAR)
-    {
-        tracing::info!(
-            "settings: frame_generator = skodar: Streamline must go in before the graphics device is made, so this takes effect at the next start"
-        );
-    }
-    if def.target == Target::FrameGenerator
         && pick.is_some_and(|i| def.choices[i].value == crate::render::xess::GENERATOR_XESS)
         && crate::render::skodar::capturing()
     {
@@ -707,6 +700,11 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let told = Opt { def, pick: o.pick, env: o.env, own: o.own };
     let path = s.path.clone();
     drop(guard);
+    if matches!(def.target, Target::FrameGenerator | Target::FrameGeneration) && crate::render::skodar::asked() && !crate::render::skodar::ready() {
+        tracing::info!(
+            "settings: DLSS frame generation: Streamline must go in before the graphics device is made, so this takes effect at the next start"
+        );
+    }
     tell(&told);
     Ok((path, def))
 }

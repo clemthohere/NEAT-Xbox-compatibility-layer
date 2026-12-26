@@ -11,7 +11,8 @@
 //! Streamline's proxy of its swap chain.
 //!
 //! Chosen at the start (`frame_generator = skodar` in the settings, or
-//! `LARP_FRAME_GENERATOR=skodar`, then a restart): Streamline has to be in
+//! `LARP_FRAME_GENERATOR=skodar`, then a restart; `dlss`, and no generator
+//! named at all, are the same with `frame_generation` on): Streamline has to be in
 //! before the card's device is made ([`super::card`]), the graphics queue is
 //! made through its proxy of the device, and the swap chain through its
 //! proxy of the factory. With anything missing (the folder, a signature,
@@ -38,9 +39,10 @@
 //! `dlssfg` layer of its own, so the settings are read here directly
 //! (`frame_generator`/`frame_generation`), the card takes the place of the
 //! old host, and there is no second Streamline backend to stay off. Hustler
-//! also extracts no camera record from the title's viewport, so constants
-//! are the projection-only ones (no title camera; the frame's planes and
-//! field of view are the caller's stated fallback). NVIDIA Reflex through
+//! gives the title's camera ([`super::dlss::Captured`], from its viewport
+//! record) and how it moved since the frame before, which is what DLSS-G
+//! places by what a moving thing uncovers; where there is none the constants
+//! are the projection-only ones. NVIDIA Reflex through
 //! NVAPI is deferred while this is in ([`super::reflex`]), so the two never
 //! fight; instead the tick path there drives this module's Reflex sleep and
 //! markers ([`reflex_sleep`], [`reflex_marker`]) and gives it the mode
@@ -80,13 +82,21 @@ pub(crate) const INPUT_STATE: u32 = 0x40;
 /// `larp_game::settings`: `dlss` 1, `fsr` 2, `xess` 3, `skodar` 4 in this
 /// fork (the package's own numbering had two more generators before it).
 pub(crate) const GENERATOR_SKODAR: f64 = 4.0;
+/// The value of `dlss`, which is this too.
+pub(crate) const GENERATOR_DLSS: f64 = 1.0;
+
+/// The most frames generated to one of the title's (6x, on an RTX 50).
+const MOST_GENERATED: u32 = 5;
+/// The value of `auto`: the driver picks the rate ([`abi::DLSSG_DYNAMIC`]).
+const AUTO: f64 = 6.0;
 
 /// How many frames are generated to each of the title's for a value of the
-/// `frame_generation` setting (`off` 0, `2x` 1, `3x` 2, `4x` 3): 0 off, else
-/// the value itself (1 to 3 generated).
+/// `frame_generation` setting (`off` 0, `2x` 1 to `6x` 5, `auto` 6): 0 off,
+/// else the value itself. `auto` is 1 where nobody picks a rate.
 fn count_from(value: Option<f64>) -> u32 {
     match value {
-        Some(v) if v >= 0.5 => (v.round() as u32).min(3),
+        Some(AUTO) => 1,
+        Some(v) if v >= 0.5 => (v.round() as u32).min(MOST_GENERATED),
         _ => 0,
     }
 }
@@ -96,10 +106,25 @@ pub(crate) fn wanted_count() -> u32 {
     count_from(crate::settings::wanted(Target::FrameGeneration))
 }
 
-/// Skodar is the frame generator asked for now (`frame_generator = skodar`
-/// in the settings, or `LARP_FRAME_GENERATOR=skodar`).
+/// The driver is to pick the rate itself.
+pub(crate) fn auto_wanted() -> bool {
+    crate::settings::wanted(Target::FrameGeneration) == Some(AUTO)
+}
+
+/// Whether these frames are Streamline's to make: `skodar` always, `dlss`
+/// (and nothing said, which is the best the card has) where there are any.
+fn ours(generator: Option<f64>, count: u32) -> bool {
+    match generator {
+        Some(GENERATOR_SKODAR) => true,
+        Some(GENERATOR_DLSS) | None => count > 0,
+        _ => false,
+    }
+}
+
+/// Skodar is the frame generator asked for now ([`ours`]; `frame_generator`
+/// in the settings, or `LARP_FRAME_GENERATOR`).
 pub(crate) fn asked() -> bool {
-    crate::settings::wanted(Target::FrameGenerator) == Some(GENERATOR_SKODAR)
+    ours(crate::settings::wanted(Target::FrameGenerator), wanted_count())
 }
 
 /// Whether Skodar was asked for when Streamline had to be loaded, before the
@@ -184,18 +209,63 @@ static PROXIES: OnceLock<Proxies> = OnceLock::new();
 static MISSING: OnceLock<String> = OnceLock::new();
 /// The screen's swap chain is Streamline's proxy.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
-/// The most frames the card generates to each of the title's, as the driver
-/// last said (1 until it says).
+/// The most frames the card generates to each of the title's, the highest the
+/// driver has said (1 until it says: before frames are generated, and for a
+/// moment after a pause, it can say 1 on a card that makes five).
 static MOST: AtomicU32 = AtomicU32::new(1);
+/// The most the driver takes, once it refused more.
+static TAKEN: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// What the options last given say: on, and frames generated to each of the
-/// title's (0 off). One caller at a time.
+/// Whether the driver picks a rate itself: [`UNSAID`] so far (as for
+/// [`MOST`]), [`REFUSED`] when it was given, or it [`PICKS`].
+static DYNAMIC: AtomicU32 = AtomicU32::new(UNSAID);
+const UNSAID: u32 = 0;
+const REFUSED: u32 = 1;
+const PICKS: u32 = 2;
+
+fn most() -> u32 {
+    MOST.load(Relaxed).min(TAKEN.load(Relaxed)).max(1)
+}
+
+/// What the driver says the card can do.
+fn heard(state: &abi::DlssgState) {
+    MOST.fetch_max(state.num_frames_to_generate_max, Relaxed);
+    if state.is_dynamic_mfg_supported != 0 {
+        // (Refused stays refused.)
+        let _ = DYNAMIC.compare_exchange(UNSAID, PICKS, Relaxed, Relaxed);
+    }
+}
+
+/// The mode and the count of frames to give the driver for what is asked for.
+fn mode_for(count: u32, auto: bool, most: u32, picks: bool) -> Given {
+    match count {
+        0 => OFF,
+        _ if auto && picks => Given { mode: abi::DLSSG_DYNAMIC, count: 1 },
+        _ => Given { mode: abi::DLSSG_ON, count: count.min(most.max(1)) },
+    }
+}
+
+/// What to give next where the driver did not take `refused`; none: there is
+/// nothing less than one frame.
+fn less(refused: Given) -> Option<Given> {
+    match refused {
+        Given { mode: abi::DLSSG_DYNAMIC, .. } => Some(Given { mode: abi::DLSSG_ON, count: 1 }),
+        Given { mode: abi::DLSSG_ON, count: 2.. } => Some(Given { count: refused.count - 1, ..refused }),
+        _ => None,
+    }
+}
+
+/// What the options last given say: the mode, and frames generated to each of
+/// the title's (0 off). One caller at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Given {
-    on: bool,
+    mode: u32,
     count: u32,
 }
 
-static GIVEN: Mutex<Given> = Mutex::new(Given { on: false, count: 0 });
+const OFF: Given = Given { mode: abi::DLSSG_OFF, count: 0 };
+
+static GIVEN: Mutex<Given> = Mutex::new(OFF);
 
 fn given() -> std::sync::MutexGuard<'static, Given> {
     GIVEN.lock().unwrap_or_else(|e| e.into_inner())
@@ -654,7 +724,7 @@ pub(crate) fn offered() -> Result<u32, String> {
     if FUNCTIONS.get().is_none() {
         return Err("Streamline did not start".into());
     }
-    Ok(MOST.load(Relaxed).max(1))
+    Ok(most())
 }
 
 // Reflex, for `super::reflex` while Streamline is in. The package routed
@@ -735,34 +805,86 @@ pub(crate) struct Frame<'a> {
     pub fov: f32,
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
-    /// The title's camera for this frame and how it moved since the frame
-    /// before ([`Camera`]); without it, a camera at the origin that never
-    /// moves (the larp-framegen build's constants).
-    pub camera: Option<Camera>,
+    /// The title's camera for this frame; without it, one at the origin that
+    /// never moves (the larp-framegen build's constants).
+    pub camera: Option<Eye>,
     /// The frame's colour without the interface, at the back buffer's size,
     /// in the state given; tagged where there is one.
     pub hudless: Option<(&'a ID3D12Resource, u32)>,
 }
 
-/// The title's camera as Streamline takes it (row vectors, its layout):
-/// camera space to clip space and back, without jitter; this frame's clip
-/// space to the frame before's and back; the camera's place and axes in the
-/// world; and its projection.
+/// The title's camera: from the world into its view, and from there into the
+/// picture, without jitter ([`super::dlss::camera_matrices`]; row vectors,
+/// left-handed, as Streamline has them).
+pub(crate) type Eye = [abi::Float4x4; 2];
+
+/// The title's camera as Streamline takes it: camera space to clip space and
+/// back; this frame's clip space to the frame before's and back; the camera's
+/// place and axes in the world; and its projection.
 #[derive(Clone, Copy)]
-pub(crate) struct Camera {
-    pub view_to_clip: abi::Float4x4,
-    pub clip_to_view: abi::Float4x4,
-    pub clip_to_prev_clip: abi::Float4x4,
-    pub prev_clip_to_clip: abi::Float4x4,
-    pub position: [f32; 3],
-    pub up: [f32; 3],
-    pub right: [f32; 3],
-    pub forward: [f32; 3],
-    pub near: f32,
-    pub far: f32,
+struct Camera {
+    view_to_clip: abi::Float4x4,
+    clip_to_view: abi::Float4x4,
+    clip_to_prev_clip: abi::Float4x4,
+    prev_clip_to_clip: abi::Float4x4,
+    position: [f32; 3],
+    up: [f32; 3],
+    right: [f32; 3],
+    forward: [f32; 3],
+    near: f32,
+    far: f32,
     /// Vertical, radians.
-    pub fov: f32,
-    pub aspect: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+/// A camera's place in the world and its axes: right, up, forward.
+fn stands([to_view, _]: &Eye) -> ([f64; 3], [[f64; 3]; 3]) {
+    let axes = [0, 1, 2].map(|i| [0, 1, 2].map(|j| f64::from(to_view[j][i])));
+    let back = [0, 1, 2].map(|i| f64::from(to_view[3][i]));
+    ([0, 1, 2].map(|j| -(0..3).map(|i| back[i] * axes[i][j]).sum::<f64>()), axes)
+}
+
+/// The picture of one camera to the picture of another. (The way between the
+/// two places is taken before anything is multiplied: they are kilometres from
+/// the world's middle, and a step apart.)
+fn picture_to_picture(from: &Eye, to: &Eye) -> abi::Float4x4 {
+    let ((here, axes), (there, others)) = (stands(from), stands(to));
+    let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f64>();
+    let way = [0, 1, 2].map(|i| here[i] - there[i]);
+    let turned = |a: [f64; 3], w: f64| [dot(a, others[0]), dot(a, others[1]), dot(a, others[2]), w];
+    let view_to_view = [turned(axes[0], 0.0), turned(axes[1], 0.0), turned(axes[2], 0.0), turned(way, 1.0)];
+    let wide = |m: &abi::Float4x4| m.map(|row| row.map(f64::from));
+    let times = |a: [[f64; 4]; 4], b: [[f64; 4]; 4]| a.map(|row| [0, 1, 2, 3].map(|j| (0..4).map(|k| row[k] * b[k][j]).sum::<f64>()));
+    times(times(wide(&unprojection(&from[1])), view_to_view), wide(&to[1])).map(|row| row.map(|v| v as f32))
+}
+
+impl Camera {
+    /// From this frame's, and the frame's before (none: it stood still).
+    fn of(eye: &Eye, before: Option<&Eye>, inverted: bool) -> Camera {
+        let to_clip = &eye[1];
+        let (position, [right, up, forward]) = stands(eye);
+        let single = |v: [f64; 3]| v.map(|v| v as f32);
+        let (sx, sy, a, b) = (f64::from(to_clip[0][0]), f64::from(to_clip[1][1]), f64::from(to_clip[2][2]), f64::from(to_clip[3][2]));
+        // Depth is `a + b / z`: where it is 1 and where it is 0.
+        let (one, none) = (b / (1.0 - a), if a == 0.0 { f64::INFINITY } else { -b / a });
+        let (near, far) = if inverted { (one, none) } else { (none, if a == 1.0 { f64::INFINITY } else { one }) };
+        let before = before.unwrap_or(eye);
+        Camera {
+            view_to_clip: *to_clip,
+            clip_to_view: unprojection(to_clip),
+            clip_to_prev_clip: picture_to_picture(eye, before),
+            prev_clip_to_clip: picture_to_picture(before, eye),
+            position: single(position),
+            up: single(up),
+            right: single(right),
+            forward: single(forward),
+            near: near as f32,
+            far: far as f32,
+            fov: (2.0 * (1.0 / sy).atan()) as f32,
+            aspect: (sy / sx) as f32,
+        }
+    }
 }
 
 const IDENTITY: abi::Float4x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -812,13 +934,19 @@ fn title_camera() -> bool {
 
 /// The frame's camera as given to Streamline: none with
 /// `LARP_SKODAR_CAMERA=0`.
-fn camera_of<'a>(f: &'a Frame) -> Option<&'a Camera> {
+fn camera_of<'a>(f: &'a Frame) -> Option<&'a Eye> {
     f.camera.as_ref().filter(|_| title_camera())
 }
 
-/// The last tagged frame's render, motion vector and back buffer sizes;
-/// a frame tagged at other sizes starts anew (reset). None after a resize.
-static SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
+/// The last tagged frame's render, motion vector and back buffer sizes, and
+/// its camera; a frame tagged at other sizes starts anew (reset). None after a
+/// resize, and after a present without a tagged frame.
+static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
+struct Last {
+    sizes: [[u32; 2]; 3],
+    eye: Option<Eye>,
+}
 
 /// Whether a frame's numbers are fit to give Streamline: its jitter, motion
 /// vector scale and planes are numbers (the far plane may be infinite: an
@@ -842,12 +970,14 @@ fn fit(jitter: [f32; 2], vectors_scale: [f32; 2], planes: [f32; 2], sizes: [[u32
 /// and the depth range; camera motion only in the motion vectors, the camera
 /// at the origin and clip-to-previous-clip the identity. With
 /// `LARP_SKODAR_CAMERA=0` ([`title_camera`]) always the latter.
-fn constants(f: &Frame) -> abi::Constants {
+fn constants(f: &Frame, before: Option<&Eye>, reset: bool) -> abi::Constants {
     let scale = |i: usize| {
         let s = if f.vectors_scale[i] == 0.0 { f.vectors_size[i] as f32 } else { f.vectors_scale[i] };
         s / f.vectors_size[i].max(1) as f32
     };
-    if let Some(c) = camera_of(f) {
+    let reset = reset || f.reset;
+    if let Some(eye) = camera_of(f) {
+        let c = Camera::of(eye, before.filter(|_| !reset), f.depth_inverted);
         return abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: c.view_to_clip,
@@ -870,7 +1000,7 @@ fn constants(f: &Frame) -> abi::Constants {
             depth_inverted: abi::boolean(f.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(f.reset),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(f.vectors_jittered),
@@ -902,7 +1032,7 @@ fn constants(f: &Frame) -> abi::Constants {
         depth_inverted: abi::boolean(f.depth_inverted),
         camera_motion_included: abi::TRUE,
         motion_vectors_3d: abi::FALSE,
-        reset: abi::boolean(f.reset),
+        reset: abi::boolean(reset),
         orthographic_projection: abi::FALSE,
         motion_vectors_dilated: abi::FALSE,
         motion_vectors_jittered: abi::boolean(f.vectors_jittered),
@@ -913,10 +1043,10 @@ fn constants(f: &Frame) -> abi::Constants {
 /// Before the screen presents a title frame of `size` through Streamline's
 /// swap chain: the frame's constants and tags (with `frame`, the inputs of
 /// its upscaler dispatch; without, tags emptied: a menu or a load), and the
-/// options for `count` frames generated to it (0 off), given when they
-/// change. `number` is the frame's number in Reflex's markers. True if
+/// options for `count` frames generated to it (0 off; `auto`: as many as the
+/// driver picks, where it does), given when they change. `number` is the frame's number in Reflex's markers. True if
 /// frames are generated to it.
-pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffers: u32, count: u32) -> bool {
+pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffers: u32, count: u32, auto: bool) -> bool {
     if !ready() {
         return false;
     }
@@ -953,12 +1083,10 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     let tagged = match frame {
         Some(f) if count > 0 => {
             let sizes = [f.render, f.vectors_size, size];
-            let mut last_sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
-            let mut constants = constants(f);
-            // Other sizes than the last tagged frame's: start anew.
-            if *last_sizes != Some(sizes) {
-                constants.reset = abi::TRUE;
-            }
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            // No frame before it, or one of other sizes: start anew.
+            let before = last.as_ref().filter(|l| l.sizes == sizes);
+            let constants = constants(f, before.and_then(|l| l.eye.as_ref()), before.is_none());
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if code != abi::RESULT_OK {
@@ -1011,13 +1139,12 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 );
             }
             let done = code == abi::RESULT_OK && tagged == abi::RESULT_OK;
-            if done {
-                *last_sizes = Some(sizes);
-            }
+            *last = done.then_some(Last { sizes, eye: f.camera });
             done
         }
         _ => {
-            if given.on {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if *given != OFF {
                 // What was tagged may no longer hold what it did.
                 let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
@@ -1027,43 +1154,59 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             false
         }
     };
-    let on = tagged && count > 0;
-    let wanted = if on { count } else { 0 };
-    if on != given.on || wanted != given.count {
-        let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = buffers;
-        options.color_width = size[0];
-        options.color_height = size[1];
-        options.on_error_callback = Some(present_error);
-        options.num_frames_to_generate = 1;
-        if on {
-            // The most the driver makes for these back buffers and size.
+    let next = || mode_for(if tagged { count } else { 0 }, auto, most(), DYNAMIC.load(Relaxed) == PICKS);
+    let mut wanted = next();
+    if wanted != *given {
+        let options = |of: Given| {
+            let mut options = abi::DlssgOptions::new(of.mode);
+            options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+            options.num_back_buffers = buffers;
+            options.color_width = size[0];
+            options.color_height = size[1];
+            options.on_error_callback = Some(present_error);
+            options.num_frames_to_generate = of.count.max(1);
+            options
+        };
+        if *given == OFF {
+            // The most the driver makes for these back buffers and size. (What it says later, with frames generated, counts too: [`presented`].)
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, with the options it reads.
-            let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
-            let most = if code == abi::RESULT_OK { state.num_frames_to_generate_max.max(1) } else { 1 };
-            MOST.store(most, Relaxed);
-            options.num_frames_to_generate = count.min(most);
-        }
-        // SAFETY: filled options for the viewport, on the presenting thread.
-        let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
-        tracing::info!(
-            on,
-            generated_each = if on { options.num_frames_to_generate } else { 0 },
-            code,
-            result = abi::result_name(code),
-            "Streamline frame generation switched"
-        );
-        if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-            given.on = on;
-            given.count = wanted;
-            if !on {
-                SHOWN.store(0, Relaxed);
+            let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options(Given { mode: abi::DLSSG_ON, count: 1 })) };
+            if code == abi::RESULT_OK {
+                heard(&state);
+                wanted = next();
             }
         }
+        loop {
+            // SAFETY: filled options for the viewport, on the presenting thread.
+            let code = unsafe { (functions.dlssg_set_options)(&viewport, &options(wanted)) };
+            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+                tracing::info!(
+                    on = wanted != OFF,
+                    picked_by_the_driver = wanted.mode == abi::DLSSG_DYNAMIC,
+                    generated_each = wanted.count,
+                    asked = count,
+                    most = most(),
+                    code,
+                    result = abi::result_name(code),
+                    "Streamline frame generation switched"
+                );
+                *given = wanted;
+                if wanted == OFF {
+                    SHOWN.store(0, Relaxed);
+                }
+                break;
+            }
+            once!(warn, ?wanted, "Streamline frame generation: slDLSSGSetOptions: {} ({code}); less is asked for", abi::result_name(code));
+            let Some(rest) = less(wanted) else { break };
+            match wanted.mode {
+                abi::DLSSG_DYNAMIC => DYNAMIC.store(REFUSED, Relaxed),
+                _ => TAKEN.store(rest.count, Relaxed),
+            }
+            wanted = rest;
+        }
     }
-    given.on
+    *given != OFF
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -1081,7 +1224,7 @@ const STATE_POLL_EVERY: u64 = 30;
 /// a resize, included): this runs under the screen's lock
 /// ([`super::screen`]'s `show`), where a Streamline call every present stalls it.
 pub(crate) fn presented() {
-    if !ready() || !given().on {
+    if !ready() || *given() == OFF {
         return;
     }
     let Some(functions) = FUNCTIONS.get() else { return };
@@ -1096,9 +1239,8 @@ pub(crate) fn presented() {
         return;
     }
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
-    if state.num_frames_to_generate_max > 0 {
-        MOST.store(state.num_frames_to_generate_max, Relaxed);
-    }
+    // (More than it said before counts at the next present.)
+    heard(&state);
     let before = STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1114,7 +1256,7 @@ pub(crate) fn presented() {
 /// asks so).
 pub(crate) fn resizing() {
     // The next tagged frame starts anew.
-    *SIZES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Copies made for the old sizes go, and what Streamline was given of
     // them: the screen has settled its lists before the buffers are made
     // again, so nothing still reads them.
@@ -1127,13 +1269,12 @@ pub(crate) fn resizing() {
     }
     let Some(functions) = FUNCTIONS.get() else { return };
     let mut given = given();
-    if given.on {
+    if *given != OFF {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT);
         // SAFETY: filled options.
         unsafe { (functions.dlssg_set_options)(&viewport, &options) };
-        given.on = false;
-        given.count = 0;
+        *given = OFF;
         SHOWN.store(0, Relaxed);
     }
 }
@@ -1144,10 +1285,10 @@ pub(crate) fn shown_each() -> u32 {
     SHOWN.load(Relaxed)
 }
 
-/// Frames generated to each of the title's as last given (0 off).
+/// Frames generated to each of the title's as last given (0 off; 1 where the
+/// driver picks, which [`shown_each`] has).
 pub(crate) fn generating() -> u32 {
-    let given = given();
-    if given.on { given.count.min(MOST.load(Relaxed)) } else { 0 }
+    given().count
 }
 
 // ---- Copies of a frame's depth, motion vectors and HUD-less colour -------
@@ -1421,10 +1562,106 @@ mod tests {
         assert_eq!(count_from(Some(1.0)), 1);
         assert_eq!(count_from(Some(2.0)), 2);
         assert_eq!(count_from(Some(3.0)), 3);
-        assert_eq!(count_from(Some(9.0)), 3);
-        // The choice this module loads Streamline for (`skodar` in
-        // `larp_game::settings`, after dlss/fsr/xess there).
-        assert_eq!(GENERATOR_SKODAR, 4.0);
+        assert_eq!(count_from(Some(9.0)), 5);
+        // The menu's choices are these values.
+        let of = |key: &str, text: &str| {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+            def.choices.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("{key} = {text}")).value
+        };
+        for (text, count) in [("off", 0), ("2x", 1), ("3x", 2), ("4x", 3), ("5x", 4), ("6x", 5), ("auto", 1)] {
+            assert_eq!(count_from(Some(of("frame_generation", text))), count, "{text}");
+        }
+        assert_eq!(of("frame_generation", "auto"), AUTO);
+        assert_eq!((of("frame_generator", "dlss"), of("frame_generator", "skodar")), (GENERATOR_DLSS, GENERATOR_SKODAR));
+    }
+
+    #[test]
+    fn dlss_is_streamlines_wherever_frames_are_asked_for() {
+        for count in [0, 1, 5] {
+            assert!(ours(Some(GENERATOR_SKODAR), count));
+            assert_eq!(ours(Some(GENERATOR_DLSS), count), count > 0);
+            assert_eq!(ours(None, count), count > 0);
+            assert!(!ours(Some(crate::render::xess::GENERATOR_XESS), count) && !ours(Some(2.0), count));
+        }
+    }
+
+    #[test]
+    fn the_driver_gets_what_it_can_do_of_what_is_asked_for() {
+        let on = |count| Given { mode: abi::DLSSG_ON, count };
+        let picked = Given { mode: abi::DLSSG_DYNAMIC, count: 1 };
+        assert_eq!(mode_for(0, true, 5, true), OFF);
+        assert_eq!(mode_for(5, false, 5, true), on(5));
+        assert_eq!(mode_for(5, false, 3, true), on(3));
+        // (Before it says anything: one. And then what was asked for.)
+        assert_eq!(mode_for(5, false, 0, false), on(1));
+        assert_eq!(mode_for(1, true, 5, true), picked);
+        assert_eq!(mode_for(1, true, 5, false), on(1));
+        // Refused: one less at a time, a picked rate a fixed one, and an end.
+        assert_eq!(less(on(5)), Some(on(4)));
+        assert_eq!(less(picked), Some(on(1)));
+        assert_eq!((less(on(1)), less(OFF)), (None, None));
+    }
+
+    /// A camera at `at`, turned by `yaw` about the world's third axis, from level.
+    fn eye(at: [f64; 3], yaw: f64, fov: f64) -> Eye {
+        let (s, c) = yaw.sin_cos();
+        let matrix = [[c, s, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [s, -c, 0.0, 0.0], [at[0], at[1], at[2], 1.0]].map(|row| row.map(|v| v as f32));
+        let perspective = [0.1, 7000.0, fov.to_degrees() as f32, 1.6];
+        crate::render::dlss::camera_matrices(matrix, perspective, [7000.0, 0.1], fov as f32, true).expect("a camera")
+    }
+
+    fn through(p: [f64; 4], m: &abi::Float4x4) -> [f64; 4] {
+        [0, 1, 2, 3].map(|j| (0..4).map(|k| p[k] * f64::from(m[k][j])).sum())
+    }
+
+    #[test]
+    fn a_thing_that_stands_still_is_found_in_the_picture_before() {
+        let (before, now) = (eye([4000.0, -2500.0, 30.0], 0.30, 0.9), eye([4000.5, -2499.75, 30.1], 0.32, 0.8));
+        let camera = Camera::of(&now, Some(&before), true);
+        for thing in [[3990.0, -2480.0, 31.0, 1.0], [3995.0, -2390.0, 20.0, 1.0], [3800.0, -1500.0, 90.0, 1.0]] {
+            let seen = |e: &Eye| {
+                let p = through(through(thing, &e[0]), &e[1]);
+                [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
+            };
+            let (here, there) = (seen(&now), seen(&before));
+            assert!(here[0].abs() < 1.0 && here[1].abs() < 1.0, "it is in the picture: {here:?}");
+            for (from, to, by) in [(here, there, &camera.clip_to_prev_clip), (there, here, &camera.prev_clip_to_clip)] {
+                let p = through([from[0], from[1], from[2], 1.0], by);
+                for i in 0..2 {
+                    // (A tenth of a pixel of 2560.)
+                    assert!((p[i] / p[3] - to[i]).abs() < 8e-5, "{thing:?}: {p:?} is not {to:?}");
+                }
+            }
+        }
+        // Its place, axes and projection are the ones it was made of.
+        let near = |a: f32, b: f64, by: f64| assert!((f64::from(a) - b).abs() < by, "{a} is not {b}");
+        for (a, b) in camera.position.into_iter().zip([4000.5, -2499.75, 30.1]) {
+            near(a, b, 2e-3);
+        }
+        for (a, b) in camera.forward.into_iter().chain(camera.up).zip([-0.32f64.sin(), 0.32f64.cos(), 0.0, 0.0, 0.0, 1.0]) {
+            near(a, b, 1e-5);
+        }
+        near(camera.near, 0.1, 1e-5);
+        near(camera.far, 7000.0, 10.0);
+        near(camera.fov, 0.8, 1e-5);
+        near(camera.aspect, 1.6, 1e-5);
+    }
+
+    #[test]
+    fn a_camera_without_a_frame_before_stands_still() {
+        let now = eye([4000.5, -2499.75, 30.1], 0.32, 0.8);
+        let camera = Camera::of(&now, None, true);
+        for (row, same) in camera.clip_to_prev_clip.iter().zip(IDENTITY) {
+            for (a, b) in row.iter().zip(same) {
+                assert!((a - b).abs() < 1e-5, "{:?}", camera.clip_to_prev_clip);
+            }
+        }
+        // An endless picture, either way round.
+        for inverted in [false, true] {
+            let endless = [now[0], projection(0.25, f32::INFINITY, 0.8, 1.6, inverted)];
+            let camera = Camera::of(&endless, None, inverted);
+            assert_eq!((camera.near, camera.far), (0.25, f32::INFINITY));
+        }
     }
 
     #[test]

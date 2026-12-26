@@ -33,7 +33,7 @@ use crate::title::get;
 /// (Three is also what Streamline's swap chain wants while Skodar is in.)
 const BUFFERS: u32 = 3;
 /// The vertical field of view, radians, Skodar's constants are made with
-/// while this renderer extracts no camera of the title's: 54 degrees, the
+/// where a frame has no camera of the title's: 54 degrees, the
 /// nominal vertical angle of a 16:9 picture the title's own lens work
 /// references (`engine::view_angle`). The far plane beside it is endless,
 /// as the projection Skodar makes of them allows.
@@ -349,9 +349,9 @@ impl State {
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         // Skodar's tag for this present, in front of it: depth, motion
         // vectors and the HUD-less colour with the constants DLSS's
-        // dispatch said (no camera of the title's is extracted here, so
-        // the projection-only constants of `super::skodar`, with the
-        // field of view above and an endless far plane). With nothing
+        // dispatch said and the title's camera (where it has none, the
+        // projection-only constants of `super::skodar`, with the field
+        // of view above and an endless far plane). With nothing
         // asked for, this turns Streamline's generation off.
         if intel_chain {
             super::skodar::keep(copies.as_ref());
@@ -370,12 +370,12 @@ impl State {
                     fov: SKODAR_FOV_Y,
                     depth_inverted: cap.depth_inverted(),
                     vectors_jittered: cap.vectors_jittered(),
-                    camera: None,
+                    camera: cap.camera,
                     hudless: hudless_ok.then_some((&set.hudless, super::skodar::INPUT_STATE)),
                 }),
                 _ => None,
             };
-            super::skodar::present(frame, skodar_frame.as_ref(), size, BUFFERS, skodar_count);
+            super::skodar::present(frame, skodar_frame.as_ref(), size, BUFFERS, skodar_count, super::skodar::auto_wanted());
         }
         if let Some((bytes, footprint)) = read {
             self.air.settle(&self.queue)?;
