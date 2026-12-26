@@ -1,6 +1,6 @@
 // From VIPT 0.3.4 by noasden (https://github.com/noasden/VIPT), GPL-3.0-or-later.
 // Shared layout of the private "world" buffer of the path tracer.
-//    0 tick            4 magic          8 -             16 full w,h
+//    0 tick            4 magic          8 how far the near structure goes   16 full w,h
 //   24 still frames   28 exposure      32 record view,shift,tick,-
 //   48 sun dir, ok    64 sun rgb, lamp count
 //   80 lamp camera (absolute), lamp tick

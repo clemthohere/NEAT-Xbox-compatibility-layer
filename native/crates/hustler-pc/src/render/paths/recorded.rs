@@ -218,7 +218,7 @@ impl Recorder {
 
     /// The engine's probes are traced next: through these structures.
     unsafe fn note_scenes(&mut self, pipe: Pipe) {
-        // Buildings and ground at entry 1 of the second table, everything else near at 3.
+        // What is far at entry 1 of the second table, all that is near at 3.
         // SAFETY: the caller's.
         let at = unsafe {
             let Some(roots) = self.tables_now(pipe) else { return };

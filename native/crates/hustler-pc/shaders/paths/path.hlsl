@@ -309,7 +309,7 @@ float3 varnish(Hit h, float3 d, float3 a, float2 finish)
     {
         float nh = saturate(dot(h.normal, m)), lh = saturate(dot(l, m)), a2 = alpha * alpha, e = nh * nh * (a2 - 1.0) + 1.0;
         float g = min(a2 * INV_PI * nl / max(e * e * 4.0 * lh * lh, 1e-6), 8.0);
-        if (g > 0.02 && sunny(o, l))
+        if (g > 0.02 && sunny(o, inSun(l)))
             light += f * g * asfloat(world.Load3(64)) * cloudAt(h.position + gCam.position - asfloat(world.Load3(80)));
     }
     if (dot(r, h.normal) <= 0.0) return light;
@@ -331,6 +331,36 @@ float3 varnish(Hit h, float3 d, float3 a, float2 finish)
 // cell gets nor what a way finds after its first place.
 // ("goOn" is never at the first place of a way: it needs none of that.)
 static bool gCoarse = false;
+// What mirrors find on the ground, for the log: a row for each material and every two metres
+// ("told.rs", LARP_PATH_TELL). (Where the panes' notes lie, that only -DNOTES writes.)
+static bool gTell = false;
+void groundNote(Hit h, float3 d, float foot, float3 colour, uint what)
+{
+#ifndef NOTES
+    uint4 head = recordWord4(h.record, 0);
+    uint row, number = head.x >> 22, slot = viewOf(recordWord(h.record, 16)), list = recordWord(h.record, 64);
+    if (h.normal.z < 0.7 || !gKnown || !newRow(OFF_PANES, 64u, 32u, (1u + number) | min(uint(0.5 * h.t), 255u) << 16, row)) return;
+    ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    Uv uv = coordinates(12u);
+    float made = madeArea(slot, corners(head, h.prim));
+    float2 size[2];
+    [unroll] for (uint i = 0u; i < 2u; i++)
+    {
+        uint of = list && list < 0x4000000u ? matWord(list + i * 4u) & 0x7ffffffu : 0u;
+        float mips;
+        size[i] = 0.0;
+        if (of != 0u && of < 606782u) { Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(of)]; t.GetDimensions(0, size[i].x, size[i].y, mips); }
+    }
+    // And what lies right under it.
+    Hit under = intersect(h.position, d, 0.002, 4.0);
+    world.Store3(row + 4u, asuint(h.position + gCam.position));
+    world.Store2(row + 16u, uint2(f32tof16(colour.r) | f32tof16(colour.g) << 16, f32tof16(colour.b) | what << 16 | (h.shaped ? 0x1000000u : 0u)));
+    world.Store4(row + 24u, uint4(asuint(foot), asuint(made), asuint(h.stretch), b.Load(shiftOf(slot))));
+    world.Store4(row + 40u, uint4(asuint(sqrt(abs(uv.e.x * uv.f.y - uv.e.y * uv.f.x) / max(made * h.stretch, 1e-6))), uint(size[0].x) | uint(size[0].y) << 16,
+        uint(size[1].x) | uint(size[1].y) << 16, under.kind ? 1u + (recordWord(under.record, 0) >> 22) : 0u));
+    world.Store2(row + 56u, uint2(asuint(under.t), f32tof16(uv.at.x) | f32tof16(uv.at.y) << 16));
+#endif
+}
 #ifdef GOING
 #define FIRST(b) false
 #else
@@ -341,6 +371,7 @@ bool meet(Hit h, float3 d, uint b, float spread, inout float3 through, inout flo
     uint what, level;
     float foot = (FIRST(b) && spread < 0.1 ? 0.0015 : 0.004) + (FIRST(b) ? spread : 0.15) * h.t, size = cellSize(length(h.position), level);
     float3 a = albedo(h, foot, what), came = through;
+    if (gTell) { gTell = false; groundNote(h, d, foot, a, what); }
     bool painted_ = gVarnish && FIRST(b) && spread < 0.1;
     float2 finish = gFinish;
     light += through * glow(h, d, foot);
@@ -385,8 +416,9 @@ bool onward(Hit h, uint b, float spread, inout float3 through, inout float3 ligh
     // bounces there as the cache has it, not one way's luck.
     bool shown_ = USE_CACHE && b == 0u && spread < 0.1;
     gWorth = REFERENCE ? 0.0 : lum(through) * INV_PI * gCam.exposure / gLevel;
+    gMirrored = b == 0u && spread < 0.1;
     light += through * INV_PI * direct<2>(h.position, h.normal, h.normal, shown_ ? 2u : 1u, min(close * close, 1.0), false);
-    gWorth = 0.0;
+    gWorth = 0.0; gMirrored = false;
     if (b + 1u >= bounces) return false;
     if (shown_)
     {
@@ -424,7 +456,9 @@ float3 lead(Hit h, bool met, float3 through, float3 o, float3 d, float start, fl
         if (!met)
         {
             gRays++;
+            gSees = FIRST(b) && spread < 0.1 ? MIRROR_SEES : LIGHT_SEES;
             h = beyond(o, d, start, reach);
+            gSees = LIGHT_SEES;
             if (h.kind == 0u)
             {
                 if (!FIRST(b) || !gDark) light += through * (FIRST(b) && spread < 0.1 ? skyFine(d) : skyLight(d));

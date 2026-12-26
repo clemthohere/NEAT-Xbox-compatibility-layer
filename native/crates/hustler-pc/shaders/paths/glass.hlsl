@@ -292,6 +292,9 @@ void glassTrace(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             d = normalize(float3(d.xy, max(abs(d.z), 0.002)));
 #endif
             float away, spread = min(MIRROR_PIXEL + 0.5 * mirrorSpread(s.rough), 0.09);
+#ifndef WATER
+            gTell = (gTick & 31u) == 0u && ((id.x | id.y) & 3u) == 0u;
+#endif
             float3 light = follow(s.p + s.n * (0.004 + 0.0006 * s.z), d, 0.0, spread, away, face);
             light = hazed(d, away, light);
 #ifdef WATER

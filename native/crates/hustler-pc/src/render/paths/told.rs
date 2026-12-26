@@ -1,5 +1,5 @@
 //! What the passes counted, now and then, for the log.
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -86,6 +86,7 @@ fn say(words: &[u32]) {
     const LOOK: usize = 1024 + 640;
     tracing::info!(
         tick = word(0),
+        near = real(8),
         picture = ?[word(16), word(20)],
         still = word(24),
         exposure = real(28),
@@ -134,6 +135,38 @@ fn say(words: &[u32]) {
         materials_without_a_rule = ?unknown,
         "path tracing: what it found"
     );
+    ground(words);
+}
+
+/// What mirrors find on the ground (`groundNote` of `shaders/paths/path.hlsl`), with `LARP_PATH_TELL=1`: to see why it looks other than it is.
+fn ground(words: &[u32]) {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    if !*ASKED.get_or_init(|| std::env::var("LARP_PATH_TELL").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    // (OFF_PANES of `shaders/paths/shared.hlsli` lies at 4096 here.)
+    for row in words[1024..1024 + 32 * 16].chunks_exact(16).filter(|row| row[0] != 0) {
+        let real = |i: usize| f32::from_bits(row[i]);
+        let pair = |i: usize| [row[i] & 0xffff, row[i] >> 16];
+        tracing::info!(
+            material = (row[0] & 0xffff) - 1,
+            away = 2 * (row[0] >> 16),
+            at = ?[real(1), real(2), real(3)],
+            colour = ?[half(row[4] as u16), half((row[4] >> 16) as u16), half(row[5] as u16)],
+            rule = row[5] >> 16 & 255,
+            shaped = row[5] >> 24 & 1,
+            wide = real(6),
+            made = real(7),
+            stretch = real(8),
+            form = format_args!("{:#x}", row[9]),
+            turns_per_metre = real(10),
+            pictures = ?[pair(11), pair(12)],
+            under = i64::from(row[13]) - 1,
+            under_by = real(14),
+            uv = format_args!("{:#x}", row[15]),
+            "path tracing: ground in a mirror"
+        );
+    }
 }
 
 /// A number of 16 bits as the programs pack it, none below nothing.
