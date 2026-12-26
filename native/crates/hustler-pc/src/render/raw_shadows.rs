@@ -140,7 +140,13 @@ pub(crate) fn word(hash: u64, of: Of, raw: bool, frame: u64) -> [(u32, u32); 2] 
     if READ_A_WORD.binary_search(&hash).is_err() {
         return [NO_WORD; 2];
     }
-    if super::rrhit::raw() && covers(Group::Sun) { [(0, ON), (1, frame as u32)] } else { [(0, 0), (1, 0)] }
+    if wanted(Group::Sun) && covers(Group::Sun) { [(0, ON), (1, frame as u32)] } else { [(0, 0), (1, 0)] }
+}
+
+/// Whether the picture is one for raw shadows. Not the sun's while path traced light lays a ray of its own over the engine's shadow: of two
+/// single rays one upon the other each penumbra would come out too dark.
+fn wanted(group: Group) -> bool {
+    super::rrhit::raw() && !(group == Group::Sun && super::paths::running())
 }
 
 /// A word nobody reads.
@@ -226,7 +232,7 @@ impl Raw {
 
     /// How a chain goes that begins now.
     fn decide(&self, group: Group, pipelines: &Pipelines) -> bool {
-        let raw = super::rrhit::raw() && self.there(group, pipelines);
+        let raw = wanted(group) && self.there(group, pipelines);
         self.chains[group as usize][usize::from(raw)].fetch_add(1, Relaxed);
         raw
     }
