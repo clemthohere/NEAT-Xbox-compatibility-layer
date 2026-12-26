@@ -102,6 +102,9 @@ pub(super) fn shown() {
         let memory = super::card::memory();
         tracing::info!("{past}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
+        if let Some(ticks) = super::tickpace::line() {
+            tracing::info!("{ticks}");
+        }
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
     }

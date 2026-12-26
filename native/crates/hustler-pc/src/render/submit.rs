@@ -120,6 +120,7 @@ impl Word {
         }
         SLEPT.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Card, since.elapsed());
+        super::tickpace::card_awaited(since);
         over(if late { 3 } else { 2 });
     }
 
@@ -274,6 +275,9 @@ impl Submission {
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
+                    if which == 0 {
+                        super::queued::waits(address, value);
+                    }
                     self.signals.wait(&card.queue, address, value);
                 }
                 Order::Write { address, value } => {
@@ -303,6 +307,9 @@ impl Submission {
         super::reflex::submit_begin();
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        if which == 0 {
+            super::queued::sent(queue);
+        }
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
         g.group.clear();
         self.counts.calls[which].fetch_add(1, Relaxed);
@@ -328,6 +335,7 @@ impl Submission {
     /// The engine's processor wrote a word that a queue may wait for.
     pub(crate) fn told(&self, address: u64, value: u64) {
         labels::went("told", 0, address, value);
+        super::queued::told(address, value);
         self.signals.told(address, value);
     }
 

@@ -77,6 +77,24 @@ turn of the picture, for which it does wait before each present. One clock stand
 its start, so being late once does not add up; an event happens once a tick; and what has happened since the last wait is not waited for again. The
 engine's settings end at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
 
+### Reflex
+
+`reflex.rs`, `tickpace.rs`, `queued.rs`. With the `reflex` setting on, each game tick waits before it reads the pads, for as long as the frame loses
+nothing by it. How long that is, the engine and the card say:
+
+* **The threads.** The update thread's tick ends where it needs the render thread (`sync_render`), and has it as the frame heaps turn; the render
+  thread's frame ends in `await_update`. Whichever is there first stands. The wait is the shortest of the last twelve that would have had the update
+  thread there just in time, less 1.5 ms.
+* **The card.** Where it is the slowest, frames pile up in front of it instead. A fence behind each call on the graphics queue says when the card was
+  through with what came before the next one (`queued.rs`): by the least of these in a frame its tick could have begun later. From that a tick has its
+  time of the day, some frames ahead, and is let go so much sooner that the card stands no more than 0.4 ms a frame.
+
+The longer of the two waits is given. The driver's own (`NvAPI_D3D_Sleep`) begins a tick for when the card is through with the frame before, which
+is too late for an engine that sends its lists all through a frame: threads and card then stand. It is used where NVIDIA's frame generation makes
+frames, and with `LARP_REFLEX_PACE=driver`. While ours is used the driver's mode is off (without its sleep it would hold frames back in the present)
+and the markers go on. With the rate, every five seconds, the log has a line of the ticks: the waits, who stood for whom, and how old the input was
+when the card was through with its frame.
+
 ## Memory
 
 `space.rs`. The engine has one address for processor and card, does arithmetic on it and stores it in views. So the card has the same space:
@@ -617,6 +635,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`); unset is 1, every pixel (the title's own number is two thirds) |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh |
+| `LARP_REFLEX_PACE=driver`, `=none` | with Reflex on: the driver's sleep before a game tick, or none, in the place of our own wait ("Reflex") |
+| `LARP_REFLEX_LEAD=0` | our wait goes by the engine's threads alone, not by the card |
+| `LARP_REFLEX_STANDS_US=<n>` | how long the card may stand in a frame for the input to be younger (400) |
+| `LARP_REFLEX_TRACE=1` | every frame's numbers in the log, and the card is looked at whoever paces |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F9) are there from the start |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16); also for samplers that only mix two levels |
@@ -652,5 +674,5 @@ may make the same one at once; the first in stays), and each of the engine's sha
 
 ## Not done yet
 
-* DLSS, frame generation, ray reconstruction and Reflex in our lists.
+* DLSS, frame generation and ray reconstruction in our lists.
 * HDR on a screen that has it: only the shader is tested, and the engine is told that there is none.

@@ -266,7 +266,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
 
     // With one function that is another than it should be nothing is put in.
     let functions = hooks::places();
-    assert_eq!(functions.len(), 85);
+    assert_eq!(functions.len(), 87);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();

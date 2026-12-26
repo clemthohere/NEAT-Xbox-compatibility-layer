@@ -768,7 +768,7 @@ macro_rules! original {
 macro_rules! slots {
     ($($slot:ident)*) => { $(static $slot: AtomicUsize = AtomicUsize::new(0);)* };
 }
-slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_UNLOCK O_RELEASE O_FRAME_END O_INGAME_TICK }
+slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_UNLOCK O_RELEASE O_FRAME_END O_INGAME_TICK O_SYNC_RENDER O_AWAIT_UPDATE }
 slots! { O_TABLE_VIEW O_TABLE_UNORDERED O_TABLE_CONSTANTS O_TABLE_BYTES O_FRAMES_LAID_OUT O_FRAMES_SHARED_OUT O_PAGE }
 slots! { O_VERTICES_DENTED O_VERTICES_EDITED O_VERTICES_MIXED }
 
@@ -953,6 +953,7 @@ extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
 
 /// In place of the engine's call that has the frame heaps begin anew.
 extern "system" fn heaps_turn() {
+    super::tickpace::met();
     let Some(s) = STATE.get() else { return };
     listening("the frame heaps' turn", |s| {
         // SAFETY: the engine's image.
@@ -1254,6 +1255,17 @@ extern "system" fn ingame_tick(state: usize) -> usize {
     result
 }
 
+/// The update thread is through with its tick but for what it needs the render thread for: it waits for that one now.
+extern "system" fn sync_render(build: usize) -> usize {
+    super::tickpace::sync_begins();
+    original!(O_SYNC_RENDER, fn(usize) -> usize, build)
+}
+
+/// The render thread is through with its frame, and waits for the update thread to let it into the next.
+extern "system" fn await_update(thread: usize) -> usize {
+    super::tickpace::awaiting(|| original!(O_AWAIT_UPDATE, fn(usize) -> usize, thread))
+}
+
 impl State {
     /// For the check of [`super::cached`]: now and then, what lay in the memory for frames and the engine did not say it is done with.
     fn forgotten(&self) {
@@ -1449,6 +1461,8 @@ fn hooks() -> Vec<Hook> {
         0x248_46D0 R15_R14_R13 frame_ends O_FRAME_END;
         // (Push rsi, sub rsp 30h: `larp_game::hooks::Hooks::ingame_tick` for this build.)
         0x81_2620 RSI_30 ingame_tick O_INGAME_TICK;
+        0x23C_F6A0 RSI_RDI_RBX_30 sync_render O_SYNC_RENDER;
+        0x23C_F5A0 RSI_RDI_28 await_update O_AWAIT_UPDATE;
     };
     all.push(Hook { name: "take", rva: rva::TAKE, entry: R14_RSI_RDI_RBX, by: take as *const () as usize, original: Some(&O_TAKE) });
     all.push(Hook { name: "async_take", rva: rva::TAKE_ASYNC, entry: R14_RSI_RDI_RBX, by: async_take as *const () as usize, original: Some(&O_ASYNC_TAKE) });
