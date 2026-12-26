@@ -10,7 +10,7 @@ cbuffer Constants : register(b0)
     float far_plane;
     uint hit_width;
     uint hit_height;
-    uint padding;
+    uint paths_say;             // with PATHS: the PATHS_ bits, 255ths of the relief from bit 8 on, of the quickness from bit 16 on
     float3 camera_right;
     float projection_x;
     float3 camera_up;
@@ -63,6 +63,18 @@ RWTexture2D<float4> specular_out : register(u2);
 RWTexture2D<float> hit_distance_out : register(u3);
 RWTexture2D<float2> specular_mv_out : register(u4);
 RWTexture2D<float4> color_out : register(u5);
+
+#ifdef PATHS
+// The path traced light (render/paths.rs): what it knows of each pixel's surface and of what that
+// mirrors goes to the guides. From noasden's VIPT (rr/convert.rs), GPL-3.0-or-later. Where things
+// lie in its buffer the lines in front of this file say (render/rrdecode.rs).
+#define PATHS_DROWN 1u // the sun's shadows go into the water
+RWTexture2D<float> quick_out : register(u6);
+RWByteAddressBuffer paths : register(u7);
+#define RAISE paths
+#define RAISE_FACE FACE_AT
+#include "paths/raise.hlsli"
+#endif
 
 // Depth as rz: 1 at the near plane, 0 at the far one.
 float rz_of(float d)
@@ -366,6 +378,123 @@ float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, float 
     return r;
 }
 
+#ifdef PATHS
+// Whether the light of this picture was made there.
+bool traced()
+{
+    return paths.Load(16) == width && paths.Load(20) == height;
+}
+
+uint index_of(uint2 pixel)
+{
+    return pixel.y * width + pixel.x;
+}
+
+// How far away the mirrored rays of this very pixel ended; FAR for those that left the scene.
+float path_distance(uint2 pixel)
+{
+    float away = f16tof32(paths.Load(GLOW_AT + index_of(pixel) * 8u + 4u) >> 16);
+    return away > 5000.0 ? FAR : max(away, 1e-3);
+}
+
+// As much of the relief as is asked for.
+float relief(uint2 pixel)
+{
+    float part = float((paths_say >> 8) & 255u) / 255.0;
+    return part > 0.0 ? pow(raised(int2(pixel), int2(width, height)), part) : 1.0;
+}
+
+// How much of the light all around cloth gives back as sheen (a fit of Charlie's
+// lobe: the finer its fibres, the more it is along the edges).
+float sheen_of(float nov, float rough)
+{
+    float r = max(rough, 0.07), q = r * r;
+    float a = r < 0.25 ? -339.2 * q + 161.4 * r - 25.9 : -8.48 * q + 14.3 * r - 9.95;
+    float b = r < 0.25 ? 44.0 * q - 23.7 * r + 3.26 : 1.97 * q - 3.27 * r + 0.72;
+    return saturate((exp(a * saturate(nov) + b) + (r < 0.25 ? 0.0 : 0.1 * (r - 0.25))) / 3.14159265);
+}
+
+// The surface as those rays took it.
+void as_traced(uint2 pixel, float3 ray, inout float3 alb, inout float3 specular, inout float3 normal, inout float rough)
+{
+    float nov = dot(normal, -ray);
+    uint2 over = paths.Load2(FACE_AT + index_of(pixel) * 16u + 8u);
+    uint stuff = paths.Load(STUFF_AT + index_of(pixel) * 4u);
+    bool velvet = (stuff & 0x400000u) != 0u && ((stuff >> 23) & 7u) == (paths.Load(0) & 7u);
+    float raise = relief(pixel);
+    [branch] if ((over.y >> 31) != 0u)
+    {
+        float second = float((over.y >> 24) & 127u) / 127.0;
+        if (velvet)
+        {
+            // Velvet has no varnish: taken for one, its fibres were smoothed away.
+            float3 tint = ((stuff >> 16) & 63u) == 32u ? float3(stuff & 31u, (stuff >> 5) & 63u, (stuff >> 11) & 31u) / float3(31.0, 63.0, 31.0) : (float3)0.1;
+            float3 sheen = tint * sheen_of(nov, second);
+            specular = specular * (1.0 - max(sheen.r, max(sheen.g, sheen.b))) + sheen * raise;
+            rough = max(rough, second);
+        }
+        else
+        {
+            // Car paint and wet things: what mirrors is the varnish or the water on them, smoother than
+            // the surface the normals' picture is of.
+            float3 sheen = environment_brdf((float3)0.04, second * second, nov);
+            specular = specular * (1.0 - sheen) + sheen;
+            if (second < rough)
+            {
+                normal = oct_bits(over.x >> 8);
+                rough = second;
+            }
+        }
+    }
+    // As rough as the rays' own mirrors are there (paths/path.hlsl, mirrorSpread).
+    float sharp = float(paths.Load(112) >> 26) * 0.02;
+    rough = sqrt(rough * rough * lerp(1.0, lerp(rough, 1.0, smoothstep(0.12, 0.3, rough)), sharp));
+    // What is known of the relief is none of the noise.
+    alb *= raise;
+}
+
+// The sun's shadows in the water, which the title has none of (paths/glass.hlsl, "drowned"): they
+// take from the light that comes out of it, not from what it mirrors.
+float3 drowned(uint2 pixel, float3 light)
+{
+    if (any(paths.Load2(SEA_AT + 16u) != uint2(width, height)) || paths.Load(SEA_AT + 184u) != paths.Load(0))
+        return light;
+    uint side = paths.Load(SEA_AT) & 1u, index = index_of(pixel);
+    uint2 mine = paths.Load2(SEA_AT + 256u + (side * SEA_PIXELS + index) * 8u);
+    // Something solid may stand before it.
+    float front = asfloat(paths.Load(FACE_AT + index * 16u));
+    if ((mine.y >> 26) == 0u || (front > 0.0 && f16tof32(mine.y) > front * 1.002 + 0.02))
+        return light;
+    float sum = 0.0, many = 0.0, root = 0.0, rays = 0.0;
+    [loop] for (int y = -2; y <= 2; ++y)
+    {
+        [loop] for (int x = -2; x <= 2; ++x)
+        {
+            int2 q = int2(pixel) + int2(x, y);
+            if (any(q < 0) || q.x >= int(width) || q.y >= int(height))
+                continue;
+            // (paths/pane.hlsl, "waterPut", put them there; the mirror's share is never 0)
+            uint raw = paths.Load(SEA_AT + 256u + ((side ^ 1u) * SEA_PIXELS + uint(q.y) * width + uint(q.x)) * 8u);
+            if ((raw >> 25) == 0u)
+                continue;
+            float w = 1.0 / (1.0 + 0.3 * float(x * x + y * y));
+            root += w * float(raw >> 25) / 127.0;
+            rays += w;
+            if ((raw & 0x1000000u) == 0u)
+                continue;
+            sum += w * float((raw >> 16) & 255u) / 255.0;
+            many += w;
+        }
+    }
+    float left = many > 0.0 ? sum / many : 1.0;
+    if (left > 0.995)
+        return light;
+    float share = root / rays;
+    float3 mirrored = min(float3(mine.x & 511u, (mine.x >> 9) & 511u, (mine.x >> 18) & 511u) * (exp2(float(mine.x >> 27) - 24.0) * share * share), light);
+    return mirrored + (light - mirrored) * left;
+}
+#endif
+
 [numthreads(8, 8, 1)]
 void larp_rr_decode(uint3 id : SV_DispatchThreadID)
 {
@@ -375,6 +504,12 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     // denoiser's memory for good (no non-finite, no negative, nothing past 65000).
     float4 picture = color_in[id.xy];
     color_out[id.xy] = float4(min(float3(valid_sample(picture.x, 0.0), valid_sample(picture.y, 0.0), valid_sample(picture.z, 0.0)), 65000.0), 1.0);
+#ifdef PATHS
+    bool ours = traced();
+    quick_out[id.xy] = float((paths_say >> 16) & 255u) / 255.0;
+    [branch] if (ours && (paths_say & PATHS_DROWN) != 0u)
+        color_out[id.xy] = float4(drowned(id.xy, min(float3(valid_sample(picture.x, 0.0), valid_sample(picture.y, 0.0), valid_sample(picture.z, 0.0)), 65000.0)), 1.0);
+#endif
     bool smv = (flags & 32u) != 0u;
     bool mirror = (flags & 64u) != 0u;
     float3 alb = albedo_in[id.xy].rgb;
@@ -403,6 +538,10 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
         normal_roughness_out[id.xy] = 0.0;
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         hit_distance_out[id.xy] = (flags & 1u) != 0u ? FAR : 0.0;
+#ifdef PATHS
+        if (ours)
+            hit_distance_out[id.xy] = FAR;
+#endif
         // Nothing reflects there: the sky's own motion.
         if (smv)
             specular_mv_out[id.xy] = vectors_in.Load(int3(id.xy, 0)).xy;
@@ -428,6 +567,10 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     float3 view_ray = ray_at(float2(id.xy) + 0.5);
     float3 ray = normalize(view_ray);
     float3 specular = environment_brdf(f0, rough * rough, dot(normal, -ray));
+#ifdef PATHS
+    [branch] if (ours && !layer.on)
+        as_traced(id.xy, ray, alb, specular, normal, rough);
+#endif
     // Behind a reflecting pane the room's diffuse albedo darkened (beer), so that Ray
     // Reconstruction is less likely to rebuild the room's edges over the reflection.
     if (layer.glass)
@@ -467,6 +610,13 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
         }
         zc = view_distance(layer.rz);
     }
+#ifdef PATHS
+    else if (ours)
+    {
+        hit = path_distance(id.xy);
+        mv_hit = hit;
+    }
+#endif
     else if ((flags & 1u) != 0u && hit_width > 0u && hit_height > 0u)
     {
         int2 hit_max = int2(int(hit_width) - 1, int(hit_height) - 1);

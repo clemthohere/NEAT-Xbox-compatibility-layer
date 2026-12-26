@@ -593,45 +593,48 @@ fn export_optional(module: usize, name: &CStr) -> Option<usize> {
     export(module, name).ok()
 }
 
-/// The folders beside the program NGX is to search for its feature libraries in, in order: `dlss` first (where
-/// `scripts/get-runtimes.ps1` puts `nvngx_dlss.dll`, and `nvngx_dlssd.dll` with its `DLSSRR` component), then
-/// `streamline` (where a release may instead have put them). A folder counts only where Super Resolution's library
-/// or Ray Reconstruction's is in it, so a folder holding only the second is still handed to NGX.
+/// The folder `LARP_DLSS_PATH` names: the launcher keeps one for both of its programs, which is not beside this one.
+fn named_folder() -> Option<PathBuf> {
+    std::env::var_os("LARP_DLSS_PATH").filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+/// The folders NGX is to search for its feature libraries in, in order: the one named ([`named_folder`]), then those
+/// beside the program, `dlss` first (where `scripts/get-runtimes.ps1` puts `nvngx_dlss.dll`, and `nvngx_dlssd.dll`
+/// with its `DLSSRR` component), then `streamline` (where a release may instead have put them). A folder counts only
+/// where Super Resolution's library or Ray Reconstruction's is in it, so a folder holding only the second is still
+/// handed to NGX.
 pub(crate) fn model_folders() -> Vec<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    model_folders_from(exe_dir.as_deref())
+    model_folders_from(named_folder(), exe_dir.as_deref())
 }
 
-fn model_folders_from(exe_dir: Option<&Path>) -> Vec<PathBuf> {
-    let Some(base) = exe_dir else {
-        return Vec::new();
-    };
-    ["dlss", "streamline"]
-        .into_iter()
-        .map(|name| base.join(name))
-        .filter(|folder| folder.join(MODEL_LIBRARY).is_file() || folder.join(RR_MODEL_LIBRARY).is_file())
-        .collect()
+fn model_folders_from(named: Option<PathBuf>, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let beside = exe_dir.into_iter().flat_map(|base| ["dlss", "streamline"].map(|name| base.join(name)));
+    let mut folders = Vec::new();
+    for folder in named.into_iter().chain(beside) {
+        let has_one = folder.join(MODEL_LIBRARY).is_file() || folder.join(RR_MODEL_LIBRARY).is_file();
+        if has_one && !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
 }
 
-/// Whether `nvngx_dlssd.dll` is in a model folder beside the program (`dlss` first, then `streamline`), or beside
+/// Whether `nvngx_dlssd.dll` is in one of the [`model_folders`], or beside
 /// the program itself: whether NGX could find Ray Reconstruction's library at all, as the capability parameters
 /// also say ([`Capability::rr_available`]).
 pub(crate) fn rr_dll_present() -> bool {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    rr_dll_present_from(exe_dir.as_deref())
+    rr_dll_present_from(named_folder(), exe_dir.as_deref())
 }
 
-fn rr_dll_present_from(exe_dir: Option<&Path>) -> bool {
-    let Some(base) = exe_dir else {
-        return false;
-    };
-    ["dlss", "streamline", ""]
-        .into_iter()
-        .any(|name| base.join(name).join(RR_MODEL_LIBRARY).is_file())
+fn rr_dll_present_from(named: Option<PathBuf>, exe_dir: Option<&Path>) -> bool {
+    let beside = exe_dir.into_iter().flat_map(|base| ["dlss", "streamline", ""].map(|name| base.join(name)));
+    named.into_iter().chain(beside).any(|folder| folder.join(RR_MODEL_LIBRARY).is_file())
 }
 
 /// Which layout the core's parameter maps have: an integer and a float set and read back on a map of its own. None if neither layout reads
@@ -863,15 +866,20 @@ mod tests {
         // Neither library anywhere: no folder counts.
         std::fs::create_dir_all(&dlss).unwrap();
         std::fs::create_dir_all(&streamline).unwrap();
-        assert!(model_folders_from(Some(&root)).is_empty());
-        assert!(!rr_dll_present_from(Some(&root)));
+        assert!(model_folders_from(None, Some(&root)).is_empty());
+        assert!(!rr_dll_present_from(None, Some(&root)));
         // Streamline alone, holding only nvngx_dlssd.dll, still counts: after dlss.
         std::fs::write(streamline.join(RR_MODEL_LIBRARY), []).unwrap();
-        assert_eq!(model_folders_from(Some(&root)), vec![streamline.clone()]);
-        assert!(rr_dll_present_from(Some(&root)));
+        assert_eq!(model_folders_from(None, Some(&root)), vec![streamline.clone()]);
+        assert!(rr_dll_present_from(None, Some(&root)));
         // dlss first, holding only the Super Resolution library.
         std::fs::write(dlss.join(MODEL_LIBRARY), []).unwrap();
-        assert_eq!(model_folders_from(Some(&root)), vec![dlss, streamline]);
+        assert_eq!(model_folders_from(None, Some(&root)), vec![dlss.clone(), streamline.clone()]);
+        // The one that is named comes first, for a program somewhere else as well, and none comes twice.
+        let elsewhere = root.join("native");
+        assert_eq!(model_folders_from(Some(streamline.clone()), Some(&elsewhere)), vec![streamline.clone()]);
+        assert!(rr_dll_present_from(Some(streamline.clone()), Some(&elsewhere)));
+        assert_eq!(model_folders_from(Some(dlss.clone()), Some(&root)), vec![dlss, streamline]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -64,8 +64,16 @@ impl Scene {
     }
 }
 
+/// Whoever records the builds makes the calls, and then a tape's player does.
 #[test]
 fn rays_hit_the_same_leaves_with_micromaps() {
+    hit_the_same_leaves();
+    tape::begin(true).unwrap();
+    hit_the_same_leaves();
+    tape::over();
+}
+
+fn hit_the_same_leaves() {
     let Some(mut s) = Scene::new("leaves", LOOKS) else { return };
     if !micromaps::usable(&s.d.gpu.device) {
         eprintln!("skipped: a card without micromaps");

@@ -1,23 +1,45 @@
 //! `hustler pc-program <the game's exe> <the PC program> [<the version's name>]`: makes the game's program into one Windows starts
 //! (`hustler_pc::system::program`, docs/PC_SYSTEM.md). The new file belongs beside `hustler_game.dll`, in which it begins, and stays on this computer: it is the player's own game.
+//!
+//! `hustler driver-room <the PC program>`: has NVIDIA's driver keep enough room for the program's shaders (`hustler_pc::render::room_for`). Ends with 0 if that
+//! is so, 2 if only an administrator may say it, 3 where there is nothing to say.
 use std::path::Path;
 use std::process::ExitCode;
 
+use hustler_pc::render::{Room, room_for};
 use hustler_pc::system::program;
 use hustler_pc::title;
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [what, program] = &arguments[..]
+        && what == "driver-room"
+    {
+        return match room_for(program.as_ref()) {
+            Room::There(bytes) => {
+                println!("the driver keeps {} MiB for the shaders of {}", bytes >> 20, program.display());
+                ExitCode::SUCCESS
+            }
+            Room::Administrator => {
+                println!("the driver takes this from an administrator only");
+                ExitCode::from(2)
+            }
+            Room::None(why) => {
+                println!("nothing to set: {why}");
+                ExitCode::from(3)
+            }
+        };
+    }
     let (what, exe, out, name) = match &arguments[..] {
         [what, exe, out] => (what, exe, out, String::new()),
         [what, exe, out, name] => (what, exe, out, name.to_string_lossy().into_owned()),
         _ => {
-            eprintln!("hustler pc-program <the game's {}> <the PC program> [<the version's name>]", title::PROGRAM);
+            eprintln!("hustler pc-program <the game's {}> <the PC program> [<the version's name>]\nhustler driver-room <the PC program>", title::PROGRAM);
             return ExitCode::from(2);
         }
     };
     if what != "pc-program" {
-        eprintln!("`{}`? There is only pc-program.", what.display());
+        eprintln!("`{}`? There are pc-program and driver-room.", what.display());
         return ExitCode::from(2);
     }
     match make(exe.as_ref(), out.as_ref(), &name) {

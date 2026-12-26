@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (neat.exe and neat-launcher.exe).
+Builds and packages the portable Windows x64 release (neat.exe, neat-launcher.exe and the native program in native\).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
-compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
-the script checks that both executables carry that ID, so an executable left over from an
+compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs, HUSTLER_BUILD_ID for native). Before and
+after zipping, the script checks that all of them carry that ID, so an executable left over from an
 earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
 whiskey.exe that way). It also refuses a checkout with uncommitted changes and versions that
 disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
-The launcher is built into <TargetDir>\launcher.
+The launcher is built into <TargetDir>\launcher, the native program into <TargetDir>\native.
 .PARAMETER SkipBuild
-Packages existing builds. Both must carry a build ID of the current commit, from the same run
+Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes to tracked files (test builds only).
@@ -75,6 +75,13 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
+# The native program has no marker before its ID: it says it in its log. A library made outside this script says "dev".
+function Assert-NativeBuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
+    if (-not [Text.Encoding]::GetEncoding(28591).GetString($Bytes).Contains($Expected)) {
+        throw "$Name does not carry build ID $Expected. Refusing to package a stale or foreign build."
+    }
+}
+
 # Runs a native command in a folder with extra environment variables, restoring them after.
 function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
@@ -107,6 +114,7 @@ $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
+$nativeTargetDir = Join-Path $TargetDir 'native'
 $targetTriple = 'x86_64-pc-windows-msvc'
 $launcherDir = Join-Path $repo 'launcher'
 
@@ -133,9 +141,12 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
 
 $exe = Join-Path $TargetDir "$targetTriple\release\neat.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\neat-launcher.exe'
+$nativeDir = Join-Path $repo 'native'
+$nativeOutput = Join-Path $nativeTargetDir "$targetTriple\release"
+$nativePrograms = @('hustler.exe', 'hustler_game.dll', 'pack-builder.exe')
 
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    foreach ($path in @($exe, $launcherExe) + @($nativePrograms | ForEach-Object { Join-Path $nativeOutput $_ })) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
@@ -191,6 +202,20 @@ if ($SkipBuild) {
         WHISKEY_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
+    # The native program and what prepares it on the player's PC. (Its hand-written shaders are compiled here: no player needs a compiler.)
+    Invoke-Build $nativeDir @{
+        DXC = $dxc
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = $appFlags
+        CARGO_PROFILE_RELEASE_DEBUG = '0'
+        CARGO_TARGET_DIR = $nativeTargetDir
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+        HUSTLER_BUILD_ID = $buildId
+    } { cargo build --release --locked -p hustler-game -p pack-builder --target $targetTriple }
+    Invoke-Build $nativeDir @{ DXC = $dxc; LARP_SHADER_REPLACE = $null } {
+        & (Join-Path $nativeOutput 'pack-builder.exe') --compile-replacements
+    }
+
     # Only use this fork's origin. A local checkout without a feed stays offline.
     $updateRepo = $env:WHISKEY_UPDATE_REPO
     if (-not $updateRepo) { $updateRepo = $env:GITHUB_REPOSITORY }
@@ -218,6 +243,7 @@ if ($SkipBuild) {
 
 Assert-BuildId 'neat.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'neat-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+Assert-NativeBuildId 'hustler_game.dll' ([IO.File]::ReadAllBytes((Join-Path $nativeOutput 'hustler_game.dll'))) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -281,6 +307,35 @@ if ($shadowOd.Length -lt 32 -or $shadowOd.LastWriteTimeUtc -lt (Get-Item (Join-P
     throw "Blackwell shadow shader is incomplete, stale or identical to the optimized shader."
 }
 
+# The native program's own replacements: every source compiled since it changed, its declarations beside it, nothing left from an earlier build.
+$nativeSource = Join-Path $nativeDir 'shaders\replace'
+$nativeShaders = Join-Path $nativeOutput 'shader-replace'
+$nativeInclude = Get-ChildItem -LiteralPath (Join-Path $nativeDir 'shaders') -File -Recurse |
+    Where-Object Extension -In '.hlsli', '.h' |
+    Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 1
+$nativeFiles = [ordered]@{}
+foreach ($name in $nativePrograms) { $nativeFiles["native/$name"] = Join-Path $nativeOutput $name }
+foreach ($folder in @('', 'raw/')) {
+    foreach ($source in Get-ChildItem -LiteralPath (Join-Path $nativeSource $folder) -File |
+            Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs', '.like') {
+        $name = if ($source.Extension -eq '.hlsl') { [IO.Path]::ChangeExtension($source.Name, '.dxil') } else { $source.Name }
+        $path = Join-Path $nativeShaders "$folder$name"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
+        $output = Get-Item -LiteralPath $path
+        if ($source.Extension -eq '.hlsl') {
+            if ($output.Length -lt 32 -or $output.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+                ($nativeInclude -and $output.LastWriteTimeUtc -lt $nativeInclude.LastWriteTimeUtc)) {
+                throw "Shader output '$path' is incomplete or stale. Rebuild before packaging."
+            }
+        } elseif ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
+            throw "Shader metadata '$path' differs from its source. Rebuild before packaging."
+        }
+        $nativeFiles["native/shader-replace/$folder$name"] = $path
+    }
+}
+if (-not ($nativeFiles.Keys -match '/raw/')) { throw 'No raw versions for the native program found.' }
+
 $package = 'neat-win64'
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
@@ -292,7 +347,7 @@ $backup = Join-Path $stage 'previous'
 $rootFiles = @('neat.exe', 'neat-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|RenoDX-LICENSE|opus-COPYING|libdeflate-COPYING)\.txt$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
 $copies = [ordered]@{
@@ -305,6 +360,7 @@ $copies = [ordered]@{
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'licenses/RenoDX-LICENSE.txt' = 'native\shaders\hdr\renodx\LICENSE'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -318,7 +374,16 @@ if (Test-Path -LiteralPath $release) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Move '$($item.FullName)' out of the release folder before rebuilding."
         }
-        if ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
+        if ($item.PSIsContainer -and $item.Name -eq 'native') {
+            foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force -Recurse) {
+                $entry = 'native' + $file.FullName.Substring($item.FullName.Length).Replace('\', '/')
+                if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    ($file.PSIsContainer -and $entry -notin 'native/shader-replace', 'native/shader-replace/raw') -or
+                    (-not $file.PSIsContainer -and $entry -notmatch '^native/shader-replace/' -and -not $nativeFiles.Contains($entry))) {
+                    throw "Move '$($file.FullName)' out of the release folder before rebuilding."
+                }
+            }
+        } elseif ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
             foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
                 if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'nvidia-od' -and
                     -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -371,12 +436,17 @@ try {
         Copy-Item -LiteralPath $shader.FullName -Destination $rawDir.FullName
     }
 
+    New-Item -ItemType Directory -Path (Join-Path $payload 'native/shader-replace/raw') -Force | Out-Null
+    foreach ($name in $nativeFiles.Keys) {
+        Copy-Item -LiteralPath $nativeFiles[$name] -Destination (Join-Path $payload $name)
+    }
+
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
     $entryNames = @('neat.exe', 'neat-launcher.exe') + @($copies.Keys) +
         @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName") +
-        @($rawFiles | ForEach-Object { "shader-replace/raw/$($_.Name)" })
+        @($rawFiles | ForEach-Object { "shader-replace/raw/$($_.Name)" }) + @($nativeFiles.Keys)
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entryName in $entryNames) {
@@ -400,6 +470,10 @@ try {
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
             Assert-BuildId "zipped $name" $memory.ToArray() $buildId
         }
+        $memory = New-Object IO.MemoryStream
+        $stream = $entries['native/hustler_game.dll'].Open()
+        try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+        Assert-NativeBuildId 'zipped hustler_game.dll' $memory.ToArray() $buildId
     } finally {
         $archive.Dispose()
     }

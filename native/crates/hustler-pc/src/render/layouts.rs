@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::decode::Part;
 use super::fast::Map;
+use super::tape::List;
 use super::textures::Tex;
 
 /// A layout a texture of ours can have.
@@ -228,37 +229,21 @@ fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D
 }
 
 /// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
-fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+fn put(list: &List, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
     let all = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_ALL,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
-    let mut groups = Vec::with_capacity(2);
-    if memory {
-        groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
-        });
-    }
-    if !textures.is_empty() {
-        groups.push(D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
-        });
-    }
-    if !groups.is_empty() {
-        // SAFETY: the arrays live for the call, the textures in the tracker's states.
-        unsafe { list.Barrier(&groups) };
-    }
-    !groups.is_empty()
+    let all = if memory { std::slice::from_ref(&all) } else { &[] };
+    // SAFETY: the textures are in the tracker's states.
+    unsafe { list.barriers(all, textures) };
+    memory || !textures.is_empty()
 }
 
 /// Copies the parts of a texture whose twins take over, or give back.
-fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
+fn hand_over(list: &List, c: &Change) {
     let [mips, slices] = c.of;
     for i in c.parts().each(mips, slices) {
         let (plane, of_plane) = (i as u32 / (mips * slices), i as u32 % (mips * slices));
@@ -272,7 +257,7 @@ fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
         let (own, twin) = (place(c.resource, i as u32), place(c.twins[plane as usize], of_plane));
         let (to, from) = if c.to == Layout::Written { (twin, own) } else { (own, twin) };
         // SAFETY: a plane and a texture of the same shape and family, both at home.
-        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.CopyTextureRegion(&to, [0; 3], &from, None) };
     }
 }
 
@@ -506,10 +491,11 @@ impl Tracker {
     }
 
     /// Puts the barriers that wait into the list.
-    pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+    pub(crate) fn emit<'a>(&mut self, list: impl Into<List<'a>>) {
         if self.pending.changes.is_empty() && !self.memory {
             return;
         }
+        let list = &list.into();
         let changes = std::mem::take(&mut self.pending.changes);
         let mut starts = std::mem::take(&mut self.pending.before);
         starts.push(self.pending.batch);

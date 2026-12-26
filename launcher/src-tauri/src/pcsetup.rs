@@ -398,9 +398,9 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
         return None;
     }
     let title = "NVIDIA shader cache profile";
-    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
+    let code = crate::process::Profile::new(exe, root).command(root).status().ok()?.code();
     Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for neat.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver keeps enough room for the game's shaders (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -411,8 +411,9 @@ fn gpu_pref_value(exe: &Path) -> Option<String> {
     reg_value(GPU_PREFS_KEY, &exe.to_string_lossy())
 }
 
-fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
-    if facts.adapters < 2 || !exe.is_file() {
+fn check_gpu_preference(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
+    // (The native program takes the fastest card by itself.)
+    if facts.adapters < 2 || !exe.is_file() || crate::native::present(root) {
         return None;
     }
     let title = "GPU used by neat.exe";
@@ -655,7 +656,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
-    checks.extend(check_gpu_preference(&facts, exe));
+    checks.extend(check_gpu_preference(&facts, exe, root));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));

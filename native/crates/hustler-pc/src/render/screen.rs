@@ -383,6 +383,7 @@ impl State {
             self.shots.take(frame, shot);
         }
         chain.present()?;
+        super::tickpace::presented();
         super::skodar::presented();
         self.shown += 1;
         frames::shown();
@@ -655,6 +656,7 @@ impl Air {
         unsafe {
             f.list.Close().map_err(err("the present's list closes"))?;
             queue.ExecuteCommandLists(&[Some(f.list.cast().map_err(err("the present's list"))?)]);
+            super::queued::sent(queue);
             queue.Signal(&self.fence, self.n).map_err(err("a present"))
         }
     }

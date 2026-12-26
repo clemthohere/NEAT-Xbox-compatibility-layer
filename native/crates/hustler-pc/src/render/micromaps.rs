@@ -497,8 +497,8 @@ impl Double {
     }
 
     /// What it is built from, for as long as lists read it.
-    pub(super) fn memory(self) -> ID3D12Resource {
-        self.ready.memory.resource
+    pub(super) fn memory(&self) -> ID3D12Resource {
+        self.ready.memory.resource.clone()
     }
 }
 

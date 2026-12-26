@@ -1,7 +1,7 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
 use super::super::micromaps_bake::RECORD;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
-use super::super::records;
+use super::super::{records, tape};
 use super::*;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
@@ -30,10 +30,28 @@ struct Job {
     of_file: bool,
 }
 
+/// The words one of our programs is given.
+#[derive(Clone, Copy)]
+struct Given {
+    all: [u32; 25],
+    count: u32,
+}
+
+impl Given {
+    fn new(words: &[&[u32]]) -> Given {
+        let mut given = Given { all: [0; 25], count: 0 };
+        for &w in words.iter().copied().flatten() {
+            given.all[given.count as usize] = w;
+            given.count += 1;
+        }
+        given
+    }
+}
+
 /// One of our programs, with what it reads and writes.
 struct Run {
     step: Step,
-    words: Vec<u32>,
+    words: Given,
     from: [u64; 2],
     to: u64,
     /// The second thing it writes, if it does.
@@ -59,6 +77,15 @@ struct Batch {
     beside: Vec<Run>,
     keeps: Vec<Keep>,
     builds: Vec<Build>,
+    sizes: Vec<Size>,
+}
+
+/// Where a smaller size goes: into this buffer of the engine's, from the bench.
+struct Size {
+    buffer: ID3D12Resource,
+    to: u64,
+    bench: ID3D12Resource,
+    from: u64,
 }
 
 struct Build {
@@ -190,6 +217,7 @@ impl Recorder {
             self.barriers();
             let r = self.shared();
             let mut batch = Batch::default();
+            let since = Instant::now();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
                     r.why(&why);
@@ -206,6 +234,7 @@ impl Recorder {
             if jobs.iter().any(|j| j.of.kind == TOP) {
                 self.micromaps();
             }
+            r.rays.counts.recording.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
             if listing::rays() {
                 for job in jobs.iter().filter(|j| j.of.kind == TOP) {
                     let mut instances = vec![0u8; 64 * job.of.count as usize];
@@ -283,8 +312,12 @@ impl Recorder {
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
-        // (Asked now: what the engine was told once may have been for fewer instances.)
-        let sizes = all.sizes(&job.of, &geometries);
+        let sizes = match before {
+            // (With the same sum it is made of the same: the driver says the same, too.)
+            Some(b) if again && tape::on() => b.sizes,
+            // (Asked now: what the engine was told once may have been for fewer instances.)
+            _ => all.sizes(&job.of, &geometries),
+        };
         if !again && sizes[0] > room {
             return Err("a structure that takes more than its memory".into());
         }
@@ -323,7 +356,7 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         // (The word behind the triangles is the entry of the leaves.)
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 3) + 4 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        let is = Built { flags: job.of.wanted(), sum, sizes, small: again && before.is_some_and(|b| b.small) };
         // SAFETY: the caller's.
         let leaf = all.micromaps().filter(|_| !top && !again).and_then(|m| unsafe { m.wants(&job.of, &geometries) });
         let entry = if again { all.leaf_of(job.to) } else { leaf.as_ref().map(|l| l.entry) };
@@ -336,7 +369,7 @@ impl Recorder {
                 let to = self.bench(numbers);
                 let (from, at) = split(numbers_at);
                 let end = self.end_of(g.numbers_at(), at);
-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                let words = Given::new(&[&[g.triangles(), at, end, g.counts().1, u32::from(g.turned())]]);
                 batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, records: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
                 numbers_at = to;
             } else if g.turned() {
@@ -346,7 +379,7 @@ impl Recorder {
                 let to = self.bench(corners);
                 let (from, at) = split(corners_at - SMALL_HEAD);
                 let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
-                let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
+                let words = Given::new(&[&[g.counts().1, at, end, g.stride() as u32, 0]]);
                 batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, records: 0, groups: g.counts().1.div_ceil(THREADS) });
                 corners_at = to;
             }
@@ -388,10 +421,12 @@ impl Recorder {
             if place != NOWHERE {
                 let ((from, at), (others, numbers_from)) = (split(corners_at), split(numbers_at));
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
-                let mut words: Vec<u32> = rows.iter().map(|f| f.to_bits()).collect();
-                words.extend([here, first, i as u32, geometries.len() as u32]);
-                words.extend([g.corners_format(), if g.small() { 12 } else { g.stride() as u32 }, at, g.counts().1]);
-                words.extend([g.number_bytes(), numbers_from, place, triangles, entry.unwrap_or(NOWHERE)]);
+                let words = Given::new(&[
+                    &rows.map(f32::to_bits),
+                    &[here, first, i as u32, geometries.len() as u32],
+                    &[g.corners_format(), if g.small() { 12 } else { g.stride() as u32 }, at, g.counts().1],
+                    &[g.number_bytes(), numbers_from, place, triangles, entry.unwrap_or(NOWHERE)],
+                ]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
                 batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, records: 0, groups: here.div_ceil(THREADS).max(1) });
@@ -401,12 +436,12 @@ impl Recorder {
         if top && job.of.count != 0 {
             let (table, [low, high, entries]) = all.places();
             let (from, at) = split(instances);
-            let mut words = vec![job.of.count, at, place, low, high, entries];
             // (For the leaves: where the records of the materials are.)
             let (address, bytes) = r.views.records().map_or((0, 0), |(address, count)| (address, RECORD * count));
             let (records, records_at) = split(if address != 0 && all.micromaps().is_some() { self.on_card(address, bytes) } else { 0 });
             let bytes = if records != 0 { bytes.min(r.space.room(r.space.title_address(address))) as u32 } else { 0 };
-            words.extend([all.micromaps().map_or(0, |m| m.list().1), records_at, records_at + bytes]);
+            let leaves = all.micromaps().map_or(0, |m| m.list().1);
+            let words = Given::new(&[&[job.of.count, at, place, low, high, entries], &[leaves, records_at, records_at + bytes]]);
             let beside = self.bench(descriptions);
             build.instances = beside;
             batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, records, groups: job.of.count.div_ceil(THREADS) });
@@ -486,7 +521,7 @@ impl Recorder {
 
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+        let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
             b.used = 0;
         }
@@ -494,71 +529,10 @@ impl Recorder {
             return;
         }
         let r = self.shared();
-        let list = self.list();
-        self.mark(clock::STRUCTURES, || "structures for rays".into());
-        self.tracker.memory();
-        self.tracker.emit(&list);
-        // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
-        unsafe {
-            let of_leaves = r.rays.micromaps().map(|m| m.list());
-            let run = |runs: &[Run]| {
-                if runs.is_empty() {
-                    return;
-                }
-                let mut last = None;
-                // (The three that only the last program uses are always something.)
-                list.SetComputeRootShaderResourceView(5, of_leaves.map_or(r.nothing.va, |l| l.0));
-                list.SetComputeRootUnorderedAccessView(7, of_leaves.map_or(r.rays.pool(), |l| l.2));
-                for step in runs {
-                    if last != Some(step.step) {
-                        last = Some(step.step);
-                        list.SetPipelineState(r.rays.program(step.step));
-                    }
-                    list.SetComputeRoot32BitConstants(0, step.words.len() as u32, step.words.as_ptr().cast(), 0);
-                    list.SetComputeRootShaderResourceView(1, step.from[0]);
-                    list.SetComputeRootShaderResourceView(2, step.from[1]);
-                    list.SetComputeRootUnorderedAccessView(3, step.to);
-                    list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
-                    list.SetComputeRootShaderResourceView(6, if step.records != 0 { step.records } else { r.nothing.va });
-                    list.Dispatch(step.groups, 1, 1);
-                }
-            };
-            if !batch.unpacking.is_empty() || !batch.beside.is_empty() {
-                list.SetComputeRootSignature(&r.rays.signature);
-                self.state = 0;
-                self.sets[1] = Set::default();
-            }
-            if !batch.unpacking.is_empty() {
-                run(&batch.unpacking);
-                rays::barrier(&list);
-                r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
-            }
-            run(&batch.beside);
-            if let Some(m) = r.rays.micromaps() {
-                for k in &batch.keeps {
-                    list.CopyBufferRegion(m.kept().resource(), k.to, &k.from, k.at, k.bytes);
-                }
-            }
-            for b in &batch.builds {
-                self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
-                let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
-                let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
-                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: b.to,
-                    Inputs: rays::inputs(b.of.kind, flags, count, b.instances, &b.geometries),
-                    SourceAccelerationStructureData: if b.again { b.to } else { 0 },
-                    ScratchAccelerationStructureData: b.notes,
-                };
-                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                });
-                list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
-            }
-            rays::barrier(&list);
-            // The engine's processor reads the sizes some frames from now. Until then they say nothing.
-            let mut copied = false;
-            for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
+        // The engine's processor reads the sizes some frames from now. Until then they say nothing.
+        for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
+            // SAFETY: the caller's: a buffer of the engine's, whose memory is there.
+            unsafe {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
                 if let Some(p) = r.space.pointer(address) {
@@ -568,15 +542,112 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
-                copied = true;
-            }
-            if copied {
-                rays::barrier(&list);
+                batch.sizes.push(Size { buffer: buffer.clone(), to, bench: bench.buffer.clone(), from: at - bench.va });
             }
         }
+        // SAFETY: the caller's.
+        if !unsafe { self.begin() } {
+            return;
+        }
+        let list = self.list();
+        self.mark(clock::STRUCTURES, || "structures for rays".into());
+        self.tracker.memory();
+        self.tracker.emit(&list);
+        if batch.programs() {
+            self.state = 0;
+            self.sets[1] = Set::default();
+        }
+        let crumb = |b: &Build| {
+            self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
+        };
+        // SAFETY: the caller's list.
+        unsafe { batch.write(&r.rays, &list, crumb) };
         self.tracker.memory();
         self.worked = true;
+    }
+}
+
+impl Batch {
+    /// Programs of ours run for it.
+    fn programs(&self) -> bool {
+        !self.unpacking.is_empty() || !self.beside.is_empty()
+    }
+
+    /// Writes all of it into a list that whatever it reads was waited for in. `says` is told of each build before that is written.
+    ///
+    /// # Safety
+    /// A list that is open, on the thread that has it; buffers and structures that are there until the card is through with it.
+    unsafe fn write(&self, rays: &Rays, list: &List, mut says: impl FnMut(&Build)) {
+        let since = Instant::now();
+        // SAFETY: the caller's; programs of ours, whose root signature has these parameters.
+        unsafe {
+            // (The three that only the last program uses are always something.)
+            let (nothing, _) = rays.places();
+            let (leaves, _, seen) = rays.micromaps().map_or((nothing, 0, rays.pool()), |m| m.list());
+            let run = |runs: &[Run]| {
+                if runs.is_empty() {
+                    return;
+                }
+                let mut last = None;
+                list.SetComputeRootShaderResourceView(5, leaves);
+                list.SetComputeRootUnorderedAccessView(7, seen);
+                for step in runs {
+                    if last != Some(step.step) {
+                        last = Some(step.step);
+                        list.SetPipelineState(rays.program(step.step));
+                    }
+                    list.SetComputeRoot32BitConstants(0, &step.words.all[..step.words.count as usize], 0);
+                    list.SetComputeRootShaderResourceView(1, step.from[0]);
+                    list.SetComputeRootShaderResourceView(2, step.from[1]);
+                    list.SetComputeRootUnorderedAccessView(3, step.to);
+                    list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
+                    list.SetComputeRootShaderResourceView(6, if step.records != 0 { step.records } else { nothing });
+                    list.Dispatch(step.groups, 1, 1);
+                }
+            };
+            if self.programs() {
+                list.SetComputeRootSignature(&rays.signature);
+            }
+            if !self.unpacking.is_empty() {
+                run(&self.unpacking);
+                rays::barrier(list);
+                rays.counts.unpacked.fetch_add(self.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
+            }
+            run(&self.beside);
+            if let Some(m) = rays.micromaps() {
+                for k in &self.keeps {
+                    list.CopyBufferRegion(m.kept().resource(), k.to, &k.from, k.at, k.bytes);
+                }
+            }
+            for b in &self.builds {
+                says(b);
+                let flags = if b.again { rays.again(b.of.wanted()) } else { b.of.wanted() };
+                let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
+                let (to, kind, instances, source, notes) = (b.to, b.of.kind, b.instances, if b.again { b.to } else { 0 }, b.notes);
+                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: at,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                });
+                let build = move |list: &ID3D12GraphicsCommandList7, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]| {
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: to,
+                        Inputs: rays::inputs(kind, flags, count, instances, geometries),
+                        SourceAccelerationStructureData: source,
+                        ScratchAccelerationStructureData: notes,
+                    };
+                    list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
+                };
+                list.tell(&b.geometries, build, true);
+            }
+            rays::barrier(list);
+            for s in &self.sizes {
+                list.CopyBufferRegion(&s.buffer, s.to, &s.bench, s.from, 8);
+            }
+            if !self.sizes.is_empty() {
+                rays::barrier(list);
+            }
+        }
+        rays.counts.writing.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
     }
 }
 

@@ -8,10 +8,14 @@
 //!
 //! Both are written at their ends only, a blob before its entry. So what a run leaves that is killed is whole up to some entry, and what
 //! stands behind that one is cut off when the files are opened next. Of two entries with a name the later counts.
+//!
+//! With another pack nearly all names are others, and what was made of the last one's programs, some 3 GB, is of no use to anybody. Once everything
+//! that is wanted is there, the rest gives its room back ([`Compiled::only_asked`]).
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -23,6 +27,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::core::{Interface, w};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::fast::Sum;
 use crate::system::{Patience, roomy};
@@ -58,6 +63,9 @@ pub(crate) struct Compiled {
     to_write: Option<SyncSender<(Name, Vec<u8>)>>,
     writer: Option<JoinHandle<()>>,
     counts: Arc<Counts>,
+    /// What somebody asked for ([`Self::ask`]), and for how many bytes of the rest it is worth going through the files at the end (0: never).
+    asked: Arc<Mutex<HashSet<Name>>>,
+    worth: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -158,6 +166,50 @@ fn read_all(file: &File, bytes: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Has Windows do something with a file of ours, by a word for it and what that wants to know.
+fn control(file: &File, what: u32, with: &[u64]) -> std::io::Result<()> {
+    let mut took = 0;
+    // SAFETY: an open file, an array that lives for the call, and no answer but how long that is: none.
+    let done = unsafe {
+        DeviceIoControl(file.as_raw_handle(), what, with.as_ptr().cast(), size_of_val(with) as u32, std::ptr::null_mut(), 0, &mut took, std::ptr::null_mut())
+    };
+    if done == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Gives back the room of every blob that is not `asked` for, if that is `worth` it: how many there were, and their bytes.
+///
+/// The disk writes next to nothing for it: a file may have holes, and only the list is made anew. First the holes, then the list: whoever is killed in
+/// between has entries of blobs that are none, which nobody asks for.
+fn sweep(code: &File, list: &File, known: &HashMap<Name, Place>, asked: &HashSet<Name>, worth: u64) -> std::io::Result<(usize, u64)> {
+    /// `FSCTL_SET_SPARSE` and `FSCTL_SET_ZERO_DATA`.
+    const HOLES: u32 = 0x0009_00c4;
+    const HOLE: u32 = 0x0009_80c8;
+    /// Windows gives back whole pieces of this size, and writes noughts into what is less.
+    const PIECE: u64 = 64 << 10;
+    let gone = known.iter().filter(|(name, _)| !asked.contains(name)).map(|(_, p)| p.len);
+    let (count, bytes) = (gone.clone().count(), gone.sum());
+    if bytes < worth {
+        return Ok((0, 0));
+    }
+    let mut stay: Vec<(Name, Place)> = known.iter().filter(|(name, _)| asked.contains(name)).map(|(name, p)| (*name, *p)).collect();
+    stay.sort_unstable_by_key(|(_, p)| p.at);
+    control(code, HOLES, &[])?;
+    let mut from = HEAD as u64;
+    // (Behind the last one that stays the file is cut off when it is opened next.)
+    for (_, p) in &stay {
+        let hole = [from.next_multiple_of(PIECE), p.at / PIECE * PIECE];
+        if hole[0] < hole[1] {
+            control(code, HOLE, &hole)?;
+        }
+        from = p.at + p.len;
+    }
+    // (In the order they were written in: so none goes to a place whose entry is not in a new one yet.)
+    let entries: Vec<u8> = stay.iter().flat_map(|(name, p)| entry(*name, *p)).collect();
+    write_all(list, &entries, HEAD as u64)?;
+    list.set_len((HEAD + entries.len()) as u64)?;
+    Ok((count, bytes))
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -197,10 +249,12 @@ impl Compiled {
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
 
         let (code, known, counts) = (Arc::new(code), Arc::new(Mutex::new(known)), Arc::<Counts>::default());
-        let coming = Arc::<Mutex<HashSet<Name>>>::default();
+        let (coming, asked) = (Arc::<Mutex<HashSet<Name>>>::default(), Arc::<Mutex<HashSet<Name>>>::default());
+        let worth = Arc::<AtomicU64>::default();
         let (to_write, waiting) = sync_channel::<(Name, Vec<u8>)>(WAITING);
         let writer = {
             let (code, known, coming, counts) = (code.clone(), known.clone(), coming.clone(), counts.clone());
+            let (asked, worth) = (asked.clone(), worth.clone());
             let folder = folder.to_owned();
             let write = move || {
                 let mut room = true;
@@ -220,10 +274,29 @@ impl Compiled {
                     }
                     lock(&coming).remove(&name);
                 }
+                // (Nobody has the files any more but this.)
+                let worth = worth.load(Relaxed);
+                if worth != 0 {
+                    match sweep(&code, &list, &lock(&known), &lock(&asked), worth) {
+                        Ok((0, _)) => {}
+                        Ok((n, bytes)) => tracing::info!("PC renderer: {n} compiled pipelines of programs there are no longer went from the disk, {} MiB", bytes >> 20),
+                        Err(e) => tracing::warn!("PC renderer: compiled pipelines nobody wants stay on the disk: {e}"),
+                    }
+                }
             };
             std::thread::Builder::new().name("pipelines kept".into()).spawn(write).map_err(|e| format!("a thread for pipelines: {e}"))?
         };
-        Ok(Compiled { code, known, coming, to_write: Some(to_write), writer: Some(writer), counts })
+        Ok(Compiled { code, known, coming, to_write: Some(to_write), writer: Some(writer), counts, asked, worth })
+    }
+
+    /// `name` is one that is wanted.
+    pub(super) fn ask(&self, name: Name) {
+        lock(&self.asked).insert(name);
+    }
+
+    /// Everything that is wanted was asked for: the rest goes when this does, if it is `worth` so many bytes.
+    pub(super) fn only_asked(&self, worth: u64) {
+        self.worth.store(worth.max(1), Relaxed);
     }
 
     /// Something is kept under a name, or will be soon.
@@ -362,6 +435,56 @@ pub(super) mod tests {
         // Another driver: nothing of it is of use.
         assert_eq!(open(2).len(), 0);
         assert_eq!((size(CODE), size(LIST)), (HEAD as u64, HEAD as u64));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn what_nobody_asks_for_gives_its_room_back() {
+        let at = folder("swept");
+        let open = || Compiled::open(&at, [7; HEAD]).expect("the files");
+        let size = |name: &str| std::fs::metadata(at.join(name)).unwrap().len();
+        // What the file takes of the disk, holes left out.
+        let takes = || {
+            let path: Vec<u16> = at.join(CODE).to_string_lossy().encode_utf16().chain([0]).collect();
+            // SAFETY: a path with its nought behind it.
+            u64::from(unsafe { windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW(path.as_ptr(), std::ptr::null_mut()) })
+        };
+        let of = |n: u8| blob(n, 200_000 + usize::from(n));
+        let kept = open();
+        (0..40u8).for_each(|n| kept.put(n.into(), of(n)));
+        drop(kept);
+        let whole = takes();
+        // Not worth it: nothing changes.
+        let ask = |all: &[u8], worth: u64| {
+            let kept = open();
+            all.iter().for_each(|&n| kept.ask(n.into()));
+            kept.only_asked(worth);
+            drop(kept);
+        };
+        ask(&[3], 1 << 30);
+        assert_eq!((open().len(), takes()), (40, whole));
+        // Every fourth stays, and one new one.
+        let stay = [3, 7, 11, 15, 19, 23, 27];
+        let kept = open();
+        kept.put(50, of(50));
+        stay.iter().chain(&[50]).for_each(|&n| kept.ask(n.into()));
+        kept.only_asked(1);
+        drop(kept);
+        assert_eq!(size(LIST), (HEAD + 8 * ENTRY) as u64);
+        assert!(takes() < whole / 2, "{} of {whole}", takes());
+        let kept = open();
+        assert_eq!(kept.len(), 8);
+        for n in stay.into_iter().chain([50]) {
+            assert!(kept.get(n.into()) == Some(of(n)), "blob {n}");
+        }
+        assert!(!kept.has(4));
+        // What comes then is written behind it.
+        kept.put(4, of(4));
+        drop(kept);
+        assert_eq!(open().get(4), Some(of(4)));
+        // Only the last ones go: the file ends where the rest does.
+        ask(&stay, 1);
+        assert_eq!((open().len(), size(CODE)), (7, HEAD as u64 + (0..=27).map(|n| of(n).len() as u64).sum::<u64>()));
         let _ = std::fs::remove_dir_all(&at);
     }
 

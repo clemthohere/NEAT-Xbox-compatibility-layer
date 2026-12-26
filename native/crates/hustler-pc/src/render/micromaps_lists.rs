@@ -15,6 +15,10 @@ impl Recorder {
     pub(super) unsafe fn micromaps(&mut self) {
         let r = self.shared();
         let Some(m) = r.rays.micromaps() else { return };
+        // SAFETY: the caller's.
+        if !unsafe { self.begin() } {
+            return;
+        }
         let Some(mut todo) = m.plan(r.rays.now(), &r.views, &r.space, r.rays.structures()) else { return };
         // SAFETY: the caller's, all the way down.
         unsafe {
@@ -53,7 +57,7 @@ impl Recorder {
             for h in &todo.holes {
                 let at = self.bench(HOLES_BYTES) - bench.1;
                 let words = [h.texture, h.least.to_bits(), at as u32];
-                list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+                list.SetComputeRoot32BitConstants(0, &words, 0);
                 list.Dispatch(HOLES_GROUPS[0], HOLES_GROUPS[1], 1);
                 copies.push((at, h.back, HOLES_BYTES));
             }
@@ -66,7 +70,7 @@ impl Recorder {
                 let shift = |slot| 4 * r.views.shift(slot);
                 let mut words = vec![p.triangles, at as u32, p.of.numbers, shift(p.of.numbers), p.of.corners, shift(p.of.corners), p.of.turned.into(), 0];
                 words.extend(p.of.fit.map(f32::to_bits));
-                list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+                list.SetComputeRoot32BitConstants(0, &words, 0);
                 list.Dispatch(p.triangles.div_ceil(PLACES_THREADS), 1, 1);
                 copies.push((at, p.back, bytes));
             }
@@ -77,7 +81,11 @@ impl Recorder {
             }
             for d in todo.doubles.drain(..) {
                 let [first, notes] = d.notes.map(|n| self.bench(n.max(256)));
-                d.build_micromaps(&list, first);
+                // (A tape may make the calls later than this. The card reads what it is made from later still.)
+                r.rays.no_longer(d.memory());
+                let d = Arc::new(d);
+                let its = d.clone();
+                list.tell(&[], move |list, _: &[u64]| its.build_micromaps(list, first), true);
                 let moved: Vec<u64> = d
                     .moved
                     .iter()
@@ -97,10 +105,9 @@ impl Recorder {
                 rays::barrier(&list);
             }
             for (d, moved, notes) in second {
-                let size = self.bench(8);
-                d.build(&list, m.kept().va, &moved, notes, size);
+                let (size, kept) = (self.bench(8), m.kept().va);
                 copies.push((size - bench.1, d.size_back, 8));
-                r.rays.no_longer(d.memory());
+                list.tell(&[], move |list, _: &[u64]| d.build(list, kept, &moved, notes, size), true);
             }
             rays::barrier(&list);
             for (from, to, bytes) in copies {

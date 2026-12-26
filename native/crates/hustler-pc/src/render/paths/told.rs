@@ -1,0 +1,128 @@
+//! What the passes counted, now and then, for the log.
+use std::sync::{Mutex, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::GONE;
+use crate::render::rays::own_buffer;
+use crate::render::sheet;
+
+/// What `notes` of `shaders/paths/trace.hlsl` writes, and how often it is asked for.
+const BYTES: u64 = 8192;
+const EVERY: u64 = 600;
+
+struct Notes {
+    written: ID3D12Resource,
+    va: u64,
+    back: ID3D12Resource,
+    /// The frame they were asked for in, until they are read.
+    asked: Option<u64>,
+    last: u64,
+}
+
+static NOTES: Mutex<Option<Notes>> = Mutex::new(None);
+
+/// Where this frame's notes go; none: it is not their time.
+pub(crate) fn due(device: &ID3D12Device, now: u64) -> Option<u64> {
+    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    if notes.is_none() {
+        let written = own_buffer(device, BYTES).ok()?;
+        // SAFETY: a live buffer.
+        let va = unsafe { written.GetGPUVirtualAddress() };
+        // (The first come after a second: by then what the light remembers has filled.)
+        *notes = Some(Notes { written, va, back: sheet::buffer(device, BYTES, D3D12_HEAP_TYPE_READBACK).ok()?, asked: None, last: now.saturating_sub(EVERY - 60) });
+    }
+    let n = notes.as_mut()?;
+    (n.asked.is_none() && now >= n.last + EVERY).then(|| {
+        (n.asked, n.last) = (Some(now), now);
+        n.va
+    })
+}
+
+/// They were written in this list: they are brought to where they can be read.
+pub(crate) fn fetch(list: &ID3D12GraphicsCommandList7) {
+    let notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(n) = notes.as_ref() else { return };
+    let turn = |before: bool| {
+        let one = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: if before { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_COPY },
+            SyncAfter: if before { D3D12_BARRIER_SYNC_COPY } else { D3D12_BARRIER_SYNC_COMPUTE_SHADING },
+            AccessBefore: if before { D3D12_BARRIER_ACCESS_UNORDERED_ACCESS } else { D3D12_BARRIER_ACCESS_COPY_SOURCE },
+            AccessAfter: if before { D3D12_BARRIER_ACCESS_COPY_SOURCE } else { D3D12_BARRIER_ACCESS_UNORDERED_ACCESS },
+        }];
+        let group = [D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: one.as_ptr() } }];
+        // SAFETY: an open list; the barrier lives for the call.
+        unsafe { list.Barrier(&group) };
+    };
+    turn(true);
+    // SAFETY: two buffers of this size that are never freed.
+    unsafe { list.CopyBufferRegion(&n.back, 0, &n.written, 0, BYTES) };
+    turn(false);
+}
+
+/// A frame ended: what has come by now is said.
+pub(super) fn frame(now: u64) {
+    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(n) = notes.as_mut().filter(|n| n.asked.is_some_and(|asked| now >= asked + GONE)) else { return };
+    n.asked = None;
+    let mut words = [0u32; BYTES as usize / 4];
+    let mut place = std::ptr::null_mut();
+    // SAFETY: a buffer for reading of this size, which the card is through with.
+    unsafe {
+        if n.back.Map(0, None, Some(&mut place)).is_err() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(place.cast::<u32>(), words.as_mut_ptr(), words.len());
+        n.back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+    }
+    say(&words);
+}
+
+fn say(words: &[u32]) {
+    let word = |at: usize| words[at / 4];
+    let real = |at: usize| f32::from_bits(word(at));
+    let three = |at: usize| [real(at), real(at + 4), real(at + 8)];
+    tracing::info!(
+        tick = word(0),
+        picture = ?[word(16), word(20)],
+        still = word(24),
+        exposure = real(28),
+        level = real(124),
+        records = ?[word(32), word(36), word(40), word(44)],
+        sun = ?three(48),
+        sun_on = word(60),
+        sun_rgb = ?three(64),
+        lamps = word(76),
+        lamp_tick = word(92),
+        sky_tick = word(96),
+        camera = ?three(80),
+        rays = word(384),
+        sky = word(388),
+        looks = word(392),
+        cells = ?[word(2176), word(2180)],
+        "path tracing: a frame"
+    );
+    // The passes' own counters, from here on ([`shaders/paths/shared.hlsli`], OFF_PATH).
+    const PATH: usize = 1024;
+    let mean = |at: usize| word(PATH + at) as f32 / (word(PATH + 472).max(1) as f32 * 4096.0);
+    let unknown: Vec<usize> = (0..512).filter(|n| word(PATH + 1088 + n / 32 * 4) >> (n % 32) & 1 != 0).collect();
+    let taken: u32 = (0..32).map(|i| word(PATH + 4 * i).count_ones()).sum();
+    tracing::info!(
+        whole = word(PATH + 392),
+        lamps_theirs = word(PATH + 508),
+        lamps_placed = word(PATH + 504),
+        lamps_taken = taken,
+        light_theirs = mean(464),
+        light_ours = mean(468),
+        mirrored_theirs = mean(476),
+        mirrored_ours = mean(480),
+        paint = word(PATH + 512),
+        woven = word(PATH + 548),
+        velvet = word(PATH + 552),
+        see_through = word(PATH + 564),
+        glass = ?[word(PATH + 600), word(PATH + 612)],
+        water = ?[word(PATH + 460), word(PATH + 500)],
+        materials_without_a_rule = ?unknown,
+        "path tracing: what it found"
+    );
+}

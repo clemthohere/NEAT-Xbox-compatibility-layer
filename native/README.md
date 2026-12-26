@@ -32,11 +32,18 @@ cargo build --release --locked -p hustler-game -p pack-builder
 3. `hustler pc-program "<your copy's executable>" bin\larp.exe`
 4. Start `bin\larp.exe` with `LARP_GAME_DIR`, `LARP_DATA_DIR` and `LARP_CACHE_DIR` set.
 
+NEAT's launcher does 1 to 4 by itself when a folder `native` with the three programs and `shader-replace` lies beside `neat.exe`
+(`launcher/src-tauri/src/native.rs`); `scripts/build-release.ps1` packages it. `pack-builder --compile-replacements` makes `shader-replace`, so that
+no player needs a shader compiler. Without the folder the launcher starts the compatibility layer.
+
 ## Where it comes from
 
 Hustler, made by CoinTosser: version d137, from the cleaned copy by skodar as continued by SavageCore (`SavageCore/cointosser`, commit `a894214`,
 GPL-3.0-or-later). Hustler began as a fork of VODKA 0.7.0, by skuza and its contributors, itself a fork of `larp`. The notices in the source files are
 kept. Line endings were made uniform.
+
+The path traced light (`crates/hustler-pc/shaders/paths`, `src/render/paths`) is from [VIPT](https://github.com/noasden/VIPT) 0.3.4 by noasden, GPL-3.0-or-later:
+only that part of it, read through and compiled here from its sources.
 
 Left out on purpose: the patches that report a paid membership and an account reward as owned, and the list of paid add-ons unlocked by default.
 `LARP_OWNED` names the add-ons you bought, as in the rest of NEAT.

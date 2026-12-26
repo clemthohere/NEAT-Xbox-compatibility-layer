@@ -41,6 +41,7 @@ use super::finished::Finished;
 use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
+use super::tape::List;
 use super::{joined, micromaps, rectangles, rootsig, sampler_places, slow, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
@@ -164,22 +165,30 @@ impl Made {
     /// Lists recorded side by side should set it this way, and begin without one (`Reset` with none): the first of them goes alone. Two
     /// threads that set the same new state at the same moment have brought NVIDIA's driver down; it seems to finish a state when it is
     /// first set, and not to guard that.
-    pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
-        let Some(State { state, used, sets, .. }) = self.there() else { return false };
+    pub(crate) fn set<'a>(&self, list: impl Into<List<'a>>) -> bool {
+        let Some(state) = self.there() else { return false };
         let began = slow::begins();
-        // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
-        let set = || unsafe { list.SetPipelineState(state) };
-        let mut first = false;
-        used.get_or_init(|| {
-            first = true;
-            set();
-        });
-        if !first {
-            set();
-        }
+        // (By its address: it stays until the card is through with every list that may have it, and nobody else takes it away.)
+        let place = std::ptr::from_ref(state);
+        let set = move |list: &ID3D12GraphicsCommandList7, _: &[u64]| {
+            // SAFETY: a live list, and a state that stays.
+            let (state, used) = unsafe { (&(*place).state, &(*place).used) };
+            // SAFETY: as above. (The list does not hold on to the state.)
+            let set = || unsafe { list.SetPipelineState(state) };
+            let mut first = false;
+            used.get_or_init(|| {
+                first = true;
+                set();
+            });
+            if !first {
+                set();
+            }
+        };
+        // SAFETY: as above.
+        unsafe { list.into().tell(&[], set, false) };
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
-            sets.fetch_add(1, Ordering::Relaxed);
+            state.sets.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
@@ -507,6 +516,15 @@ impl Pipelines {
     }
 
     /// How much of what was to be kept could not be written.
+    /// Every pipeline somebody may want was looked for ([`Self::missing`]): what is kept besides goes from the disk at the end.
+    pub(super) fn only_these(&self) {
+        /// Bytes that are worth it.
+        const WORTH: u64 = 64 << 20;
+        if let Some(compiled) = &self.shared.compiled {
+            compiled.only_asked(WORTH);
+        }
+    }
+
     pub(crate) fn not_kept(&self) -> u64 {
         self.shared.compiled.as_ref().map_or(0, Compiled::not_written)
     }
@@ -958,6 +976,7 @@ impl Recipe {
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
     fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
+        compiled.ask(name);
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
             (true, true) => Missing::Nothing,
@@ -1786,7 +1805,7 @@ pub(crate) mod tests {
         device: ID3D12Device,
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
-        list: ID3D12GraphicsCommandList6,
+        list: ID3D12GraphicsCommandList7,
         fence: ID3D12Fence,
         depth: ID3D12Resource,
         view: ID3D12DescriptorHeap,
@@ -1802,7 +1821,7 @@ pub(crate) mod tests {
             unsafe {
                 let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
                 let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-                let list: ID3D12GraphicsCommandList6 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
                 list.Close().unwrap();
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

@@ -724,6 +724,9 @@ mod tests {
             assert!(!theirs(url), "{}: {url}", package.id);
         }
         assert!(!theirs(crate::updater::REPO), "{}", crate::updater::REPO);
+        for (name, url) in crate::COMMUNITY_LINKS {
+            assert!(!theirs(url), "{name}: {url}");
+        }
     }
 
     #[test]

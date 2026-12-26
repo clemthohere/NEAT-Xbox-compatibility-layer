@@ -27,6 +27,8 @@ pub(crate) enum On {
     Pages,
     /// Lists go to the card.
     Lists,
+    /// A queue stands until a list is written ([`super::tape`]).
+    Tapes,
     /// A thread of the engine's sleeps until the card is so far.
     Card,
     /// The picture goes to the window.
@@ -37,7 +39,7 @@ pub(crate) enum On {
     Driver,
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
@@ -46,6 +48,7 @@ const NAMES: [&str; 12] = [
     "buffers",
     "pages",
     "handing lists over",
+    "waiting for lists to be written",
     "asleep until the card was so far",
     "handing the picture over",
     "memory from Windows",
@@ -76,6 +79,10 @@ const MOST: u64 = 500;
 /// From now on the calls into the driver are timed.
 pub(super) fn time_calls() {
     TIMED.store(true, Relaxed);
+}
+
+pub(super) fn times_calls() -> bool {
+    TIMED.load(Relaxed)
 }
 
 /// A call into the driver begins: when, if anybody wants to know.

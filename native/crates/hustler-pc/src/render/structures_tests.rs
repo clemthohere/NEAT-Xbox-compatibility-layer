@@ -1,7 +1,7 @@
 //! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and which way what was hit
 //! faces looked up.
 use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
-use super::super::super::records;
+use super::super::super::{records, tape};
 use super::*;
 
 #[path = "micromaps_tests.rs"]
@@ -157,8 +157,18 @@ fn hit(what: u32, z: f32, all: u32) -> Hit {
     Hit { far: z + 10.125, what, all, facing: FACING }
 }
 
+/// Whoever records the builds makes the calls, and then a tape's player does: rays hit the same.
 #[test]
 fn rays_hit_what_the_engine_described() {
+    hit_what_was_described();
+    let before = tape::played();
+    tape::begin(true).unwrap();
+    hit_what_was_described();
+    tape::over();
+    assert!(tape::played() > before + 8);
+}
+
+fn hit_what_was_described() {
     let Some(mut s) = Scene::new("rays", RAYS) else { return };
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);

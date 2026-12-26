@@ -82,12 +82,6 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'useMfgUnlocker',
-    label: 'Built-in MFG-Unlocker',
-    description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
-    control: 'toggle',
-  },
-  {
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
@@ -175,62 +169,11 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'districtLogos',
-    label: 'District Logos Every Entry',
-    description: 'Shows a district\'s logo each time you enter a different district, not only when you first discover it. Discovery and saves are unchanged. On by default.',
-    control: 'toggle',
-  },
-  {
-    key: 'asyncCompute',
-    label: 'Async Compute Queue',
-    description: 'Use a dedicated compute queue when the game submits async work. Choose Dynamic or 5 recording workers to allow it.',
-    control: 'toggle',
-  },
-  {
-    key: 'lazyPipelines',
-    label: 'Lazy Pipeline Compilation',
-    description: 'Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.',
-    control: 'toggle',
-  },
-  {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Dynamic keeps 5 recording workers with async compute and requests up to 8 when it is off. Fixed choices above 5 disable game async compute.',
+    description: 'Threads that record the picture for the graphics card. Automatic fits them to your processor.',
     control: 'select',
-    choices: [['0', 'Dynamic (5 / 8)'], ...pairChoices('5', '6', '7', '8')],
-  },
-  {
-    key: 'giUltraRange',
-    label: 'Ultra GI Reflection Range',
-    description: 'Roughness range for RT reflections when Global Illumination Quality is set to Ultra (applies on next launch). Medium (0.75–1.0) is the safe default; Wide (0.90–1.0) and Max (0.95–1.0) keep RT reflections active on rougher surfaces.',
-    control: 'select',
-    choices: [
-      ['medium', 'Medium (0.75–1.0 · Default)'],
-      ['wide', 'Wide (0.90–1.0)'],
-      ['max', 'Max (0.95–1.0)'],
-    ],
-  },
-  {
-    key: 'dlssPreset',
-    label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
-    control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
-  },
-  {
-    key: 'dlssInt8',
-    label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Hardware INT8 Tensor Core kernels for DLSS SR & Ray Reconstruction on RTX 20/30 GPUs (dlssg_sm86). Auto accelerates RR (all modes) & SR Performance/Ultra Perf; Preset M/L forces INT8 on all quality modes including Quality. With the MFG Unlocker on, the INT8 package does DLSS frame generation itself and the Unlocker is not loaded (the two crash together).',
-    control: 'select',
-    choices: [
-      ['off', 'Off (Stock FP16)'],
-      ['auto-precision', 'Auto · Precision (INT8)'],
-      ['auto-performance', 'Auto · Performance (INT8 2:4)'],
-      ['m-int8', 'Preset M · Precision (INT8)'],
-      ['m-perf', 'Preset M · Performance (INT8 2:4)'],
-      ['l-int8', 'Preset L · Precision (INT8)'],
-      ['l-perf', 'Preset L · Performance (INT8 2:4)'],
-    ],
+    choices: [['0', 'Automatic'], ...pairChoices('5', '6', '7', '8')],
   },
   {
     key: 'mipBias',
@@ -245,51 +188,9 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'prepareMode',
-    label: 'Shader Preparation Mode',
-    description: 'Fast translates shaders only; Balanced adds core pipelines; Full compiles all pipelines.',
-    control: 'select',
-    choices: [
-      ['fast', 'Fast (Shaders Only)'],
-      ['balanced', 'Balanced'],
-      ['full', 'Full (All Pipelines)'],
-    ],
-  },
-  {
-    key: 'texturePolicy',
-    label: 'Texture Memory Policy',
-    description: 'Lets idle kept mips expand into spare VRAM headroom (Off uses the fixed 128–512 MiB cap).',
-    control: 'select',
-    choices: [
-      ['off', 'Default (Fixed Cap)'],
-      ['vram', 'VRAM Headroom'],
-      ['full', 'Full (+ Adaptive Mips)'],
-    ],
-  },
-  {
-    key: 'quadPrewarm',
-    label: 'Quad Mask Prewarming',
-    description: 'Pre-compiles quad sample-mask PSO variants ahead of fade transitions.',
-    control: 'select',
-    choices: [
-      ['masked', 'Masked (Default)'],
-      ['mesh', 'Mesh + Masked'],
-      ['off', 'Off'],
-    ],
-  },
-  {
     key: 'streamBudget',
     label: 'Stream Budget',
     description: 'Caps texture and geometry streaming memory requested by the title.',
-    control: 'integer',
-    min: 1,
-    placeholder: 'Default',
-    unit: 'MB',
-  },
-  {
-    key: 'cardBudget',
-    label: 'Card VRAM Budget',
-    description: 'Caps the VRAM allocation budget used by the compatibility layer.',
     control: 'integer',
     min: 1,
     placeholder: 'Default',
@@ -301,29 +202,8 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Maximum decoded data kept in the DirectStorage disk cache.',
     control: 'integer',
     min: 0,
-    placeholder: '256',
+    placeholder: '8',
     unit: 'GB',
-  },
-  {
-    key: 'cacheMaxGb',
-    label: 'Shader & Pipeline Cache Cap',
-    description: 'Maximum combined size of translated shaders and compiled pipeline blobs (0 = unlimited). Offline prep auto-prunes stale builds.',
-    control: 'integer',
-    min: 0,
-    placeholder: '12',
-    unit: 'GB',
-  },
-  {
-    key: 'disableD3dImplicitCache',
-    label: 'Disable Windows D3DSCache Duplication',
-    description: 'Sets LARP_D3D_IMPLICIT_CACHE=0 (ID3D12Device9::ShaderCacheControl) so pipelines saved in NEAT blobs are not duplicated into %LOCALAPPDATA%\\D3DSCache.',
-    control: 'toggle',
-  },
-  {
-    key: 'mfgUnlocker',
-    label: 'Custom MFG-Unlocker DLL',
-    description: 'Optional override DLL path. Leave blank to use the built-in verified mfg/MFGUnlocker.dll.',
-    control: 'dll',
   },
   {
     key: 'ultimateEdition',
@@ -453,11 +333,12 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
   'console',
+  'path_tracing',
   'display_mode',
   'hdr',
-  'hdr_peak_brightness',
-  'hdr_black_level',
-  'hdr_brightness',
+  'hdr_tonemap',
+  'hdr_peak_nits',
+  'hdr_game_nits',
   'hdr_paper_white',
   'resolution',
   'ultrawide',
@@ -465,10 +346,8 @@ export const graphicsTabFields: string[] = [
   'vsync',
   'frame_rate',
   'texture_detail',
-  'giUltraRange',
   'gamma',
   'perfOverlay',
-  'perf_alerts',
 ]
 
 /** DualSense options shown on the Controls page. */
@@ -491,36 +370,25 @@ export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_de
 export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
-  'dlssPreset',
   'ray_reconstruction',
-  'dlssInt8',
+  'rr_raw',
+  'reflection_rays',
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
-  'useMfgUnlocker',
   'reflex',
-  'frame_warp',
-  'frame_warp_reach',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'rainFix', 'districtLogos']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'closeOnLaunch', 'weatherFix', 'rainFix', 'exit_game_menu']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
-  'asyncCompute',
-  'lazyPipelines',
   'subrenderWorkers',
   'mipBias',
-  'prepareMode',
-  'texturePolicy',
-  'quadPrewarm',
   'streamBudget',
-  'cardBudget',
   'dstorageCacheGb',
-  'cacheMaxGb',
-  'disableD3dImplicitCache',
   'scaling_mode',
   'taa',
   'motion_blur_limit',
@@ -528,30 +396,30 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['ultimateEdition', 'viceCityPack']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
-  hdr_peak_brightness: 'Peak brightness of your HDR display in nits (400–4000).',
-  hdr_black_level: 'HDR black floor (0–100). Lower gives deeper blacks; raise if shadows lose detail.',
-  hdr_brightness: 'Overall HDR picture brightness (0–100).',
+  path_tracing: 'All light, shadows and reflections follow real rays: the best picture there is, for about half more time a frame. Needs DLSS, and turns Ray Reconstruction on.',
+  hdr_tonemap: 'How bright scenes are fitted to your HDR display. Game keeps the picture as its makers graded it; the others reach further into the display\'s range. More HDR rows are in the F10 menu.',
+  hdr_peak_nits: 'The brightest your display can show. Display takes what Windows reports, so run Windows HDR Calibration once.',
+  hdr_game_nits: 'How bright white is in the scene, in nits (203 is the reference).',
   hdr_paper_white: 'HUD, menu, and overlay brightness in HDR (80–500 nits).',
-  perf_alerts: 'Auto shows sustained performance/VRAM alerts in-game (F11 to dismiss).',
   resolution: 'Output display resolution.',
-  frame_rate: 'Target frame-rate cap. Pick 60 for smooth pacing.',
+  frame_rate: 'The most frames the game itself draws in a second. Generated frames come on top.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with NVIDIA DLSS or Intel XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
-  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
+  ray_reconstruction: "NVIDIA's AI denoiser for ray-traced light, shadows and reflections. Needs nvngx_dlssd.dll from Runtimes.",
+  rr_raw: 'Reflections at the full size that is drawn, given to Ray Reconstruction untouched. The sharpest picture; Off is faster.',
+  reflection_rays: 'Full traces every reflection. Game looks in the picture first and traces only the rest, which is faster.',
   upscaler_sharpening: 'Post-upscale sharpening strength, from off to 1.0.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (DLSS up to 4×; XeSS runs at 2× on NVIDIA GPUs).',
-  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); Intel XeSS runs at 2× on NVIDIA GPUs.',
+  frame_generation: 'Adds AI frames between the drawn ones. DLSS 3× and more need an RTX 50 card; Auto picks the number that fits your display. XeSS runs at 2×.',
+  frame_generator: 'DLSS for RTX 40 and 50 cards. XeSS for RTX 20 and 30 cards.',
   scaling_mode: "The game's own render size as a part of the output size; while DLSS or XeSS upscales, its size is used instead.",
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
-  frame_warp: 'Experimental Reflex 2 Frame Warp. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, your own copy of nvngx_latewarp.dll in dlss\\, and an active upscaler. Works without Frame Generation or with DLSS Frame Generation; unsupported with XeSS Frame Generation. Off by default.',
-  frame_warp_reach: 'Limits how far Reflex 2 Frame Warp can rotate each frame (1.0°–4.0°). Default 1.9° matches the NGX single-pass gather kernel; higher values may cause edge artifacts.',
-  neural_rendering_scale: 'At 25%, DLSS 5 processes fewer pixels for higher FPS, though lighting and fine detail may look softer. Display resolution stays the same.',
+  neural_rendering_scale: 'A smaller share is faster, with softer light and detail. The output resolution stays the same.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
   depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
@@ -582,16 +450,21 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],
-  perf_alerts: [
-    { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
-    { value: 'always', label: 'Always' },
-    { value: 'off', label: 'Off' },
+  path_tracing: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'light', label: 'Light' },
+    { value: 'normal', label: 'Normal' },
+    { value: 'high', label: 'High' },
+    { value: 'max', label: 'Max' },
   ],
   frame_rate: [
     { value: '20', label: '20' },
     { value: '30', label: '30', matches: ['default', '30'] },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: '120', label: '120' },
+    { value: '144', label: '144' },
+    { value: '240', label: '240' },
   ],
   upscaler: [
     { value: 'off', label: 'Off' },
@@ -599,14 +472,21 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'xess', label: 'XeSS' },
   ],
   ray_reconstruction: [
-    { value: 'off', label: 'Off', matches: ['default', 'off'] },
-    { value: 'on', label: 'On' },
+    { value: 'off', label: 'Off' },
+    { value: 'on', label: 'On', matches: ['default', 'on'] },
+  ],
+  reflection_rays: [
+    { value: 'game', label: 'Game' },
+    { value: 'full', label: 'Full', matches: ['default', 'full'] },
   ],
   frame_generation: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
+    { value: '5x', label: '5×' },
+    { value: '6x', label: '6×' },
+    { value: 'auto', label: 'Auto' },
   ],
   frame_generator: [
     { value: 'dlss', label: 'DLSS', matches: ['default', 'dlss'] },
@@ -616,10 +496,6 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On', matches: ['default', 'on'] },
     { value: 'boost', label: 'Boost' },
-  ],
-  frame_warp: [
-    { value: 'off', label: 'Off', matches: ['default', 'off'] },
-    { value: 'on', label: 'On' },
   ],
   texture_detail: [
     { value: 'full', label: 'Full', matches: ['default', 'full'] },
@@ -671,15 +547,16 @@ export const qualityGroupShortLabels: Record<string, string> = {
   'World, Vehicles & Peds': 'World & Misc',
 }
 
+/** Runtimes that the Hustler program does not load: not offered. */
+export const unusedRuntimes = new Set(['dlss-int8', 'mfg'])
+
 export const runtimeHighlights: Record<string, string> = {
   agility: 'Core D3D12',
   sdl: 'Window & Input',
   dlss: 'RTX Upscaling',
   'dlss-rr': 'RTX Ray Reconstruction',
-  'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
-  mfg: 'RTX 20/30/40 DLSS FG Unlocker',
 }
 
 export type QualityPresetId = 'medium' | 'high' | 'ultra'
@@ -690,7 +567,6 @@ export interface QualityPreset {
   summary: string
   launch: {
     console: string
-    giUltraRange: string
   }
   settings: Record<string, string>
 }
@@ -700,16 +576,14 @@ export const qualityPresets: QualityPreset[] = [
     id: 'medium',
     label: 'Medium',
     summary:
-      'Series X · DLSS Performance + RR + XeSS FG 2× · Textures 1 level down · Medium GI & shadows · Draw distance 80% · Crowds & traffic 75%',
+      'Series X · DLSS Performance + RR + FG 2× · Textures 1 level down · Medium GI & shadows · Draw distance 80% · Crowds & traffic 75%',
     launch: {
       console: 'series-x',
-      giUltraRange: 'medium',
     },
     settings: {
       upscaler: 'dlss',
       upscaler_mode: 'performance',
       ray_reconstruction: 'on',
-      frame_generator: 'xess',
       frame_generation: '2x',
       reflex: 'on',
       texture_detail: '1 level down',
@@ -739,16 +613,14 @@ export const qualityPresets: QualityPreset[] = [
     id: 'high',
     label: 'High',
     summary:
-      'Recommended baseline · Series X · DLSS Performance + RR + XeSS FG 2× · Textures Full (Ultra) · High GI & RT shadows · Ultra timecycle · Draw distance 100%',
+      'Recommended baseline · Series X · DLSS Performance + RR + FG 2× · Textures Full (Ultra) · High GI & RT shadows · Ultra timecycle · Draw distance 100%',
     launch: {
       console: 'series-x',
-      giUltraRange: 'medium',
     },
     settings: {
       upscaler: 'dlss',
       upscaler_mode: 'performance',
       ray_reconstruction: 'on',
-      frame_generator: 'xess',
       frame_generation: '2x',
       reflex: 'on',
       texture_detail: 'full',
@@ -778,16 +650,14 @@ export const qualityPresets: QualityPreset[] = [
     id: 'ultra',
     label: 'Ultra',
     summary:
-      'Series X · DLSS Quality + RR + XeSS FG 2× · Textures Full (Ultra) · Ultra GI (Wide reflections) · High RT & Ultra shadows · Draw distance 125% · Crowds & traffic 100%',
+      'Series X · DLSS Quality + RR + FG 2× · Textures Full (Ultra) · Ultra GI · High RT & Ultra shadows · Draw distance 125% · Crowds & traffic 100%',
     launch: {
       console: 'series-x',
-      giUltraRange: 'wide',
     },
     settings: {
       upscaler: 'dlss',
       upscaler_mode: 'quality',
       ray_reconstruction: 'on',
-      frame_generator: 'xess',
       frame_generation: '2x',
       reflex: 'on',
       texture_detail: 'full',
