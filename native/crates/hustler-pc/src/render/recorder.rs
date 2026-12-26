@@ -74,6 +74,12 @@ const UNSAID: u32 = 64;
 /// the old renderer emits them at its dispatch.
 const WINDOW_CULL: u64 = 0xa1f6_cdf8_8749_60a9;
 
+/// Counts how many pixels are how bright, for the exposure. The dispatch right in front of it (`d511f57ab09c0a90`) stores 0 in the same two buffers of
+/// 256 counts, and the engine names no wait between the two (seen in a frame written down, [`listing`]): a card that runs them at once may set back what
+/// is counted already, and the picture gets brighter than it should. (Of the buffers up to 64 KiB that two programs of that frame share without a wait,
+/// these are the only ones the first stores to: to the others both only add.)
+const COUNTS_BRIGHTNESS: u64 = 0x214c_ae4f_6e1e_f745;
+
 /// The ordering barrier around a [`WINDOW_CULL`] dispatch: before it,
 /// everything (`SYNC_ALL`) is seen by compute shading; after it, compute's
 /// unordered-access stores are seen by everything. One global barrier, as
@@ -1487,6 +1493,9 @@ impl Recorder {
             }
             if !skipped {
                 self.writes_depth(pipe, groups, indirect.is_none(), hash);
+            }
+            if hash == COUNTS_BRIGHTNESS {
+                self.wait(Wait::REWRITTEN);
             }
             self.tracker.emit_for(&list, true);
             // (The window culling's ordering barriers, #437: behind the
