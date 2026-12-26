@@ -7,7 +7,8 @@
 cbuffer UserData : register(b0, space0) { uint4 ud[4]; };
 ByteAddressBuffer lists : register(t252, space1);
 ByteAddressBuffer shifts : register(t253, space1);
-RWByteAddressBuffer world : register(u247, space1);
+RWByteAddressBuffer worldBytes : register(u247, space1);
+#include "bounds.hlsli"
 uint2 bufferOf(uint entry)
 {
     uint v = lists.Load((ud[1].x >> 5u << 2u) + entry * 4u);

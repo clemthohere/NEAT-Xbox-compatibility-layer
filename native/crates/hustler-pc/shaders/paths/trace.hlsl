@@ -35,7 +35,8 @@ cbuffer Settings : register(b0)
 #define BUDGET (((picks >> 8) & 4095u) * 64u)           // how many cells are lit anew each frame
 #define SHADE (float((picks >> 20) & 255u) * 0.01)      // how much light the shade outdoors gets, 1 as it is
 #define SHARP (float(mode >> 26) * 0.02)                // how much narrower than they are mirrors spread, 0 as they are
-RWByteAddressBuffer world : register(u0);
+RWByteAddressBuffer worldBytes : register(u0);
+#include "bounds.hlsli"
 RWByteAddressBuffer instances : register(u1);
 RWByteAddressBuffer triangles : register(u2);
 RWByteAddressBuffer dump : register(u3);
