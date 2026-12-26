@@ -749,6 +749,11 @@ pack): one ray a pixel, no history, no filter. The passes behind them that only 
 (`raw_shadows.rs`). The sun's traces at the full rate have no raw version; they do the same by a word of ours (`sun_rr.hlsli`). The line
 `raw shadows:` of the log counts both ways.
 
+What they cost depends on whether something that moves throws the shadow (bit 1 of a block's word, `hit_moved` of `shaders/replace/raw/sun_surface.hlsli`): a
+pixel near such a shadow gets 4 to 8 rays, any other 2. In a frozen scene that went on and off by itself: at the motel the two large traces took 4.9 ms at one
+moment and 1.5 at another, with the same settings and the same picture. So compare the times of two frozen shots without these two
+(`693d1d787d4a22eb`, `ffd9788ba9fec033`), or where both show the same.
+
 ### Path traced light
 
 `path_tracing` in the menu (`LARP_PATH_TRACING`; off, light, normal, high, max; `render/paths.rs`) puts our own light in the place of the engine's:
