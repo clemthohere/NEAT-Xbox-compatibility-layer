@@ -1200,6 +1200,8 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
             "tex1darray" => 6,
             "tex2darray" => 7,
             "tex2darrayu" => 7 | 0x80,
+            "buf" => 10,
+            "bufu" => 10 | 0x80,
             _ => return Err(bad("unknown UAV shape")),
         };
         if out.iter().any(|&(r, _, _, _)| r == u_reg) {
@@ -2362,13 +2364,13 @@ mod tests {
     fn a_tuavs_sidecar_declares_table_uavs() {
         let text = "# outputs\n0 1 16 tex2d\n1 1 17 tex2du # packed\n\n2 0 3 tex3d\n3 1 20 tex2darray\n";
         assert_eq!(super::tuavs_of(text), Ok(vec![(0, 1, 16, 2), (1, 1, 17, 0x82), (2, 0, 3, 4), (3, 1, 20, 7)]));
+        assert_eq!(super::tuavs_of("4 1 3 buf\n5 1 4 bufu\n"), Ok(vec![(4, 1, 3, 10), (5, 1, 4, 0x8a)]));
         for bad in [
             "",
             "# nothing\n",
             "0 1 16",
             "0 1 16 raw",
             "0 1 16 texcube",
-            "0 1 16 buf",
             "256 1 16 tex2d",
             "0 1 16 tex2d\n0 1 17 tex2d",
             "u0 1 16 tex2d",

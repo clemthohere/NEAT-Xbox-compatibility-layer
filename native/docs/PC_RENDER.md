@@ -568,6 +568,13 @@ programs of a pair in this form or neither, and only where the card then holds m
 `LARP_MESH_PACK` has the values of `LARP_MESH_TRIM`. The pack has the form only for pairs of its list of pipelines that gain by it (`meshes.rs` of the pack builder, whose log
 says how many): for every program that could have one it would be half as large again.
 
+### A program both ways
+
+Of a compute or pixel program we wrote ourselves the pack has the translation too (form 7), whole and with its own bindings, unless the program traces rays, reads what such a one wrote in a
+layout of its own, or has a raw version. `LARP_PC_RENDER_TITLES=1` runs the translations, `=<hash>+<hash>` those of some: to tell whose a fault is, and with `LARP_PC_RENDER_TIMES`
+what a program of ours saves. The two programs that make the picture (7c649c422f6208e4 with DLSS, 6318f669e4f17d65 at full size) stand the other way round, because only
+their translation takes the settings for a screen in HDR: ours runs where the game draws for none, which is settled when the first of their pipelines is made.
+
 ### Mesh programs written by hand
 
 `native/shaders/replace/meshes` (from Tequila) has mesh programs written in the terms of the *usual* translation: they read its words, registers and tables, views in the root signature and
@@ -928,6 +935,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_RUNS_ON=0` | with it: the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
+| `LARP_PC_RENDER_TITLES=1`, `=<hash>+<hash>` | the translations run in the place of the compute and pixel programs we wrote ourselves, all or these ("A program both ways") |
 | `LARP_NATIVE_MESHES=0` | the translations run in the place of the mesh programs written by hand ("Mesh programs written by hand") |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
