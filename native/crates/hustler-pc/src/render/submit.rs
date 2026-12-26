@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{
 use windows::core::Interface;
 
 use super::apart::Later;
-use super::clock;
+use super::{clock, copies};
 use super::files::word;
 use super::labels;
 use super::mapper::Mapper;
@@ -312,6 +312,8 @@ impl Submission {
         }
         let queue = &self.cards[which].queue;
         let began = Instant::now();
+        // (What the lists read is there.)
+        copies::all_made();
         // (If that fails the device is gone, and the next call says it.)
         let _ = self.mapper.before(queue);
         // (Reflex: the first flush of a frame opens its submission; this is where ours execute.)
@@ -346,6 +348,8 @@ impl Submission {
     /// The engine's processor wrote a word that a queue may wait for.
     pub(crate) fn told(&self, address: u64, value: u64) {
         labels::went("told", 0, address, value);
+        // (Lists that wait for it may read what was written before it.)
+        copies::all_made();
         super::queued::told(address, value);
         self.signals.told(address, value);
     }
