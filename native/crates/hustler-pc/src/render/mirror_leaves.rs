@@ -7,8 +7,11 @@
 //!
 //! `LARP_MIRROR_LEAVES=0`: as the title has it.
 //!
-//! And for a test ([`narrower`]): the pictures on the things in a mirror so many levels finer. The programs that shade what the rays hit take the
-//! level by how wide a ray is there, which they have from constants of theirs: these are given to them once more with a narrower ray.
+//! And the pictures on everything else in a mirror ([`narrower`]): the programs that shade what the rays hit read them as coarse as suits a ray twice as
+//! wide as a pixel that is drawn, which is four pixels of a finished picture of twice the size. They have the width from constants of theirs. While
+//! Ray Reconstruction makes the picture these are given to them once more with a narrower ray, so that letters in a window are as sharp as beside it.
+//!
+//! `LARP_MIRROR_LEVELS=<0 to 4>`: so many levels finer than the title's instead, always; 0 is as the title has it.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -37,8 +40,10 @@ pub(crate) fn traces(hash: u64) -> bool {
 /// So many levels finer at the most.
 const FINEST: u32 = 4;
 
-/// How many levels finer a scene wants the pictures in mirrors. 0 in play.
-static FINER: AtomicU32 = AtomicU32::new(0);
+/// How many levels finer than the title's a scene wants the pictures in mirrors; [`BY_PIXEL`]: what holds in play.
+static FINER: AtomicU32 = AtomicU32::new(BY_PIXEL);
+/// As fine as the finished picture shows them.
+const BY_PIXEL: u32 = u32::MAX;
 /// How wide the engine has a ray get with its way (of solid things, water, glass), `f32`s' bits, by the last program that traced some.
 static WIDTHS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
@@ -58,21 +63,48 @@ pub(crate) fn words(hash: u64) -> Option<[(u32, u32); 2]> {
     Some([(0, ON), (1, if super::rrhit::raw() { PIXEL.load(Relaxed) } else { 0 })])
 }
 
-/// Whether a scene wants finer pictures than the title in mirrors.
+/// The levels that hold now: a scene's, or what the environment says, or by the pixel.
+#[inline]
+fn wanted() -> u32 {
+    static ASKED: OnceLock<u32> = OnceLock::new();
+    match FINER.load(Relaxed) {
+        BY_PIXEL => *ASKED.get_or_init(|| match std::env::var("LARP_MIRROR_LEVELS").map(|value| levels(&value)) {
+            Ok(Ok(levels)) => levels,
+            Ok(Err(why)) => {
+                tracing::warn!("mirrors: LARP_MIRROR_LEVELS: {why}");
+                BY_PIXEL
+            }
+            Err(_) => BY_PIXEL,
+        }),
+        levels => levels,
+    }
+}
+
+/// Whether pictures in mirrors are to be finer than the title's.
 #[inline]
 pub(crate) fn finer() -> bool {
-    FINER.load(Relaxed) != 0
+    match wanted() {
+        BY_PIXEL => super::rrhit::raw() && PIXEL.load(Relaxed) != 0,
+        levels => levels != 0,
+    }
 }
 
-/// A scene's `set mirror_levels`: so many.
+/// So many levels, or `default` for what holds in play.
 pub(crate) fn levels(value: &str) -> Result<u32, String> {
-    value.trim().parse().ok().filter(|n| *n <= FINEST).ok_or_else(|| format!("it is a number up to {FINEST}"))
+    match value.trim() {
+        "default" => Ok(BY_PIXEL),
+        value => value.parse().ok().filter(|n| *n <= FINEST).ok_or_else(|| format!("it is a number up to {FINEST}, or default")),
+    }
 }
 
+/// A scene's `set mirror_levels`.
 pub(crate) fn try_out(value: &str) -> Result<(), String> {
     let levels = levels(value)?;
     FINER.store(levels, Relaxed);
-    tracing::info!("mirrors: pictures {levels} levels finer than the title's");
+    match levels {
+        BY_PIXEL => tracing::info!("mirrors: pictures as in play"),
+        _ => tracing::info!("mirrors: pictures {levels} levels finer than the title's"),
+    }
     Ok(())
 }
 
@@ -84,7 +116,37 @@ pub(crate) fn as_wide_as(widths: [f32; 3]) {
 /// A number of a program's constants, at [`WIDTH_AT`]: ours for it, if it is a width of the rays in mirrors.
 pub(crate) fn narrower(number: f32) -> Option<f32> {
     let is = number > 0.0 && WIDTHS.iter().any(|width| width.load(Relaxed) == number.to_bits());
-    is.then(|| number / (1u32 << FINER.load(Relaxed).min(FINEST)) as f32)
+    is.then(|| match wanted() {
+        // (The programs double it.)
+        BY_PIXEL => number.min(f32::from_bits(PIXEL.load(Relaxed)) / 2.0),
+        levels => number / (1u32 << levels.min(FINEST)) as f32,
+    })
+}
+
+/// The entries of the programs' tables that had such a number. Every entry is looked at only for the first frames that have mirrors ([`LOOKS`]):
+/// thousands of programs a frame have one, and it lies where reading is slow.
+static ENTRIES: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
+static LOOKED: AtomicU32 = AtomicU32::new(0);
+const LOOKS: u32 = 500_000;
+
+/// Whether an entry may have such a number.
+pub(crate) fn may_have(entry: u32) -> bool {
+    if ENTRIES.iter().any(|e| e.load(Relaxed) == entry) {
+        return true;
+    }
+    LOOKED.load(Relaxed) < LOOKS && WIDTHS.iter().any(|width| width.load(Relaxed) != 0) && LOOKED.fetch_add(1, Relaxed) < LOOKS
+}
+
+/// An entry had one. Whether that is news.
+pub(crate) fn has(entry: u32) -> bool {
+    for e in &ENTRIES {
+        match e.compare_exchange(u32::MAX, entry, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(there) if there == entry => return false,
+            Err(_) => {}
+        }
+    }
+    false
 }
 
 /// Where the programs that shade have it, in bytes.
@@ -125,11 +187,22 @@ mod tests {
 
     #[test]
     fn only_a_width_gets_narrower() {
+        // (Nobody knows a width yet.)
+        assert!(!may_have(7));
         as_wide_as([0.0006, 0.0, 0.0012]);
         FINER.store(levels("2").unwrap(), Relaxed);
         assert_eq!([0.0006, 0.0, 0.0012, 0.0024].map(narrower), [Some(0.0006 / 4.0), None, Some(0.0003), None]);
-        FINER.store(0, Relaxed);
+        // In play no wider than half a pixel of the finished picture, and never wider than the title's.
+        FINER.store(levels("default").unwrap(), Relaxed);
+        finished(2160, std::f32::consts::FRAC_PI_2);
+        assert_eq!([0.0006, 0.0012, 0.0024].map(narrower), [Some(1.0 / 2160.0), Some(1.0 / 2160.0), None]);
+        finished(1080, std::f32::consts::FRAC_PI_2);
+        assert_eq!(narrower(0.0006), Some(0.0006));
         assert!(["", "5", "-1", "on"].iter().all(|value| levels(value).is_err()));
+        // Every entry is looked at for a while, and then those that had one.
+        assert!(may_have(7) && has(7) && !has(7));
+        LOOKED.store(LOOKS, Relaxed);
+        assert!(may_have(7) && !may_have(8));
     }
 
     #[test]

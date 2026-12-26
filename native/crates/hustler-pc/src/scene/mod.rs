@@ -388,6 +388,7 @@ impl Scene {
             // (What was tried out goes with the scene. Without the engine there was nothing.)
             let _ = crate::engine::timecycle::try_out("off");
             let _ = crate::engine::mirror_trees::try_out("default");
+            let _ = crate::render::mirror_leaves::try_out("default");
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
             self.doing = Doing::Done;

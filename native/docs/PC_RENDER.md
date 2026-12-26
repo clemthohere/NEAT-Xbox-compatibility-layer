@@ -741,8 +741,10 @@ solid body of 576 triangles without a picture of its own (0x40), and mirrors sho
 the list: without 0x40 the whole tree is gone.) How far depends on the size of the tree and on its kind, not on the player's settings, which move only what is
 drawn. Here the engine compares with numbers of ours, and trees are real ones twice as far (`engine/mirror_trees.rs`, `LARP_MIRROR_TREES`; a line of the log
 says how far the title has them). `set mirror_trees <times>` in a scene tries others. And the programs that shade what a ray hits read its pictures at the level
-`7 + log2(2 * way * width)`, whatever a texture's size: for 128 texels a metre and a ray twice as wide as a pixel that is drawn. `set mirror_levels <n>` in a
-scene gives them a ray `2^n` times narrower, to compare. `docs/scenes/window.txt` tries both.
+`7 + log2(2 * way * width)`, whatever a texture's size: for 128 texels a metre and a ray twice as wide as a pixel that is drawn. With DLSS at twice the size
+that is four pixels of the finished picture, two levels too coarse: letters in a window had 6 to 8 pixels from dark to light, edges 2. So while Ray Reconstruction makes
+the picture these programs get their constants from us, with a ray as wide as a pixel of the finished picture. `set mirror_levels <n>` in a
+scene gives them one `2^n` times narrower than the title's, to compare. `docs/scenes/window.txt` tries both.
 
 ### Shadows for Ray Reconstruction
 
@@ -974,6 +976,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_MICROMAPS=0` | the card is not told where leaves and fences have holes: rays ask the program at each |
 | `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, takes the next leaf whole, and reads the pictures as coarse |
+| `LARP_MIRROR_LEVELS=<0 to 4>` | the pictures on things in mirrors so many levels finer than the title's, not as fine as the finished picture shows them; 0 is the title's own |
 | `LARP_MIRROR_TREES=<times>` | how many times as far as in the title rays meet real trees, not simplified ones (2; 1 is the title's own, 16 the most) |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
 | `LARP_PC_RENDER_WRITTEN=0` | the buffers of the rays' scene are copied whole, not only what the engine wrote of them (`written.rs`) |

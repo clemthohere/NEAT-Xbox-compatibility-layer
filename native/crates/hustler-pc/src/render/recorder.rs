@@ -2488,6 +2488,9 @@ impl Recorder {
     /// As [`Self::stage`], for a dispatch.
     unsafe fn narrower(&mut self, i: usize, entry: u32) -> Option<u64> {
         use super::mirror_leaves::WIDTH_AT;
+        if !super::mirror_leaves::may_have(entry) {
+            return None;
+        }
         // SAFETY: the caller's: a record the engine wrote, and bytes the card would read; the room is as long as they are.
         unsafe {
             let record = self.cell(1, i, entry).record;
@@ -2512,8 +2515,9 @@ impl Recorder {
                 return None;
             }
             to.byte_add(WIDTH_AT).write(ours.to_bits());
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::info!("mirrors: entry {entry} of a program's table {i} says how wide the rays get: {width}, and {ours} from us"));
+            if super::mirror_leaves::has(entry) {
+                tracing::info!("mirrors: entry {entry} of a program's table {i} says how wide the rays get: {width}, and {ours} from us");
+            }
             let va = self.r.views.tables.va + at;
             self.narrow = Some((address, ours.to_bits(), va));
             Some(va)
@@ -2754,7 +2758,7 @@ impl Recorder {
                     },
                     None => 0,
                 };
-                // (A test: the pictures on what mirrors show, finer than the title has them.)
+                // (The pictures on what mirrors show, as fine as the finished picture.)
                 let va = if n == 1 && super::mirror_leaves::finer() { roots.table_at(v.slot).and_then(|i| self.narrower(i, v.entry)).unwrap_or(va) } else { va };
                 if va == 0 {
                     let c = roots.table_at(v.slot).map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
