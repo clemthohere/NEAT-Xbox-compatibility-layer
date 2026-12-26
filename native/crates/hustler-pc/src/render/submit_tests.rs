@@ -1,4 +1,4 @@
-use super::super::apart;
+use super::super::tape::Later;
 use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
 use super::*;
@@ -106,15 +106,17 @@ fn lists_the_card_is_through_with_are_begun_anew_ahead() {
 #[test]
 fn a_list_somebody_still_writes_keeps_its_place() {
     let Some(b) = Bench::new() else { return };
-    apart::begin(usize::MAX - 1).unwrap();
     b.put(&[5, 6, 0, 0]);
     // It copies the first number over the second, and what comes behind it finds that there.
     let later = |good: bool| {
         let Order::Run(open) = b.copy(false, 0, 1) else { unreachable!() };
-        Order::Later(apart::give(open, move |_| {
+        let later = Later::new();
+        let its = later.clone();
+        std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
-            good
-        }))
+            its.is(if good { Ok(open) } else { Err(open) });
+        });
+        Order::Later(later)
     };
     let done = Arc::new(Word::default());
     b.s.go(0, vec![b.copy(false, 1, 2), later(true), b.copy(false, 1, 3)]);

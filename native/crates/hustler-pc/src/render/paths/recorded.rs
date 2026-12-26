@@ -32,7 +32,7 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Recorder::begin`]; a list is open.
-    pub(super) unsafe fn before(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, role: Role) {
+    pub(super) unsafe fn before(&mut self, list: &List, pipe: Pipe, role: Role) {
         use Program::*;
         let Some((world, own)) = paths::there() else { return };
         let Some(picture) = paths::picture() else { return };
@@ -92,7 +92,7 @@ impl Recorder {
     ///
     /// # Safety
     /// As [`Self::before`].
-    pub(super) unsafe fn behind(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, role: Role) {
+    pub(super) unsafe fn behind(&mut self, list: &List, pipe: Pipe, role: Role) {
         use Program::*;
         let done = self.done;
         match role {
@@ -133,7 +133,7 @@ impl Recorder {
     }
 
     /// Runs programs of ours with the tables of the engine's dispatch. `false`: there are none.
-    unsafe fn beside_theirs(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, world: &World, own: &Own, steps: &[Step]) -> bool {
+    unsafe fn beside_theirs(&mut self, list: &List, pipe: Pipe, world: &World, own: &Own, steps: &[Step]) -> bool {
         // SAFETY: the caller's; every program runs with the root signature and the plan it was made with.
         unsafe {
             let Some(roots) = self.tables_now(pipe) else { return false };
@@ -156,7 +156,7 @@ impl Recorder {
     }
 
     /// Runs the programs that trace, on their own root signature.
-    unsafe fn traced(&mut self, list: &ID3D12GraphicsCommandList7, world: &World, own: &Own, scenes: &Scenes, picture: [u32; 2], what: Frame) {
+    unsafe fn traced(&mut self, list: &List, world: &World, own: &Own, scenes: &Scenes, picture: [u32; 2], what: Frame) {
         let r = self.shared();
         let words = match what {
             Frame::Sun => paths::sun_words(scenes.near),

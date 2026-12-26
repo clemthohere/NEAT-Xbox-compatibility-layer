@@ -60,6 +60,13 @@ struct Took {
 thread_local! {
     /// The job this thread is about to record.
     static TOOK: Cell<Option<Took>> = const { Cell::new(None) };
+    /// How long the one takes that it records now.
+    static TAKES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// How long the job usually takes that the calling thread records now, in microseconds. (Nought: none, or nobody knows yet.)
+pub(crate) fn takes() -> u32 {
+    TAKES.get()
 }
 
 /// The frames since the last line in the log.
@@ -279,7 +286,9 @@ impl State {
         kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
         let own = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { None };
+        TAKES.set(kind.takes.load(Relaxed));
         let answer = f();
+        TAKES.set(0);
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };

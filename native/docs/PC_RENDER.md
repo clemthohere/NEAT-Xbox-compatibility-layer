@@ -361,6 +361,23 @@ at each draw cost a third of the frame.
 Corner cases that are the console's: rectangles are three corners (`Rectangles`), fans and quads use the engine's own index buffers, a part of
 each quad of pixels is drawn by the program's own form for it (stage `Quad`).
 
+### Tapes
+
+A frame's recording is over when its longest job is. In the city that is the lighting's with 12.2 ms, and 6.8 of those were spent in the driver's calls that fill the
+list; none of them has an answer. So in a job that takes 2 ms or more (`engine/order.rs` knows) the recorder puts its calls on a tape, a ring of 512 KiB, which takes
+some ten nanoseconds each, and goes on. One of six threads (`pc-tape-0` to `5`) plays the tape into the list: the same calls in the same order (`tape.rs`).
+
+* **The recorder has a `List`**, with the API's calls under their names. Whoever needs the API's own list dereferences it and waits until all that was told before
+  is in it, so a call that is not made for the tape is slow there and never wrong.
+* **An ended list has its place in the engine's order at once** (`Order::Later`); whoever hands it to the card waits until it is played and closed.
+* **What a call names** stays until the card is through with the list, and a list counts as begun until then. What the API reads only during the call goes on the tape
+  as a copy. The descriptors of targets are read when the call is played: before a recorder writes over its oldest ones, all tapes play what they have.
+* **A new pipeline state is still set by one thread alone the first time**, now by the player.
+* While the calls themselves are looked at (the card's clock, the timing of the driver's calls, a frame that is written down, the crash record), no list goes over a tape.
+
+The line "recorded" in the log says how many lists were played, how often a job found no tape free, and how long a recorder waited for its player, for room on the
+tape, and a queue for a list.
+
 ## Pipelines before play
 
 The engine creates every pipeline it has while it starts, some 84,000, and never says which it will draw with; it draws with a few thousand. The first
@@ -510,11 +527,8 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
-* **A long row of builds is written beside the job** (`apart.rs`). In the city the engine brings some 320 structures up to date in the middle of the lighting's
-  recording job, which is the longest of the frame. From 24 builds on, a row gets a list of its own, which a thread of ours (`pc-builds`) writes while
-  the job goes on. Its place in the engine's order is taken from the beginning (`Order::Later`), and whoever hands it to the card waits until it is written.
-  What an update needs is also remembered with the structure instead of asked of the driver again. `LARP_PC_RENDER_BUILDS=0` goes back to both. The line
-  "structures" in the log says how long the recording threads and the writing took either way, and how long a queue stood for it.
+* **What an update needs** is remembered with the structure instead of asked of the driver again (some 320 updates a frame in the city). The line
+  "structures" in the log says how long the recording threads took for them, and how much of that was the list's calls.
 
 A program names a structure by a view in a table; it is bound as a root view (`t248` and on). `rt_pack.py` of the notes puts these rows into the
 binding data. `LARP_PC_RENDER_RAYS=0` builds nothing: every structure is an empty one.
@@ -684,7 +698,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_SUN_LEAF_SHADOWS=0` | near leaves throw the shadow of their whole triangles there |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
-| `LARP_PC_RENDER_BUILDS=0` | whoever records a job writes the builds of structures in it, and the driver is asked for the size of each |
+| `LARP_PC_RENDER_TAPE=0`, `=2` | whoever records a job makes the driver's calls (and asks it for the size of each update of a structure); every list goes over a tape, for tests |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
