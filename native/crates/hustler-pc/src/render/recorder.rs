@@ -2129,6 +2129,9 @@ impl Recorder {
                     Source::WindowNight => crate::engine::weather::window_night_word(),
                     Source::RawShifts => shifts,
                     Source::Other(what @ hdr::FIRST..=hdr::LAST) => hdr::word(what),
+                    // (Copies of the title's memory by page, which there are none of here. A program written by hand has the word from the
+                    // translation it stands in for, and does not read it; one that reads it is not in the pack.)
+                    Source::Other(larp_shader::emit::USER_MEMORY_BASE) => 0,
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0
