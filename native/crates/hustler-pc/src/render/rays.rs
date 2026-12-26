@@ -45,7 +45,7 @@ pub(super) const BOTTOM: u32 = 1;
 pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
 pub(super) const FAST_TRACE: u32 = 4;
-const FAST_BUILD: u32 = 8;
+pub(super) const FAST_BUILD: u32 = 8;
 const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
 const KNOWN: u32 = 0x3f;
@@ -857,7 +857,8 @@ impl Rays {
         [("-corners.bin", self.pool.resource(), self.pool.end()), ("-places.bin", &self.places.resource, self.places.bytes)]
     }
 
-    /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
+    /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it. Behind them, those with
+    /// triangles that are not solid ([`Micromaps::text`]).
     pub(super) fn text(&self) -> String {
         let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
@@ -871,6 +872,7 @@ impl Rays {
             let beside = t.beside.map_or("nothing beside".into(), |(place, bytes)| format!("beside {place:#x}+{bytes:#x}"));
             text.push_str(&format!("{:#x} {:#x} {built} {beside}\n", self.structures.va + at, t.len));
         }
+        self.micromaps().inspect(|m| text.push_str(&m.text(self.structures.va)));
         text
     }
 

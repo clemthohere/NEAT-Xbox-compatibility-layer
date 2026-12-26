@@ -35,7 +35,8 @@ impl Recorder {
         let Some(m) = r.rays.micromaps() else { return Ok(()) };
         let whole = |bytes: u64| bytes.next_multiple_of(256);
         let answers: u64 = todo.holes.iter().map(|_| whole(HOLES_BYTES)).chain(todo.places.iter().map(|p| whole(PLACE * u64::from(p.triangles)))).sum();
-        let builds: u64 = todo.doubles.iter().map(|d| d.notes.iter().map(|&n| whole(n.max(256))).sum::<u64>() + 256).sum();
+        let of_links: u64 = todo.links.iter().map(|l| whole(l.notes.max(256))).sum();
+        let builds: u64 = of_links + todo.doubles.iter().map(|d| d.notes.iter().map(|&n| whole(n.max(256))).sum::<u64>() + 256).sum::<u64>();
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             self.room_on_bench(answers + builds)?;
@@ -76,7 +77,7 @@ impl Recorder {
             }
 
             let mut second = Vec::new();
-            if !todo.doubles.is_empty() || !todo.smaller.is_empty() {
+            if !todo.doubles.is_empty() || !todo.links.is_empty() || !todo.smaller.is_empty() {
                 self.mark(clock::STRUCTURES, || "structures with micromaps".into());
             }
             for d in todo.doubles.drain(..) {
@@ -97,6 +98,13 @@ impl Recorder {
                     })
                     .collect();
                 second.push((d, moved, notes));
+            }
+            // (Their doubles are built when the engine moves them: `prepare`.)
+            for l in todo.links.drain(..) {
+                let notes = self.bench(l.notes.max(256));
+                r.rays.no_longer(l.memory().clone());
+                list.CopyBufferRegion(m.kept().resource(), l.to, l.memory(), l.from, l.bytes);
+                list.tell(&[], move |list, _: &[u64]| l.build(list, notes), true);
             }
             for &(from, to) in &todo.smaller {
                 list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);

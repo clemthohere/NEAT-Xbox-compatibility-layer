@@ -593,13 +593,20 @@ picture and say whether something is there. RTX cards from the 40 series on can 
   of it takes some fifty frames, a few structures at a time, and nothing waits for it.
 * **An instance gets the double only if its records are those it was made by** (`instances` compares a sum over the words that matter). With other
   materials, or a texture that came anew, it gets the plain one, and the double is made again.
-* **Without**: structures that are brought up to date each frame (their micromaps would have to be linked anew), the solid, water and panes, cards
-  before tier 1.2. The line `rays:` of the log ends with the counts.
+* **Leaves that move** (the engine brings their structure up to date in every frame) keep their places in the pictures, so their micromaps stay. Only
+  the double has to move: it is built out of the engine's own corners the next time these move, for some frames both are brought up to date, and from then on
+  the double alone, so the card has no more to do than before. The first one stands still then. So every instance gets the double, and one with
+  other materials has its micromaps switched off (`DISABLE_OMMS`). When the materials change, both move again until every list has the first one, and
+  the double goes. The engine's own memory and sizes are not touched: a double lies in memory of ours.
+* **Without**: the solid, water and panes, structures of more than 32 geometries or 100,000 triangles, a few triangles out of a long list of corners, cards
+  before tier 1.2. The line `structures:` of the log ends with the counts: first those since the start, with why some were left alone, then what there is
+  *now*, with why some go without. (The two do not add up: a structure the engine gave back is in the first only.)
 * **Every program that traces has to be told** when it is made (`TRACES_THEM`, a flag of the pipeline from Agility SDK 1.620 on, valid for programs of before shader
   model 6.9): one that is not may do anything where it meets a micromap. So these pipelines have other names among the kept ones, and are compiled
   once more. An older Direct3D refuses the flag, though it may speak of tier 1.2: with one, rays go without micromaps, and the log says so.
 
-`LARP_PC_RENDER_MICROMAPS=0` does without. The test on the card (`micromaps_tests.rs`) compares 4,096 rays in every frame from the first build to the double.
+`LARP_PC_RENDER_MICROMAPS=0` does without. The tests on the card (`micromaps_tests.rs`) compare 4,096 rays in every frame from the first build to the double,
+once with leaves that lie still and once with leaves that move in every frame.
 It needs the program's own Direct3D (`HUSTLER_D3D12`, [Checks](PC_SYSTEM.md#checks)).
 
 ### Leaves in mirrors
@@ -729,7 +736,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   of our textures it named, whole: `HTEX`, then width, height, depth, format, bytes of a row and rows as words, then the rows.
   Its buffers are there as they were right behind the call, in `<shot>-<program>-<entry>.buf`.
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
-  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), which way every triangle faces (`-corners.bin`) and
+  structure's line (`-structures.txt`; behind them a line for each with triangles that are not solid: whether it has micromaps or why not, and what its
+  materials say), what became of each since the start (`-past.txt`), which way every triangle faces (`-corners.bin`) and
   where each structure's are (`-places.bin`).
 * `LARP_D3D12_DRED=1`: when the card is lost, the host's failure line says which command of which of our lists it was at, by name (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went

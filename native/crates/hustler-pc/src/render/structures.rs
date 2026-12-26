@@ -1,4 +1,5 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
+use super::super::micromaps::Moved;
 use super::super::micromaps_bake::RECORD;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::{records, tape};
@@ -98,6 +99,8 @@ struct Build {
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
+    /// Its double with micromaps moves along, or in its place; and what it works in.
+    double: Option<(Moved, u64)>,
 }
 
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
@@ -360,20 +363,25 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.look_at(job) };
         }
+        // (An entry with the micromaps that is there already: the structure moves, or is built anew in its place.)
+        let stays = |entry: &u32| again || before.is_some_and(|b| b.sum == sum) && all.micromaps().is_some_and(|m| m.stays(*entry, &geometries));
+        let moves = if top { None } else { all.leaf_of(job.to).filter(stays) };
+        let of_double = moves.zip(all.micromaps()).map_or(0, |(entry, m)| m.notes(entry).next_multiple_of(256));
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
-        let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        let needs = notes + of_double + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
+        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None, double: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         // (The word behind the triangles is the entry of the leaves.)
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 3) + 4 * u64::from(triangles) };
         let leafy = geometries.iter().filter(|g| !g.solid()).map(Geometry::triangles).sum();
         let is = Built { flags: job.of.wanted(), sum, sizes, small: again && before.is_some_and(|b| b.small), of: [job.of.count, triangles, leafy], file: job.of_file };
         // SAFETY: the caller's.
-        let leaf = all.micromaps().filter(|_| !top && !again).and_then(|m| unsafe { m.wants(&job.of, &geometries) });
-        let entry = if again { all.leaf_of(job.to) } else { leaf.as_ref().map(|l| l.entry) };
+        let leaf = all.micromaps().filter(|_| !top && !again && moves.is_none()).and_then(|m| unsafe { m.wants(&job.of, &geometries) });
+        let entry = moves.or(leaf.as_ref().map(|l| l.entry));
         let place = all.built(job.to, is, kept, top, entry);
+        let double = moves.zip(all.micromaps()).and_then(|(entry, m)| m.moves(entry, !again, all.now()));
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -460,6 +468,7 @@ impl Recorder {
             batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, records, groups: job.of.count.div_ceil(THREADS) });
         }
         build.notes = self.bench(notes);
+        build.double = double.map(|d| (d, self.bench(of_double)));
         if job.size_to != 0 {
             build.size = Some((self.bench(8), job.size_to));
         }
@@ -650,7 +659,14 @@ impl Batch {
                     };
                     list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
                 };
-                list.tell(&b.geometries, build, true);
+                if b.double.as_ref().is_none_or(|(d, _)| !d.alone) {
+                    list.tell(&b.geometries, build, true);
+                }
+                if let Some((Moved { link, whole, .. }, notes)) = &b.double {
+                    let (link, whole, notes) = (link.clone(), *whole, *notes);
+                    let flags = if whole { link.flags() } else { rays.again(link.flags()) };
+                    list.tell(&b.geometries, move |list, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]| link.build(list, geometries, whole, flags, notes), true);
+                }
             }
             rays::barrier(list);
             for s in &self.sizes {
