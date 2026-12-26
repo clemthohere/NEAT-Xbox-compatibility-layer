@@ -20,6 +20,7 @@ stages tallyMore tallyMore
 stages cellsAim cellsAim
 stages cellsSettle cellsSettle
 stages hints hints
+stages starts starts
 stages aim aim
 stages shoot shoot
 stages shade shade -DLIGHT_ONES
@@ -38,6 +39,7 @@ trace settings settings
 trace ready ready
 trace grid grid
 trace notes notes
+trace sunStarts sunStarts
 trace sunTrace sunTrace
 trace sunCompose sunCompose
 gather begin begin
