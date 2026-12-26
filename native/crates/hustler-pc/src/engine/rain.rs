@@ -11,7 +11,8 @@
 //! A dry type rains with the data of one of the game's base types. The clouds
 //! of rain and thunderstorm cover six tenths of the sky, and through the gaps
 //! the full sun shone on the wet street, with sharp shadows. So these types
-//! get a copy of the data with the clouds of the type that closes the sky.
+//! get a copy of the data with the clouds of the type that closes the sky best,
+//! and where even those are thin or have a gap, more clouds are laid over it.
 //!
 //! F10 publishes a choice. Only the weather thread touches title memory.
 
@@ -189,21 +190,43 @@ struct How {
     ground: [f32; 2],
 }
 
-/// By the base type whose rain it is, the heaviness by the tag if it names one.
-fn how(base: usize, tag: Option<u32>) -> How {
+/// By the base type whose rain it is. The game's own numbers for the drops are
+/// lower but for the hurricane's: of those hardly one was to be seen.
+fn how(base: usize) -> How {
     let (heavy, ground) = match base {
-        7 => (0.0, [0.5, 0.1]),  // drizzle
-        8 => (0.5, [1.0, 0.7]),  // rain
-        12 => (0.5, [0.8, 0.4]), // shower
+        7 => (0.2, [0.6, 0.1]),  // drizzle
+        8 => (0.7, [1.0, 0.6]),  // rain
+        12 => (0.5, [0.9, 0.4]), // shower
         _ => (1.0, [1.0, 1.0]),  // thunderstorm, hurricane
     };
-    let heavy = match tag.and_then(precipitation) {
-        Some((Precip::Drizzle, _)) => 0.0,
-        Some((Precip::Rain, _)) => 0.5,
-        Some((Precip::HeavyRain, _)) => 1.0,
-        Some((Precip::None, _)) | None => heavy,
-    };
     How { heavy, ground }
+}
+
+/// The timecycle's first group of clouds that lie at a place of their own, over
+/// those of the weather: which group (none: below 0), how dense, and where.
+const CLOUD_GROUP: usize = 0x0AB4_95F0;
+/// One of the game's groups takes clouds of all kinds away, a hundred times its
+/// density in the middle of the world and nothing 20 km from there. With less
+/// than no density it lays them on.
+const TAKES_AWAY: f32 = 3.0;
+/// Twice what closes the middle: closed to 10 km from there.
+const LAYS_ON: f32 = -0.02;
+/// How far the sky is closed: 1 in rain, less while the weather changes (the
+/// bits of a float).
+static CLOSED: AtomicU32 = AtomicU32::new(0);
+
+/// # Safety
+/// The program is mapped at `base`, and its timecycle's numbers belong to the
+/// calling thread.
+pub(super) unsafe fn close_the_sky(base: usize) {
+    let closed = f32::from_bits(CLOSED.load(Ordering::Relaxed));
+    let group = (base + CLOUD_GROUP) as *mut [f32; 2];
+    // SAFETY: by contract. A weather that has a group there keeps it.
+    unsafe {
+        if closed > 0.0 && group.read_volatile()[0] < 0.0 {
+            group.write_volatile([TAKES_AWAY, LAYS_ON * closed]);
+        }
+    }
 }
 
 /// How the rain of two blended types falls, each counting by how much of it
@@ -557,7 +580,7 @@ impl Types {
         let Some(base) = rainy_base_for(kind, tag) else {
             return Some((rain, None, None));
         };
-        let how = Some(how(base, tag));
+        let how = Some(how(base));
         // The game can restore just the preset mid-blend. Keep the original
         // atmosphere while our rainy one is still in the record.
         let ours = old.iter().flatten().find(|p| {
@@ -658,6 +681,7 @@ impl Types {
             patches,
             intensity: amount.min(1.0),
             how: blend_how((prev, prev_how), (next, next_how), interp),
+            closed: blend_rain(prev_how.map_or(0.0, |_| 1.0), blend.next, next_how.map_or(0.0, |_| 1.0), interp),
         })
     }
 
@@ -709,6 +733,8 @@ struct Plan {
     patches: [Option<Patch>; 2],
     intensity: f32,
     how: Option<How>,
+    /// How far the sky is closed.
+    closed: f32,
 }
 
 /// Lets go of a number of the game's: what was there comes back, unless the
@@ -753,6 +779,7 @@ struct State {
     heavy: Option<(u32, u32)>,
     // How the rain falls that this makes at the moment, if it does.
     how: Option<How>,
+    closed: f32,
     // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
     logged_active: Option<(i32, i32, u8)>,
     logged_disabled_wet: bool,
@@ -768,6 +795,7 @@ impl State {
 
     fn update(&mut self, types: Option<Types>, blend: Option<Blend>, fx: &AtomicU32) {
         self.how = None;
+        self.closed = 0.0;
         let Some(types) = types else {
             // A transient invalid table or count drops our FX override but keeps
             // remembered preset patches so disabling later can still restore them
@@ -879,6 +907,7 @@ impl State {
             return;
         };
         self.how = plan.how;
+        self.closed = plan.closed;
         hold(&mut self.fx, fx, plan.intensity);
     }
 }
@@ -896,6 +925,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     fx: None,
     heavy: None,
     how: None,
+    closed: 0.0,
     logged_active: None,
     logged_disabled_wet: false,
     last_roots: (0, 0),
@@ -1022,12 +1052,14 @@ pub(crate) unsafe fn tick() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SITE was validated at install and the caller keeps the records live.
     unsafe { tick_at(site, &mut state, enabled) }
+    CLOSED.store(if enabled { state.closed } else { 0.0 }.to_bits(), Ordering::Relaxed);
     if !enabled {
         super::wet_ground::share([0.0; 2]);
     } else if let Some(how) = state.how {
         super::wet_ground::share(how.ground);
         if super::weather::of_a_scene() {
-            super::wet_ground::tell();
+            // SAFETY: as above.
+            unsafe { super::wet_ground::tell(site.base) };
         }
     }
 }
@@ -1176,8 +1208,8 @@ pub(super) fn install(base: usize, weather_hooked: bool) {
         default_on,
     });
     // SAFETY: the exact build, before any thread of it runs.
-    if let Err(e) = unsafe { super::wet_ground::install(base) } {
-        tracing::warn!("{e}: it gets wet only where the clouds rain");
+    if let Err(e) = unsafe { super::timecycle::install(base) } {
+        tracing::warn!("{e}: the sky or the ground in the rain stays as the game has it");
     }
     tracing::info!(enabled = asked().unwrap_or(default_on), "the engine: its rain is watched over");
 }
@@ -1718,16 +1750,38 @@ mod tests {
     }
 
     #[test]
-    fn the_rain_falls_as_the_tag_says_and_the_ground_gets_as_wet_as_the_base_type() {
-        assert_eq!(how(8, None), How { heavy: 0.5, ground: [1.0, 0.7] });
-        assert_eq!(how(10, Some(0x7534_96AE)), How { heavy: 0.5, ground: [1.0, 1.0] });
-        assert_eq!(how(10, Some(0x03AB_85B6)).heavy, 1.0); // The game's own thunder is dry.
-        assert_eq!(how(7, Some(0x2C20_7B4E)).heavy, 0.0);
-        let (rain, drizzle) = (Some(how(8, None)), Some(how(7, None)));
-        // Each by how much of it there is; the dry one before or after has no say.
+    fn the_sky_closes_with_the_rain_and_opens_after_it() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        for (blend, closed) in [(WET, 1.0), (Blend { next: 0, interp: 0.25, ..WET }, 0.75), (Blend { next: 17, interp: 0.25, ..DRY }, 0.25), (DRY, 0.0)] {
+            state.update(Some(types), Some(blend), &world.fx);
+            assert_eq!(state.closed, closed, "{blend:?}");
+        }
+        // The group is taken only where the timecycle has none, and not at all without rain.
+        let mut group = [-1.0f32, 1.0];
+        let base = (group.as_mut_ptr() as usize).wrapping_sub(CLOUD_GROUP);
+        // SAFETY: the two numbers above stand in for the program's.
+        let frame = |closed: f32, index: f32| unsafe {
+            let at = (base.wrapping_add(CLOUD_GROUP)) as *mut [f32; 2];
+            at.write([index, 1.0]);
+            CLOSED.store(closed.to_bits(), Ordering::Relaxed);
+            close_the_sky(base);
+            at.read()
+        };
+        assert_eq!(frame(0.0, -1.0), [-1.0, 1.0]);
+        assert_eq!(frame(0.5, -1.0), [TAKES_AWAY, LAYS_ON / 2.0]);
+        assert_eq!(frame(1.0, 2.0), [2.0, 1.0]);
+        frame(0.0, -1.0);
+    }
+
+    #[test]
+    fn two_rains_fall_each_by_how_much_of_it_there_is() {
+        let (rain, drizzle) = (Some(how(8)), Some(how(7)));
         let both = blend_how((1.0, rain), (0.5, drizzle), 0.5).unwrap();
-        assert!((both.heavy - 1.0 / 3.0).abs() < 1e-6);
-        assert!((both.ground[0] - 5.0 / 6.0).abs() < 1e-6);
+        assert!((both.heavy - 1.6 / 3.0).abs() < 1e-6);
+        assert!((both.ground[0] - 2.6 / 3.0).abs() < 1e-6);
+        // The dry one before or after has no say.
         assert_eq!(blend_how((1.0, rain), (0.0, None), 0.9), rain);
         assert_eq!(blend_how((0.0, None), (1.0, rain), 0.1), rain);
         assert_eq!(blend_how((0.0, None), (0.3, None), 0.1), None);
@@ -1991,8 +2045,7 @@ mod tests {
                 tick_at(&site, &mut state, true);
             }
             assert_eq!(field(RAIN_FX_OVERRIDE).load(Ordering::Relaxed), expected.to_bits());
-            // (A kind of rain, so half as heavy as a downpour, for as long as any falls.)
-            let heavy = if expected < 0.0 { -1.0f32 } else { 0.5 };
+            let heavy = if expected < 0.0 { -1.0f32 } else { how(8).heavy };
             assert_eq!(field(RAIN_FX_HEAVY).load(Ordering::Relaxed), heavy.to_bits());
             REGION_PROBES.get()
         };
