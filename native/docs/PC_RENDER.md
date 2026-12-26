@@ -754,8 +754,12 @@ came from, and a cache of light by place.
 - **Where they run**: beside dispatches of the engine's known by their hashes (`Role`). Before one, a program of ours runs with the tables of
   that dispatch and copies what it reads into our buffer (`tables.rs`: hand-made bindings, `paths/recorded.rs`: when). Behind the engine's last pass over
   its light, its mirrors, its glass or its water another writes ours over its picture.
-- **What they hit**: the near structures the engine's probes are traced through, each triangle's side from our list of triangles, the sizes for the
-  levels of textures from the vertices themselves. The rays that make the sun's shadows in the picture go through the near structure of the engine's own
+- **What they hit**: the structures the engine's probes are traced through, each triangle's side from our list of triangles, the sizes for the
+  levels of textures from the vertices themselves. The near one holds all there is around the camera, up to a distance the engine says (`near` in the
+  log). The far one holds the same places too, as simply as they look from afar, a little beside the real ones: it counts only from where a ray
+  leaves what is near (`farFrom`), and for the sun from some metres on. Traced along all of a ray it laid a plain sheet over the street and its kerbs in
+  mirrors, and shade on what stands beside it. Mirrors meet what the engine's own rays for them meet (`MIRROR_SEES`): locks of hair and small
+  things on walls too. The rays that make the sun's shadows in the picture go through the near structure of the engine's own
   rays of the sun instead (`Role::SunRays`), and with the lists of materials those rays read, which are taken over there too. The probes' structure has every
   simplified tree twice, solid for light that bounces (mask 0x40) and as a card with its picture as the sun sees it (0x20): rays towards the sun from what is
   mirrored or lit by a bounce take the cards (`SUN_SEES`).
@@ -980,6 +984,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow) |
 | `LARP_PATH_HAZE=0` | what is mirrored lies in no haze |
+| `LARP_PATH_TELL=1` | the log says what windows mirror of the ground: material, place, colour, and what lies under it |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

@@ -337,7 +337,7 @@ pub(crate) fn guides() -> Option<Guides> {
 /// What a dispatch of the engine's is to ours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// `CS_ScreenProbes_TraceRays`: has the near structures and the frame's records of materials.
+    /// `CS_ScreenProbes_TraceRays`: has the structures of what is far and near and the frame's records of materials.
     Probes,
     /// `CS_IrradianceCache_Shade`: has the lamps, the sun and the sky.
     Lights,
@@ -440,7 +440,8 @@ impl Role {
     }
 }
 
-/// The near structures as the engine's probes were traced through them: buildings and ground, then everything else near (0: none).
+/// The structures the engine's probes were traced through: what is far, made simply, then all that is near (0: none). The far one holds the near
+/// places too and counts only from where a ray leaves what is near (`farFrom` of `shaders/paths/trace.hlsl`).
 pub(super) static SCENES: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 
 /// The near things as the engine's rays of the sun went through them since ours last did, 0: they did not. (A list of its own: there they are

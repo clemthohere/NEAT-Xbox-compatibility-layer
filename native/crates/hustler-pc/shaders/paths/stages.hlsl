@@ -484,7 +484,9 @@ void shoot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint2 ray = world.Load2(rayAt(PART + i));
     if (ray.x & KNOWN) return;
     Start s = startOfRay(ray);
+    gSees = s.spread < 0.1 ? MIRROR_SEES : LIGHT_SEES;
     Hit h = beyond(s.from, s.way, s.begin, reach);
+    gSees = LIGHT_SEES;
     if (gPane != 0xffffffffu && ((i ^ gTick) & 63u) == 0u) paneNote(gPane);
     // Behind a surface: nothing shines inside of a wall, nor under the ground,
     // where the rays' scene has nothing at all and the sky would come in.

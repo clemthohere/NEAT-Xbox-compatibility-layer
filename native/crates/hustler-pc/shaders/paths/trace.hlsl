@@ -42,8 +42,8 @@ RWByteAddressBuffer instances : register(u1);
 RWByteAddressBuffer triangles : register(u2);
 RWByteAddressBuffer dump : register(u3);
 RWByteAddressBuffer instances1 : register(u4);
-RaytracingAccelerationStructure scene : register(t0);  // buildings and ground
-RaytracingAccelerationStructure scene1 : register(t2); // everything else near
+RaytracingAccelerationStructure scene : register(t0);  // what is far, made simply ("farFrom")
+RaytracingAccelerationStructure scene1 : register(t2); // all that is near, if there is one
 ByteAddressBuffer shifts : register(t1);
 SamplerState wrapLinear : register(s0);
 
@@ -295,13 +295,20 @@ struct Hit
             if (stops) q.CommitNonOpaqueTriangleHit(); } } }
 
 static float3x3 gTurned; // how the thing hit last stands in the world
+// Which things a ray meets, by the bits the title gives them. Light that bounces: all but what is
+// there for mirrors alone. Mirrors: what the title's own rays for them meet ("RaytraceVBuffer"),
+// so the locks of people's hair and small things that hang on walls too, but not the
+// blocks that only keep light out.
+#define LIGHT_SEES 218u
+#define MIRROR_SEES 0xD5u
+static uint gSees = LIGHT_SEES;
 Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax)
 {
     Hit h = (Hit)0;
     RayDesc r = { o, tmin, d, tmax };
     QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) q;
-    if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
-    else q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
+    if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, gSees, r);
+    else q.TraceRayInline(scene, RAY_FLAG_NONE, gSees, r);
     WALK(q, 96u)
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return h;
     h.kind = 1;
@@ -335,12 +342,27 @@ Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax)
     h.shaped = true;
     return h;
 }
+// The near structure holds all there is around the camera up to a distance the title says. The far
+// one holds the same places as well, but as simply as they look from afar: a sheet of ground
+// without kerbs, walls without windows, a little beside the real ones. It counts from where a way
+// leaves what is near, as for the title's own rays.
+float nearReach() { return asfloat(world.Load(8)); }
+bool isNear(float3 o) { float r = nearReach(); return second && (!(r > 0.0) || dot(o, o) <= r * r); }
+float farFrom(float3 o, float3 d, float tmin)
+{
+    float r = nearReach(), along = dot(o, d), left = r * r - dot(o, o);
+    return second && r > 0.0 && left > 0.0 ? max(tmin, sqrt(along * along + left) - along) : tmin;
+}
 Hit intersect(float3 o, float3 d, float tmin, float tmax)
 {
     Hit h = (Hit)0;
-    if (second) h = intersect1(1u, o, d, tmin, tmax);
-    Hit g = intersect1(0u, o, d, tmin, h.kind ? h.t : tmax);
-    if (g.kind) return g;
+    if (isNear(o)) h = intersect1(1u, o, d, tmin, tmax);
+    float from = farFrom(o, d, tmin), to = h.kind ? h.t : tmax;
+    if (from < to)
+    {
+        Hit g = intersect1(0u, o, d, from, to);
+        if (g.kind) return g;
+    }
     return h;
 }
 // The rays' models are coarse: what a mirror shows of them is as round as their
@@ -407,7 +429,6 @@ static float gSkip = 0.004;
 bool inShell(bool front, float t, uint record) { return !front && t < SHELL && (recordWord(record, 0) & 7u) == 0u; }
 // A simplified tree is there twice: solid, for the light that bounces, and as a card with its picture
 // as the sun sees it, for the sun's rays alone.
-#define LIGHT_SEES 218u
 #define SUN_SEES 0xBAu
 float silhouette(uint instance, float3 p);
 bool pictures() { return world.Load(OFF_SILH) != 0u && world.Load(OFF_SILH + 8u) != 0u && gTick - world.Load(OFF_SILH + 16u) <= 2u; }
@@ -418,9 +439,9 @@ bool stops(uint record, uint prim, float2 bary, uint instance, float3 p)
     return s >= 0.0 && s >= asfloat(recordWord(record, 84));
 }
 #define WALK_CLEAR(q) WALKS(q, 48u, stops(r, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT()))
-bool clear1(uint which, uint sees, float3 o, float3 d, float tmax)
+bool clear1(uint which, uint sees, float3 o, float3 d, float tmin, float tmax)
 {
-    RayDesc w = { o, min(gSkip, 0.5 * tmax), d, tmax };
+    RayDesc w = { o, tmin, d, tmax };
     QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) q;
     // The ground of the rays' scene is rougher than the picture's and here and
     // there above it: from below it does not count, as for the sun.
@@ -435,10 +456,22 @@ bool clear1(uint which, uint sees, float3 o, float3 d, float tmax)
 }
 bool clear(float3 o, float3 d, float tmax, uint sees = LIGHT_SEES)
 {
-    return clear1(0u, sees, o, d, tmax) && (!second || clear1(1u, sees, o, d, tmax));
+    float tmin = min(gSkip, 0.5 * tmax), from = farFrom(o, d, tmin);
+    return (!isNear(o) || clear1(1u, sees, o, d, tmin, tmax)) && (from >= tmax || clear1(0u, sees, o, d, from, tmax));
 }
 // Whether the sun shines there. (Where the trees' pictures are not known their solid ones cast the shade.)
 bool sunny(float3 o, float3 d) { return clear(o, d, sunReach, pictures() ? SUN_SEES : LIGHT_SEES); }
+// The sun is a disc: a way to some place of it. What is seen itself or in a mirror has
+// shadows that get softer the farther away what casts them is.
+#define SUN_DISC 0.0047
+float3 inSun(float3 s)
+{
+    float3 side = normalize(cross(abs(s.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0), s)), up = cross(s, side);
+    float2 u = rnd2();
+    float r = SUN_DISC * sqrt(u.x), a = 6.2831853 * u.y;
+    return normalize(s + side * (r * cos(a)) + up * (r * sin(a)));
+}
+static bool gMirrored = false; // whether the place is seen in a mirror
 #include "colour.hlsli"
 // The title's generic GI colour: diffuse texture times the tint palette row
 // picked by the vertex colour. Filtered at the footprint of a diffuse ray.
@@ -852,7 +885,7 @@ template<uint MOST> float3 direct(float3 p, float3 n, float3 geometric, uint tur
     uint4 sun = world.Load4(48);
     float3 s = asfloat(sun.xyz);
     float c = dot(n, s);
-    if (!kept && sun.w && c > 0.0 && sunny(o, s))
+    if (!kept && sun.w && c > 0.0 && sunny(o, gMirrored ? inSun(s) : s))
     {
         e += asfloat(world.Load3(64)) * (c * cloudAt(p + gCam.position - asfloat(world.Load3(80))));
         gLit |= 1u;
@@ -1090,22 +1123,12 @@ struct Outer { float before; bool person, found, front; };
 // drawn. From behind it all would be black. The rays start before the sheet
 // then, straight out from the surface.
 #define PHANTOM 0.4
-Hit phantom(float3 p, float3 back, float reach_)
-{
-    Hit h = intersect1(0u, p, back, 0.0, reach_);
-    if (second)
-    {
-        Hit other = intersect1(1u, p, back, 0.0, h.kind ? h.t : reach_);
-        if (other.kind) h = other;
-    }
-    return h;
-}
 void beforeAll(inout Outer o, float3 p, float3 n, float3 back, float z)
 {
     if (o.person || z > 150.0) return;
     float begin = o.before + 0.004 + 0.0004 * z;
     float3 from = p + back * begin, t, k;
-    Hit h = phantom(from, back, min(PHANTOM / max(dot(n, back), 0.02), 4.0));
+    Hit h = intersect(from, back, 0.0, min(PHANTOM / max(dot(n, back), 0.02), 4.0));
     if (!h.kind || !h.shaped || dot(n, h.normal) > -0.6) return;
     uint4 head = recordWord4(h.record, 0);
     uint family = head.x & 7u;
@@ -1121,25 +1144,20 @@ void beforeAll(inout Outer o, float3 p, float3 n, float3 back, float z)
     float3 aside = (t * cos(a) + k * sin(a)) * ((0.06 + 0.002 * z) * max(steep, 0.2));
     float where = h.t - dot(aside, h.normal) / dot(back, h.normal);
     if (where <= 0.0) aside = -aside, where = 2.0 * h.t - where;
-    Hit next = phantom(from + aside, back, where + 0.1 / steep);
+    Hit next = intersect(from + aside, back, 0.0, where + 0.1 / steep);
     if (!next.kind || abs(next.t - where) * steep > 0.03) return;
     o.before = min(gap, OUTER_FAR);
     o.found = false;
     o.front = true;
 }
-// "things", "ground": what counts, of the second structure and of the first.
-Outer outsideNear(float3 p, float3 back, float z, uint things = 218u, uint ground = 218u)
+// "things": what counts.
+Outer outsideNear(float3 p, float3 back, float z, uint things = LIGHT_SEES)
 {
     Outer o = (Outer)0;
     if (!second || z > 40.0) return o;
     float r = 0.1 + 0.001 * z, t = block(1u, things, p + back * r, -back, 0.0, 2.0 * r);
-    o.person = t >= 0.0 && isPerson();
-    if (!o.person)
-    {
-        float g = block(0u, ground, p + back * r, -back, 0.0, t >= 0.0 ? t : 2.0 * r);
-        if (g >= 0.0) t = g;
-    }
     if (t < 0.0) return o;
+    o.person = isPerson();
     float before = r - t;
     o.found = o.person || abs(before) < 0.03 + 0.0015 * z;
     if (o.found) o.before = max(before, 0.0);
@@ -1161,7 +1179,9 @@ float leaves_(float3 o, float3 d, float tmin, float tmax)
 {
     RayDesc r = { o, tmin, d, tmax };
     QUERY(RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE) q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
+    // (Not of people and vehicles: 0x80.)
+    if (isNear(o)) q.TraceRayInline(scene1, RAY_FLAG_NONE, LIGHT_SEES & 0x7Fu, r);
+    else q.TraceRayInline(scene, RAY_FLAG_NONE, LIGHT_SEES & 0x7Fu, r);
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1.0;
     uint record = ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u;
@@ -1220,8 +1240,6 @@ bool unpackOuter(uint v, out Outer o)
 uint packSun(float sun, float cast) { return uint(sun > 0.5) | uint(round(saturate(cast) * 7.0)) << 1; }
 float2 unpackSun(uint v) { return float2(v & 1u, float((v >> 1) & 7u) / 7.0); }
 
-#define SUN_DISC 0.0047
-
 // Whether the title's own mask lets light through somewhere around: under a
 // tree the sun's disc reaches a little into what a sharp shadow has all dark.
 bool lightBeside(RWTexture2D<float4> mask, int2 id)
@@ -1279,7 +1297,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
         // where things near are as finely made as they are drawn. (It holds none: the title's sun has
         // no rays, and what it drew instead says all of near things.)
         gSunRays = true;
-        if (second && !place.front) place = outsideNear(p, back, z, 0xE5u, 0xA0u);
+        if (second && !place.front) place = outsideNear(p, back, z, 0xE5u);
         float3 o = startOf(place, p, n, back, z);
         float2 u = evenly(id.xy, gTick, uint2(0x9e3779b9u, 0x7f4a7c15u));
         float3 side = normalize(cross(abs(s.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), s)), up = cross(s, side);
@@ -1287,7 +1305,10 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
         float3 d = normalize(s + side * (r * cos(a)) + up * (r * sin(a)));
         // Hair and skin are finer in the picture than in the scene of the rays.
         float skip = place.found && !place.person ? 0.002 : 0.012 + 0.001 * z;
-        float t = building(o, d, skip, sunReach);
+        // What is far, and made simply, shades nothing close by: as the title has it, it counts
+        // from some metres on, fewer for places far off.
+        float off = saturate((z - 140.0) / 60.0);
+        float t = building(o, d, skip + 0.2 / max(abs(dot(n, s)), 0.1) + 8.5 - 5.0 * off * off * (3.0 - 2.0 * off), sunReach);
         if (t < 0.0 && second)
         {
             t = block(1u, 0xE5u, o, d, place.person ? 0.03 : skip, sunReach);

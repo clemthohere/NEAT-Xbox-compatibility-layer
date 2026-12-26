@@ -240,7 +240,8 @@ fn state(device: &ID3D12Device, root: &ID3D12RootSignature, program: Program, si
     unsafe { device.CreateComputePipelineState(&desc) }.map_err(|e| format!("{}: {e}", program.name()))
 }
 
-/// What the rays go through, as addresses: the near structures and where in the pool their instances' triangles are. `near`: there are two of them.
+/// What the rays go through, as addresses: the structures of what is far and near, and where in the pool their instances' triangles are. `near`: there
+/// is one of what is near.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Scenes {
     pub(crate) scenes: [u64; 2],
