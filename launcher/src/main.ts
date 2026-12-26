@@ -28,6 +28,7 @@ import {
   segmentedTitleControls,
   settingsTabs,
   sprintModeOptions,
+  unusedRuntimes,
   upscalingTabFields,
   type LaunchFieldMeta,
   type QualityPreset,
@@ -116,6 +117,9 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
+  '6x': '6×',
+  auto: 'Auto',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -272,13 +276,24 @@ function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
+/** DLSS makes frames on RTX 40 and 50 cards; the others get them from XeSS. */
+function hasDlssFrameGeneration(): boolean {
+  return !hardware?.gpu || /^(?!.*quadro).*\brtx\s*[45]0\d0\b/i.test(hardware.gpu)
+}
+
+/** More than one generated frame for each drawn one needs an RTX 50 card. */
+function hasMultiFrameGeneration(): boolean {
+  return !hardware?.gpu || /\brtx\s*50\d0\b/i.test(hardware.gpu)
+}
+
 function frameGenerationOptions(): SegmentedOption[] {
-  const gen = settingValue('frame_generator')
-  if (gen !== 'xess' || isIntelGpu()) return segmentedTitleControls.frame_generation
-  const reason = 'Intel XeSS Frame Generation runs at 2× on NVIDIA GPUs.'
-  return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
-  )
+  const all = segmentedTitleControls.frame_generation
+  const only2x = (title: string) =>
+    all.map(opt => (['off', '2x'].includes(opt.value) ? opt : { ...opt, disabled: true, title }))
+  if (settingValue('frame_generator') === 'xess') {
+    return isIntelGpu() ? all : only2x('Intel XeSS Frame Generation runs at 2× on NVIDIA GPUs.')
+  }
+  return hasMultiFrameGeneration() ? all : only2x('DLSS 3× and more need an RTX 50 card.')
 }
 
 function larpRootDir(): string {
@@ -294,10 +309,11 @@ const CONCRETE_TITLE_DEFAULTS: Record<string, string> = {
   hdr: 'off',
   frame_rate: '30',
   upscaler: 'dlss',
-  // The engine's scale when unset: Quality (2/3) on both consoles since v0.2.0 (dlss.rs default_scale).
-  upscaler_mode: 'quality',
+  upscaler_mode: 'performance',
   upscaler_sharpening: '0.2',
-  ray_reconstruction: 'off',
+  ray_reconstruction: 'on',
+  rr_raw: 'on',
+  reflection_rays: 'full',
   frame_generation: 'off',
   frame_generator: 'dlss',
   reflex: 'on',
@@ -346,62 +362,32 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
-function dlssFgStackState(): {
-  checked: boolean
-  dlssReady: boolean
-  streamlineReady: boolean
-  mfgReady: boolean
-  missingIds: string[]
-} {
-  if (!runtimesChecked || packages.length === 0) {
-    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, missingIds: [] }
-  }
-  const ok = (id: string) => {
-    const p = packages.find(pkg => pkg.id === id)
-    return !!p && p.status !== 'Missing'
-  }
-  const dlssReady = ok('dlss')
-  const streamlineReady = ok('streamline')
-  const mfgReady = ok('mfg')
-  const missingIds: string[] = []
-  if (!dlssReady) missingIds.push('dlss')
-  if (!streamlineReady) missingIds.push('streamline')
-  if (!mfgReady) missingIds.push('mfg')
-  return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
-}
-
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
-    if (up === 'off' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS.' }
+  const noDlss = up === 'off' || up === 'xess'
+  if (key === 'ray_reconstruction' && noDlss) {
+    return { disabled: true, offHint: 'Only when Upscaler is set to DLSS.' }
+  }
+  if (key === 'rr_raw' || key === 'reflection_rays') {
+    if (noDlss || settingValue('ray_reconstruction') === 'off') {
+      return { disabled: true, offHint: 'Only with DLSS Ray Reconstruction.' }
     }
+    if (key === 'reflection_rays' && settingValue('rr_raw') === 'off') {
+      return { disabled: true, offHint: 'Only with raw reflections.' }
+    }
+  }
+  if (['hdr_tonemap', 'hdr_peak_nits', 'hdr_game_nits', 'hdr_paper_white'].includes(key) && settingValue('hdr') !== 'on') {
+    return { disabled: true, offHint: 'Turn on HDR above.' }
   }
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS or XeSS.' }
-  }
-  if (key === 'useMfgUnlocker') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
-    if (gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
-  }
-  if (key === 'frame_warp') {
-    if (up === 'off') return { disabled: true, offHint: 'Requires an active upscaler.' }
-    if (!fgOff && gen === 'xess') {
-      return { disabled: true, offHint: 'Unsupported with XeSS Frame Generation. Switch Frame Generator to DLSS or turn Frame Generation off.' }
-    }
-  }
-  if (key === 'frame_warp_reach') {
-    if (settingValue('frame_warp') !== 'on') {
-      return { disabled: true, offHint: 'Turn on Reflex 2 Frame Warp above to adjust reach.' }
-    }
   }
   return { disabled: false }
 }
@@ -604,10 +590,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && nextValue === 'xess' && !isIntelGpu()) {
-    const fg = settingValue('frame_generation')
-    if (fg === '3x' || fg === '4x') {
+  // Clamp the higher factors down to 2x when switching to a generator that caps this GPU at 2x.
+  if (key === 'frame_generator') {
+    const fg = frameGenerationOptions().find(opt => opt.value === settingValue('frame_generation'))
+    if (fg?.disabled) {
       values.frame_generation = '2x'
       pendingSettingWrites.frame_generation = '2x'
     }
@@ -770,7 +756,7 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? 'Native DLSS Ray Reconstruction · Lighting & shadow improvements · Multithreading improvements'
+        ? 'A native Windows program · DLSS Ray Reconstruction with raw reflections · Frame generation up to 6×'
         : 'Two steps: point NEAT at the game and at neat.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
@@ -847,7 +833,7 @@ function loadoutSummary(): string {
     const mode = settingValue('upscaler_mode')
     const modeLabel = mode === 'default' ? '' : ' ' + formatChoiceLabel(mode).replace(/\s*\(Experimental\)$/, '')
     parts.push(formatChoiceLabel(up) + modeLabel)
-    if (up === 'dlss' && settingValue('ray_reconstruction') === 'on') {
+    if (up === 'dlss' && settingValue('ray_reconstruction') !== 'off') {
       parts.push('RR')
     }
   }
@@ -1099,7 +1085,7 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const raw = settingValue('upscaler_mode')
   // Unset/'default' is the engine's own scale: Quality (2/3) on Series X and Series S (dlss.rs default_scale).
-  const current = raw === 'default' ? 'quality' : raw
+  const current = raw === 'default' ? 'performance' : raw
   const opts: [string, string][] = choices.map(c => [c, formatChoiceLabel(c)] as [string, string])
   return `
     <div class="select-wrap">
@@ -1290,13 +1276,9 @@ function requiredRuntimeIds(): string[] {
   const usesDlss = up === 'dlss' || (up === 'default' && isNvidiaGpu())
 
   if (usesDlss) ids.push('dlss')
-  if (usesDlss && settingValue('ray_reconstruction') === 'on') ids.push('dlss-rr')
-  if (usesDlss && config.launch.dlssInt8 !== 'off') ids.push('dlss-int8')
+  if (usesDlss && settingValue('ray_reconstruction') !== 'off') ids.push('dlss-rr')
   if (up === 'xess' || (fgActive && gen === 'xess')) ids.push('xess')
-  if (fgActive && gen !== 'xess') {
-    ids.push('streamline')
-    if (config.launch.useMfgUnlocker) ids.push('mfg')
-  }
+  if (fgActive && gen !== 'xess') ids.push('streamline')
   return ids
 }
 
@@ -1576,7 +1558,7 @@ function renderTitleSettingRow(def: Definition): string {
   } else {
     cellClass += ' wide'
     const knownConcreteDefaults: Record<string, string> = {
-      upscaler_mode: 'quality',
+      upscaler_mode: 'performance',
       draw_scale: '100%',
       crowd_density: '100%',
       traffic_density: '100%',
@@ -1634,54 +1616,12 @@ function renderTitleSettingRow(def: Definition): string {
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
-  const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
+  const id = 'option-' + field.key
   const val = config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
-  let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
-  let extraAction = ''
-  if (field.key === 'asyncCompute' && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
-    desc = 'Inactive with the selected worker count. Select Dynamic or 5 in Subrender Workers to enable game async compute.'
-  }
-
-  if (field.key === 'useMfgUnlocker' && !dim.disabled) {
-    const stack = dlssFgStackState()
-    if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady) {
-        desc = 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
-      } else {
-        desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
-        extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
-      }
-    }
-  }
-
-  if (field.control === 'dll') {
-    const strVal = String(val ?? '')
-    return `
-      <div class="setting-row is-path-row ${modified ? 'is-modified' : ''}" data-row-key="${esc(field.key)}">
-        <div class="setting-path-head">
-          <div class="setting-info">
-            <div class="setting-label-row">
-              <label class="setting-label" for="${id}">${esc(field.label)}</label>
-              <span class="mod-dot" title="Modified from default"></span>
-            </div>
-            <p class="setting-desc">${esc(desc)}</p>
-          </div>
-          <button type="button" class="btn sm icon-only ghost revert-btn"
-            data-revert-kind="option" data-revert-key="${esc(field.key)}"
-            title="Clear ${esc(field.label)}" aria-label="Clear ${esc(field.label)}">${icons.revert}</button>
-        </div>
-        <div class="path-input-group">
-          <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
-            value="${esc(strVal)}" placeholder="Built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
-          ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="Clear override" aria-label="Clear override">${icons.close}</button>` : ''}
-          <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>Browse</span></button>
-        </div>
-      </div>`
-  }
-
+  const desc = dim.disabled && dim.offHint ? dim.offHint : field.description
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
@@ -1707,7 +1647,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   } else if (field.control === 'toggle') {
     controlHtml = `
-      ${extraAction}
       <label class="switch">
         <input id="${id}" type="checkbox" data-option="${esc(field.key)}"${val ? ' checked' : ''}${dim.disabled ? ' disabled' : ''}>
         <span class="switch-track"></span>
@@ -1800,14 +1739,14 @@ function renderUpscalingCallout(): string {
       </div>`
   }
 
-  const missingReq = missingRequiredPackages().filter(p => ['dlss', 'dlss-rr', 'dlss-int8', 'xess', 'streamline', 'mfg'].includes(p.id))
+  const missingReq = missingRequiredPackages().filter(p => ['dlss', 'dlss-rr', 'xess', 'streamline'].includes(p.id))
   const needsInstall = missingReq.length > 0
   return `
     <div class="callout" role="note">
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>NEAT RTX Default:</strong> NVIDIA DLSS Performance + Ray Reconstruction + Intel XeSS 2× Frame Generation + Reflex. Switch Frame Generator to DLSS (with optional MFG-Unlocker) for Streamline 2×–4×.
+          <strong>NEAT RTX Default:</strong> DLSS Performance, Ray Reconstruction with raw reflections, ${hasDlssFrameGeneration() ? 'DLSS' : 'XeSS'} Frame Generation 2× and Reflex.${hasMultiFrameGeneration() ? ' Your card can go up to 6× below.' : ''}
         </p>
       </div>
       <div class="callout-actions">
@@ -1823,14 +1762,13 @@ function renderUpscalingCallout(): string {
 
 function renderDlssRuntimeCallouts(): string {
   if (!runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
+  const dlssAvailable = !getFieldDimState('ray_reconstruction').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
-    { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
-    { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
+    { enabled: dlssAvailable && settingValue('ray_reconstruction') !== 'off', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
   ]
   const unavailable = !config.paths.larpExe
   const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
@@ -2489,9 +2427,9 @@ function renderFilteredSettingsView(): string {
     { title: 'World & Performance', tab: 'graphics', html: filterKeys(worldFields, 'world crowd traffic draw distance') },
     { title: 'Upscaling & Frame Gen', tab: 'upscaling', html: filterKeys(upscalingTabFields, 'upscaling dlss xess frame generation reflex') },
     { title: 'DualSense Controller', tab: 'keybinds', html: filterKeys(dualsenseFields, 'dualsense controller triggers haptics lightbar') },
-    { title: 'Game & Launch', tab: 'game', html: filterKeys(gameTabLaunchFields, 'game launch intro weather district logos') },
+    { title: 'Game & Launch', tab: 'game', html: filterKeys(gameTabLaunchFields, 'game launch intro weather rain') },
     { title: 'Engine & Performance Tuning', tab: 'advanced', html: filterKeys(advancedEngineFields, 'engine performance tuning advanced') },
-    { title: 'Overrides & Entitlements', tab: 'advanced', html: filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') },
+    { title: 'Overrides & Entitlements', tab: 'advanced', html: filterKeys(advancedOverrideFields, 'overrides entitlements') },
   ]
 
   let sections = groups
@@ -2535,11 +2473,15 @@ function renderFilteredSettingsView(): string {
   return sections
 }
 
+/** What a preset sets, with the frame generator that this card has. */
+function presetSettings(preset: QualityPreset): Record<string, string> {
+  return { frame_generator: hasDlssFrameGeneration() ? 'dlss' : 'xess', ...preset.settings }
+}
+
 function activeQualityPreset(): QualityPreset | undefined {
   return qualityPresets.find(preset => {
     if (config.launch.console !== preset.launch.console) return false
-    if (config.launch.giUltraRange !== preset.launch.giUltraRange) return false
-    for (const [key, target] of Object.entries(preset.settings)) {
+    for (const [key, target] of Object.entries(presetSettings(preset))) {
       if (effectiveTitleValue(key, settingValue(key)) !== effectiveTitleValue(key, target)) {
         return false
       }
@@ -2588,12 +2530,8 @@ async function applyQualityPreset(id: QualityPresetId): Promise<void> {
     config.launch.console = preset.launch.console
     launchChanged = true
   }
-  if (config.launch.giUltraRange !== preset.launch.giUltraRange) {
-    config.launch.giUltraRange = preset.launch.giUltraRange
-    launchChanged = true
-  }
 
-  for (const [key, target] of Object.entries(preset.settings)) {
+  for (const [key, target] of Object.entries(presetSettings(preset))) {
     const writeVal =
       defaultTitleValue(key) === 'default' && target === CONCRETE_TITLE_DEFAULTS[key] ? 'default' : target
     if (writeVal === 'default') delete values[key]
@@ -2691,7 +2629,7 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'game') {
-    if (config.paths.cacheDir && !cacheStatsLoading && (cacheStats === null || cacheStatsDir !== config.paths.cacheDir)) {
+    if (config.paths.cacheDir && !cacheStatsLoading && cacheStatsError === null && (cacheStats === null || cacheStatsDir !== config.paths.cacheDir)) {
       void refreshCacheStats(false)
     }
     host.innerHTML = `
@@ -3539,18 +3477,17 @@ async function refreshSettings(report = false): Promise<void> {
   }
 }
 
-async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<void> {
-  const previous = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
+async function changePath(key: keyof Paths, value: string): Promise<void> {
+  const previous = config.paths[key]
   if (value === previous) return
   const input = el<HTMLInputElement>('path-' + key)
   try {
     await invoke<void>('check_path', { key, path: value })
     if (key === 'dataDir') await flushSettingWrites()
-    if (key === 'mfgUnlocker') config.launch.mfgUnlocker = value
-    else config.paths[key] = value
+    config.paths[key] = value
     if (input) input.value = input.title = value
     setNotice()
-    await saveConfig(key === 'mfgUnlocker' ? 'Custom MFG DLL' : pathFields.find(f => f.key === key)?.label)
+    await saveConfig(pathFields.find(f => f.key === key)?.label)
 
     if (key === 'dataDir') {
       settingsRequest++
@@ -3573,17 +3510,17 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
   } catch (error) {
-    if (input && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) {
+    if (input && config.paths[key] === previous) {
       input.value = previous
     }
     setNotice(error, true)
   }
 }
 
-async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
+async function pickPath(key: keyof Paths): Promise<void> {
   const field = pathFields.find(f => f.key === key)
-  const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
-  const current = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
+  const ext = field?.ext
+  const current = config.paths[key]
   const chosen = await open({
     title: 'Select ' + (field?.label ?? 'MFG-Unlocker DLL'),
     directory: !ext,
@@ -3638,7 +3575,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   try {
     const next = await invoke<Package[]>('runtime_status', { larpExe: config.paths.larpExe })
     if (request === runtimeRequest) {
-      packages = next
+      packages = next.filter(pkg => !unusedRuntimes.has(pkg.id))
       runtimesChecked = true
     }
   } catch (error) {
@@ -3674,7 +3611,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       runtimeProgress = { id, message: `Installing ${id}…`, bytes: 0, total: null }
       updateChrome()
       drawRuntimeProgress()
-      packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
+      packages = (await invoke<Package[]>('install_runtimes', { larpExe, id })).filter(pkg => !unusedRuntimes.has(pkg.id))
     }
     runtimesChecked = true
     setNotice(`Installed and verified ${ids.length} runtime${ids.length === 1 ? '' : 's'}.`)
@@ -3808,21 +3745,21 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 
 function applyBestPreset(): void {
   if (isNvidiaGpu()) {
-    config.launch.useMfgUnlocker = false
-    void saveConfig('NEAT RTX Default').catch(() => undefined)
     const preset: Values = {
       upscaler: 'dlss',
       upscaler_mode: 'performance',
       ray_reconstruction: 'on',
       frame_generation: '2x',
-      frame_generator: 'xess',
+      rr_raw: 'on',
+      reflection_rays: 'full',
+      frame_generator: hasDlssFrameGeneration() ? 'dlss' : 'xess',
       reflex: 'on',
     }
     for (const [k, v] of Object.entries(preset)) {
       pendingSettingWrites[k] = v
       values[k] = v
     }
-    void flushSettingWrites('DLSS Perf + RR + XeSS FG 2× + Reflex')
+    void flushSettingWrites('DLSS Perf + RR + FG 2× + Reflex')
   }
   refreshSettingsViewPreservingFocus()
 }
@@ -4216,12 +4153,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (ids.length) await installRuntimeIds(ids)
       break
     }
-    case 'install-dlss-fg': {
-      const stack = dlssFgStackState()
-      const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
-      await installRuntimeIds(toInstall)
-      break
-    }
     case 'reload-settings':
       await refreshSettings(true)
       break
@@ -4594,9 +4525,9 @@ function wireEvents(): void {
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
       } else if (button.dataset.pick) {
-        await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
+        await pickPath(button.dataset.pick as keyof Paths)
       } else if (button.dataset.clearPath) {
-        await changePath(button.dataset.clearPath as keyof Paths | 'mfgUnlocker', '')
+        await changePath(button.dataset.clearPath as keyof Paths, '')
       } else if (button.dataset.process) {
         await launchProcess(button.dataset.process as ProcessKind)
       } else if (button.dataset.runtime) {
@@ -4621,8 +4552,6 @@ function wireEvents(): void {
         if (kind === 'setting') {
           saveTitleSetting(key, defaultTitleValue(key))
           refreshSettingsViewPreservingFocus()
-        } else if (key === 'mfgUnlocker') {
-          await changePath('mfgUnlocker', '')
         } else {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
           setLaunchOptionValue(key as keyof LaunchOptions, defVal)
@@ -4663,7 +4592,7 @@ function wireEvents(): void {
         setNotice('Could not save the automatic update preference.', true)
       }
     } else if (target.dataset.path) {
-      void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
+      void changePath(target.dataset.path as keyof Paths, target.value.trim())
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
