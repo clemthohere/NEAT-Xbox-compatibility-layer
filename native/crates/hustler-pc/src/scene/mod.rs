@@ -801,7 +801,6 @@ mod tests {
         assert!(order("wind 0") < order("scale 0"));
         assert!(seen.contains(&"visible false".to_owned()));
         assert!(seen.contains(&"no population".to_owned()));
-        assert!(seen.contains(&"clear".to_owned()));
         // The end gives time and wind back and shows the player again.
         assert!(seen.contains(&"scale 1".to_owned()) && seen.contains(&"wind -1".to_owned()), "{seen:?}");
         assert!(world.hidings.get() <= 1);

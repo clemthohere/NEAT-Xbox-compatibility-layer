@@ -2,10 +2,10 @@
 # - Is the player's back black for want of light? The same picture without Ray Reconstruction, and with path traced light, which lights everything
 #   by real rays: if the back has light there and none in the first picture, the engine's own light is what misses it.
 # - Rain at night and by day: drops, wet ground, puddles. (The weather stays for as long as the scene runs.)
+empty on
 go street -652.87 -182.82 2.39 0
 clock 20:30
 weather sunny
-empty on
 wait 15
 camera -652.87 -185.7 3.9 -6 0
 wait 4

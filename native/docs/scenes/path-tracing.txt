@@ -1,10 +1,10 @@
 # Path tracing, run 1: one street, the world stopped, one setting after the other.
 # TO BE MEASURED: the 35 seconds before each shot whose name begins with "day". (Every change of the setting is in the
 # log as a "scene:" line, so the card's reports between it and the shot belong to it; the first one after it is mixed.)
+empty on
 go street -652.87 -182.82 2.39 -
 clock 12:00
 weather sunny
-empty on
 player hide
 set path_tracing off
 wait 20

@@ -54,9 +54,6 @@ pub(super) trait World {
     /// No new pedestrians or traffic this frame; the title asks again every
     /// frame.
     fn no_population(&self) {}
-    /// Removes what the title may remove (its own pedestrians and traffic)
-    /// within `radius` of `at`.
-    fn clear_area(&self, _at: [f32; 3], _radius: f32) {}
     /// Where the picture on the screen is taken from; `None` when the world
     /// cannot say.
     fn camera(&self) -> Option<[f32; 3]> {
@@ -178,12 +175,6 @@ impl World for Natives<'_> {
             self.call(native, &mut cells(&[u64::from(0f32.to_bits())]), 1, 0);
         }
     }
-    /// The vector in two cells, then the radius and the flag (`0x0B5C0583`,
-    /// the one seen to clear vehicles).
-    fn clear_area(&self, at: [f32; 3], radius: f32) {
-        let v = vector(at);
-        self.call(Native::ClearArea, &mut cells(&[v[0], v[1], u64::from(radius.to_bits()), 0x0B5C_0583]), 4, 0);
-    }
     /// The handler writes the whole vector register: x and y, then z.
     fn camera(&self) -> Option<[f32; 3]> {
         let r = self.call(Native::GetFinalRenderedCamCoord, &mut cells(&[]), 0, 2);
@@ -303,9 +294,6 @@ impl World for Fake {
     }
     fn no_population(&self) {
         self.did.borrow_mut().push("no population".into());
-    }
-    fn clear_area(&self, _at: [f32; 3], _radius: f32) {
-        self.did.borrow_mut().push("clear".into());
     }
 }
 

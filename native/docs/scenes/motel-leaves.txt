@@ -12,10 +12,10 @@
 #
 # The - after the place keeps the title's own direction of view. If the palms and the motel's windows are not both in the
 # picture, put the heading (degrees) in its place, in all three `go motel` lines of the two files.
+empty on
 go motel -5362.524 3485.619 66.743 -
 clock 17:00
 weather sunny
-empty on
 player hide
 freeze on
 ready 60

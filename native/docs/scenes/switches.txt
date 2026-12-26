@@ -2,10 +2,10 @@
 # size. (The first two ended the program once: engine/reflections.rs.) The street of the test route in the evening, the player from behind.
 # To look at: no crash; after each change the picture is whole within a second or two; "as-before" is as "as-is" was, water and glass included.
 # In the log: "reflections: at half of each side" and "traced at the size that is drawn", some frames after each "scene: set".
+empty on
 go street -652.87 -182.82 2.39 0
 clock 20:30
 weather rain
-empty on
 wait 15
 camera -652.87 -185.7 3.9 -6 0
 wait 25

@@ -70,7 +70,6 @@ pub(super) enum Native {
     SetVehicleDensityThisFrame,
     SetRandomVehicleDensityThisFrame,
     SetParkedVehicleDensityThisFrame,
-    ClearArea,
     GetFinalRenderedCamCoord,
     SetControlValueNextFrame,
     ResetGameplayCam,
@@ -86,7 +85,7 @@ pub(super) enum Native {
 /// Each native: its slot, its name, the id its handler registers (`mov rcx,
 /// id`), and the handler's offset in the image. The last four of the engine's
 /// own teleport were read in their handlers, which have the usual shape.
-const NATIVES: [(Native, &str, u64, usize); 34] = [
+const NATIVES: [(Native, &str, u64, usize); 33] = [
     (Native::PlayerPedId, "PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, 0x450_4480),
     (Native::GetEntityCoords, "GET_ENTITY_COORDS", 0x6C66_0BB2_5792_A0F9, 0x3c0_9d00),
     (Native::RequestCollisionAtCoord, "REQUEST_COLLISION_AT_COORD", 0x9D5F_CC36_F5C8_DF0E, 0x446_9e80),
@@ -125,7 +124,6 @@ const NATIVES: [(Native, &str, u64, usize); 34] = [
         0xC729_E2B5_0120_5689,
         0x4A9_08C0,
     ),
-    (Native::ClearArea, "CLEAR_AREA", 0x1588_2A4E_C477_D569, 0x3E8_2F40),
     (Native::GetFinalRenderedCamCoord, "GET_FINAL_RENDERED_CAM_COORD", 0x13D4_BE90_ACAD_1FDA, 0x3CD_2F10),
     (Native::SetControlValueNextFrame, "SET_CONTROL_VALUE_NEXT_FRAME", 0x045C_4FA1_175D_A798, 0x4BD_5E70),
     (Native::ResetGameplayCam, "_RESET_GAMEPLAY_CAM_HEADING_AND_PITCH", 0x9594_1094_E5DD_8264, 0x3CD_6210),

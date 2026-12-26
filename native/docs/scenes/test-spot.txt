@@ -18,8 +18,8 @@
 #   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, f9,
 #                               f10): for the panels over the picture, which alone hear of it while a scene runs
 #   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
-#   empty [on|off]              no pedestrians or traffic: those within 300 m go, and no new ones come. Only at a scene's beginning: later, beside
-#                               another script of the title's, it has crashed the title once
+#   empty [on|off]              no new pedestrians or traffic. Those who are there stay: put it in front of the first `go`, and the place it goes to
+#                               is empty
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to
 # ten seconds after the last one the scene's camera, stopped time and hidden player are let go, and the title does not end
 # before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is sent away.
@@ -33,10 +33,10 @@
 # The test spot. These are PengVIn's downtown coordinates (the first stop of its tour), NOT yet the street the
 # test route reaches: read that street off a run's "scene: the player ends at x=.. y=.. z=.." line (run once with
 # only the `go` line, or with LARP_SCENE_END=stay after the route) and replace the three numbers.
+empty on
 go testspot -652.87 -182.82 2.39 -
 clock 12:00
 weather sunny
-empty on
 player hide
 freeze on
 wait 5
