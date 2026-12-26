@@ -99,10 +99,12 @@ void tally()
 [numthreads(1, 1, 1)]
 void tallyMore()
 {
-    dump.Store3(16, groupsFor(world.Load(OFF_RAYS + 16u)));
-    dump.Store3(32, groupsFor(world.Load(OFF_RAYS + 20u)));
-    dump.Store3(64, packsFor(world.Load(OFF_RAYS + 32u)));
-    dump.Store3(SORTED_HEAVY, uint3(min(world.Load(OFF_RAYS + 32u), PIXELS), 1u, 1u));
+    // (None of the lists holds more than a part of the row has.)
+    uint heavy_ = min(world.Load(OFF_RAYS + 32u), PIXELS);
+    dump.Store3(16, groupsFor(min(world.Load(OFF_RAYS + 16u), PIXELS)));
+    dump.Store3(32, groupsFor(min(world.Load(OFF_RAYS + 20u), PIXELS)));
+    dump.Store3(64, packsFor(heavy_));
+    dump.Store3(SORTED_HEAVY, uint3(heavy_, 1u, 1u));
 }
 
 // ----------------------------------------------------------- the light cache
@@ -558,6 +560,7 @@ void shadeSorted()
     uint i = DispatchRaysIndex().x, side = gTick & 1u;
 #ifdef HEAVY
     i = world.Load(OFF_HEAVY - i * 4u);
+    if (i >= PIXELS) return;
     dx::MaybeReorderThread(headOf(world.Load(pathAt(i, side) + 8u)) >> 22, 10u);
 #else
     // By material, the sky apart. What is heavy goes to the list of the next pass.
@@ -631,6 +634,7 @@ void shade(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     bool here = !(gsOrder[lane] >> 31), leaf = false, goes = false, missed = false;
 #ifdef HEAVY
     if (here) i = world.Load(OFF_HEAVY - i * 4u);
+    here = here && i < PIXELS;
 #endif
     if (here) colour(i, side, leaf, goes, missed);
     toDo(i, leaf, goes, missed);
@@ -649,6 +653,7 @@ void leafSun(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint k = rowOf(group, lane);
     if (k >= world.Load(OFF_RAYS + 16u)) return;
     uint i = world.Load(OFF_LEAVES + k * 4u);
+    if (i >= PIXELS) return;
     Hit h = loadHit(i, startOfRay(world.Load2(rayAt(PART + i))), false);
     if (sunny(h.position - h.normal * 0.012, asfloat(world.Load3(48)))) addTo(i, unpack9(world.Load(heldAt(i, gTick & 1u))));
 }
@@ -660,9 +665,9 @@ void goOn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint k = rowOf(group, lane), many = world.Load(OFF_RAYS + 20u);
     if (rowOf(group, 0u) >= many) return;
     loadLamps();
-    if (k < many)
+    uint i = k < many ? world.Load(OFF_GOING + k * 4u) : PIXELS;
+    if (i < PIXELS)
     {
-        uint i = world.Load(OFF_GOING + k * 4u);
         uint2 ray = world.Load2(rayAt(PART + i));
         Start s = startOfRay(ray);
         Hit h = loadHit(i, s, false);

@@ -20,7 +20,8 @@ Texture2D<float4> altDepthTex : register(t5, space2);
 Texture2D<float4> normalTex : register(t6, space2);
 Texture2D<float4> bentTex : register(t11, space2);
 #endif
-RWByteAddressBuffer world : register(u247, space1);
+RWByteAddressBuffer worldBytes : register(u247, space1);
+#include "bounds.hlsli"
 
 uint srvBias(uint i) { return ((ud[1].w >> (i << 1)) & 3u) << 2; }
 float3 decodeOct24(float3 rgb)

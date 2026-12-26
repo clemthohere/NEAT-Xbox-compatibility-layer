@@ -5,7 +5,8 @@
 // later, for lamps and mirrors that ours stand in for. And how much light
 // comes through from behind: lampshades, frosted glass, thin cloth.
 #include "shared.hlsli"
-RWByteAddressBuffer world : register(u247, space1);
+RWByteAddressBuffer worldBytes : register(u247, space1);
+#include "bounds.hlsli"
 Texture2D<float4> sorts : register(t6, space2);
 Texture2D<float4> normals : register(t10, space2);
 Texture2D<float4> more : register(t14, space2);
