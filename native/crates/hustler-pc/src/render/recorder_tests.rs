@@ -765,6 +765,8 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         rows(&d, 6, 8);
         d.rec.draw(Work::Indirect { kind: 0, address: HIGH + 0x600 });
         // In two more only the second pixel of each four.
+        // (Until that form is there a draw is whole, for a few frames.)
+        assert!(d.r.programs.masked_is_there(3));
         d.set(at::QUAD_MASK, 0xffff_0000u64);
         rows(&d, 4, 6);
         d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 7 });

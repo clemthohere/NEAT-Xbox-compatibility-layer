@@ -355,6 +355,7 @@ have to stay as they are. Everything else in the log says it in its own.
 
 | | |
 |---|---|
+| Render tests on the card | `cargo test -p hustler-pc --lib render:: -- --test-threads=1`: side by side the devices take each other's low addresses |
 | Unit tests | `cargo test -p hustler-pc --lib system::`, `settings::`, `engine::`, `start::`; `cargo test -p hustler-input -p hustler-sound` |
 | Input's places against the exe | `HUSTLER_TEST_PROGRAM=<exe>`, `cargo test -p hustler-input program_tests -- --ignored` |
 | The table against the exe | `HUSTLER_TEST_PROGRAM=<exe>`, `--ignored the_table_is_the_programs` |

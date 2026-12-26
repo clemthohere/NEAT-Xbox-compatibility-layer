@@ -228,6 +228,12 @@ impl Programs {
         there.then_some(made)
     }
 
+    /// Waits for an object's form with the quad mask: a test looks at the first picture, not at one a few frames later.
+    #[cfg(test)]
+    pub(crate) fn masked_is_there(&self, object: usize) -> bool {
+        self.of(object).is_some_and(|p| p.quad.get_or_init(|| self.pipelines.get(&p.of, true)).wait(self.wait).is_some())
+    }
+
     fn say(&self, why: &str) {
         let mut f = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         if f.len() < 40 && !f.iter().any(|w| w == why) {

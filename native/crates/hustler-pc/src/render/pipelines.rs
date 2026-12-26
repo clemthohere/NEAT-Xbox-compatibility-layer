@@ -2139,7 +2139,9 @@ pub(crate) mod tests {
         assert_eq!(taken.iter().map(ToString::to_string).collect::<Vec<_>>(), ["sv_position0 (row 0, xyzw)"]);
         assert_eq!(QUAD_MASK_BINDINGS.word_count(), 4);
         let Some(again) = compiled("ps_6_0", include_str!("../../shaders/quad_mask.hlsl")) else { return };
-        assert!(again == QUAD_MASK_SHADER, "shaders/quad_mask.dxil is not this source's compile: make it again as its header says");
+        // (Not its bytes: they differ from one release of the SDK's dxc to the next.)
+        let again = values::taken(&again).unwrap();
+        assert!(again == taken, "shaders/quad_mask.dxil is not this source's compile: make it again as its header says");
     }
 
     // -------------------------------------------------------------------
