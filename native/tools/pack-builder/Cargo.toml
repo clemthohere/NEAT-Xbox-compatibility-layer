@@ -1,0 +1,26 @@
+[package]
+name = "pack-builder"
+description = "Build Hustler's render.pack from the user's own game copy (and copy an optional recorded render.pipelines beside it)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+blake3.workspace = true
+hustler-pc.workspace = true
+larp-game.workspace = true
+larp-gpu.workspace = true
+larp-shader.workspace = true
+memchr.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true

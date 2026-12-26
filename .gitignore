@@ -1,4 +1,6 @@
 /target/
+/native/target/
+/native/bin/
 /dist/
 /Run-Bench.ps1
 node_modules/
