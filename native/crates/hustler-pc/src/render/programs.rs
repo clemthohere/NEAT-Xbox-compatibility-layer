@@ -234,6 +234,14 @@ impl Programs {
         self.of(object).is_some_and(|p| p.quad.get_or_init(|| self.pipelines.get(&p.of, true)).wait(self.wait).is_some())
     }
 
+    /// Waits for an object's pipeline: without it a dispatch does nothing, and a test would take that for an answer of the card's.
+    #[cfg(test)]
+    pub(crate) fn is_there(&self, object: usize) -> Result<(), String> {
+        let p = self.of(object).ok_or("an object nobody knows")?;
+        let there = p.whole.wait(self.wait).is_some();
+        there.then_some(()).ok_or_else(|| p.whole.failed().unwrap_or("no pipeline in time").into())
+    }
+
     fn say(&self, why: &str) {
         let mut f = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         if f.len() < 40 && !f.iter().any(|w| w == why) {

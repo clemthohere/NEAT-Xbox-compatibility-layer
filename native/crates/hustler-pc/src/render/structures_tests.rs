@@ -72,6 +72,7 @@ impl Scene {
         };
         let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
         let mut d = Desk::new(name, &[(TRACES, 3, 0, data.written(), code)], &[object])?;
+        d.r.programs.is_there(1).expect("the program that traces rays");
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);

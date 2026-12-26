@@ -2,7 +2,9 @@
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::Interface;
+use windows::core::{Interface, PCSTR};
+
+use crate::system::program::D3D12_VERSION;
 
 pub(crate) struct Gpu {
     pub(crate) device: ID3D12Device,
@@ -33,9 +35,31 @@ pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64
     r.expect("a buffer")
 }
 
+/// Every device of the process is made by the Direct3D in the folder `HUSTLER_D3D12` names (the program's own, `D3D12` beside it), if it names one.
+/// Before the first of them, and before the debug layer. (A test's exe does not name a Direct3D as the program does: it gets the one Windows has, which
+/// may know less.)
+pub(crate) fn as_the_program() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(folder) = std::env::var("HUSTLER_D3D12").ok().filter(|f| !f.trim().is_empty()) else { return };
+        let path = format!("{}\\\0", folder.trim().trim_end_matches(['\\', '/']));
+        // SAFETY: plain queries, before any device; the folder's name lives for the call.
+        let made = unsafe {
+            let mut all: Option<ID3D12SDKConfiguration1> = None;
+            D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut all).and_then(|()| {
+                let factory: ID3D12DeviceFactory = all.expect("the choice of a Direct3D").CreateDeviceFactory(D3D12_VERSION, PCSTR(path.as_ptr()))?;
+                factory.ApplyToGlobalState()
+            })
+        };
+        made.unwrap_or_else(|e| panic!("Direct3D {D3D12_VERSION} out of {folder} (HUSTLER_D3D12): {e}"));
+        println!("Direct3D {D3D12_VERSION} out of {folder}");
+    });
+}
+
 impl Gpu {
     /// `None` without a card (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
+        as_the_program();
         // SAFETY: plain creations.
         unsafe {
             if std::env::var("HUSTLER_D3D_DEBUG").is_ok_and(|v| v == "1") {

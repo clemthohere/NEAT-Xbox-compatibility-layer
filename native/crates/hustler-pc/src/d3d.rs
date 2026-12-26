@@ -26,6 +26,7 @@ pub(crate) mod tests {
     pub(crate) fn device() -> Option<ID3D12Device> {
         static DEBUG: std::sync::Once = std::sync::Once::new();
         DEBUG.call_once(|| {
+            crate::render::testgpu::as_the_program();
             if debugged() {
                 let mut d: Option<ID3D12Debug> = None;
                 // SAFETY: before any device of the process.

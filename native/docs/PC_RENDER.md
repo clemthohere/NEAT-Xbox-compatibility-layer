@@ -568,11 +568,12 @@ picture and say whether something is there. RTX cards from the 40 series on can 
   materials, or a texture that came anew, it gets the plain one, and the double is made again.
 * **Without**: structures that are brought up to date each frame (their micromaps would have to be linked anew), the solid, water and panes, cards
   before tier 1.2. The line `rays:` of the log ends with the counts.
-* **Every program that traces has to be told** when it is made (`TRACES_THEM`, a flag of the pipeline from Agility SDK 1.619 on, valid for programs of before shader
+* **Every program that traces has to be told** when it is made (`TRACES_THEM`, a flag of the pipeline from Agility SDK 1.620 on, valid for programs of before shader
   model 6.9): one that is not may do anything where it meets a micromap. So these pipelines have other names among the kept ones, and are compiled
-  once more.
+  once more. An older Direct3D refuses the flag, though it may speak of tier 1.2: with one, rays go without micromaps, and the log says so.
 
 `LARP_PC_RENDER_MICROMAPS=0` does without. The test on the card (`micromaps_tests.rs`) compares 4,096 rays in every frame from the first build to the double.
+It needs the program's own Direct3D (`HUSTLER_D3D12`, [Checks](PC_SYSTEM.md#checks)).
 
 ### Leaves in mirrors
 

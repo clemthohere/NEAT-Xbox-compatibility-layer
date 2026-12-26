@@ -76,7 +76,7 @@ fn rays_hit_the_same_leaves_with_micromaps() {
 fn hit_the_same_leaves() {
     let Some(mut s) = Scene::new("leaves", LOOKS) else { return };
     if !micromaps::usable(&s.d.gpu.device) {
-        eprintln!("skipped: a card without micromaps");
+        eprintln!("skipped: no micromaps here (Direct3D {}; HUSTLER_D3D12 names the folder of a newer one)", micromaps::runtime());
         return;
     }
     // Four leaves behind one another, the picture smaller and shifted on each (and going round), and a solid wall behind the left half.

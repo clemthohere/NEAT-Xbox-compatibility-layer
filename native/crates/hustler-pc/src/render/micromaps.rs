@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use windows::core::Interface;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::core::{Interface, s, w};
 
 use super::field::{ALIGN, FRAMES, Field};
 use super::mapper::Mapper;
@@ -81,9 +82,29 @@ pub(super) fn usable(device: &ID3D12Device) -> bool {
         let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) };
         let off = std::env::var("LARP_PC_RENDER_MICROMAPS").is_ok_and(|v| v.trim() == "0");
         // (Tier 1.2.)
-        asked.is_ok() && options.RaytracingTier.0 >= 12 && !off
+        if asked.is_err() || options.RaytracingTier.0 < 12 || off {
+            return false;
+        }
+        let knows = runtime() >= KNOWS_THE_FLAG;
+        if !knows {
+            tracing::warn!("PC renderer: rays go without micromaps: Direct3D here is of version {}, and only {KNOWS_THE_FLAG} can tell programs of them", runtime());
+        }
+        knows
     })
 }
+
+/// The version of the Direct3D this process runs with, as Microsoft counts its releases for programs (620: Agility SDK 1.620). Windows has one of its
+/// own, and a program may bring a newer one. 0: there is no device yet.
+pub(super) fn runtime() -> u32 {
+    // SAFETY: a loaded module, which stays for as long as there is a device; what it exports by this name is a number.
+    unsafe {
+        let Ok(core) = GetModuleHandleW(w!("D3D12Core.dll")) else { return 0 };
+        GetProcAddress(core, s!("D3D12SDKVersion")).map_or(0, |at| (at as *const u32).read())
+    }
+}
+
+/// The first version that has [`TRACES_THEM`]. One before it refuses every pipeline with the flag, though it may speak of tier 1.2.
+const KNOWS_THE_FLAG: u32 = 620;
 
 /// `D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS`, which the crate does not know yet. A driver from before it takes
 /// every program as told.
