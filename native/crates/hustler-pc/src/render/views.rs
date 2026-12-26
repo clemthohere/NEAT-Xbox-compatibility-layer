@@ -511,6 +511,10 @@ impl Views {
     pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.samplers.card(slot)
     }
+    /// Where the list of the raw views' shifts lies, for programs that look them up by slot.
+    pub(crate) fn shifts_at(&self) -> u64 {
+        self.shifts.va
+    }
     /// A slot of the ring's block.
     #[inline]
     pub(crate) fn ring_slot(block: u64, n: u32) -> u32 {

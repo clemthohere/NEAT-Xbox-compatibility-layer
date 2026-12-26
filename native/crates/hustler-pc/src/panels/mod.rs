@@ -290,7 +290,10 @@ fn item(o: &settings::Shown) -> Item {
         When::Reset => Some("The engine makes its pictures anew for it, which takes a moment."),
         When::Start(_) => Some("It counts from the next start on."),
     };
-    Item { key: o.def.key, label: o.def.label, about: o.def.about.into(), when, is }
+    // (What is chosen but cannot be yet says why.)
+    let why = if o.def.key == "path_tracing" { crate::render::paths::hindered() } else { None };
+    let about = why.map_or_else(|| o.def.about.into(), |why| format!("Not on yet: {why}. {}", o.def.about).into());
+    Item { key: o.def.key, label: o.def.label, about, when, is }
 }
 
 /// What the thread has.

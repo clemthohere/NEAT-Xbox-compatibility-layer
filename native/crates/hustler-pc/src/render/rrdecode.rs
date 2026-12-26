@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface as _;
 
 use super::hlsl;
+use super::paths::{Guides, Size};
 use crate::d3d::err;
 
 /// A side of the square of pixels a thread group decodes.
@@ -42,8 +43,9 @@ const GROUP: u32 = 8;
 /// frame in flight may still read it (the old renderer's heap ring).
 const HEAPS: usize = 16;
 /// Views in a heap: the fourteen inputs (the three guides, the hit snapshot, the depth, the motion
-/// vectors, the water and glass layers with their rays, and the picture), then the six outputs.
-const VIEWS: u32 = 20;
+/// vectors, the water and glass layers with their rays, and the picture), then the six outputs, and a
+/// seventh while the light is path traced.
+const VIEWS: u32 = 21;
 /// Sets of outputs kept, per render size: the current size and the one
 /// before it (a size change drops the older; lists in flight hold their
 /// own references to what they recorded).
@@ -107,13 +109,57 @@ unsafe impl Sync for Pass {}
 static MADE: OnceLock<Option<Pass>> = OnceLock::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// The pass as it is while the light is path traced ([`super::paths`]), for both sizes of its buffer: that
+/// says how far away each pixel's own mirrored rays ended, what mirrors there and how the relief lies.
+static OF_PATHS: [OnceLock<Option<Pass>>; 2] = [OnceLock::new(), OnceLock::new()];
+/// Their entry points: what is compiled is kept by them.
+const PATHS_ENTRIES: [&str; 2] = ["larp_rr_decode_paths", "larp_rr_decode_paths_large"];
+
+/// Starts making the pass for path traced light.
+pub(crate) fn prepare_paths(size: Size) {
+    static BEGUN: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    let n = size as usize;
+    if BEGUN[n].swap(true, Relaxed) {
+        return;
+    }
+    let make = move || {
+        let _ = OF_PATHS[n].set(make(&paths_source(size), PATHS_ENTRIES[n], true));
+    };
+    if std::thread::Builder::new().name("pc-rr-decode".into()).spawn(make).is_err() {
+        let _ = OF_PATHS[n].set(None);
+    }
+}
+
+/// Whether it is there.
+pub(crate) fn paths_ready(size: Size) -> bool {
+    matches!(OF_PATHS[size as usize].get(), Some(Some(_)))
+}
+
+/// The same source with what the light's buffer needs: where things lie in it.
+fn paths_source(size: Size) -> String {
+    let at = size.areas();
+    let numbers = [
+        ("FACE_AT", at.face),
+        ("GLOW_AT", at.mirrored),
+        ("STUFF_AT", at.stuff),
+        ("RAISE_LIGHT", at.light),
+        ("RAISE_SUN", at.sun),
+        ("RAISE_FROM", at.rise),
+        ("SEA_AT", at.sea),
+        ("SEA_PIXELS", size.pixels()),
+    ];
+    let mut source = format!("#define PATHS 1\n#define {ENTRY} {}\n", PATHS_ENTRIES[size as usize]);
+    numbers.iter().for_each(|(name, at)| source += &format!("#define {name} {at}u\n"));
+    source + &SOURCE.replace("#include \"paths/raise.hlsli\"", include_str!("../../shaders/paths/raise.hlsli"))
+}
+
 fn pass() -> Option<&'static Pass> {
     if let Some(made) = MADE.get() {
         return made.as_ref();
     }
     if !STARTED.swap(true, Relaxed) {
         let spawned = std::thread::Builder::new().name("pc-rr-decode".into()).spawn(|| {
-            let _ = MADE.set(make());
+            let _ = MADE.set(make(SOURCE, ENTRY, false));
         });
         if spawned.is_err() {
             let _ = MADE.set(None);
@@ -159,8 +205,9 @@ impl RecordError {
 
 /// The root signature ([`ROOT`] in the old renderer, widened as
 /// LarpSandwich Native's `guides.hlsl` widens it): forty root constants
-/// at `b0`, one table of SRV `t0..t13` and UAV `u0..u5`.
-fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+/// at `b0`, one table of SRV `t0..t13` and UAV `u0..u5`. `paths`: `u6` too, and at `u7` the buffer of the
+/// path traced light by its address.
+fn root_signature(device: &ID3D12Device, paths: bool) -> Result<ID3D12RootSignature, String> {
     let ranges = [
         D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -172,7 +219,7 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
         },
         D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-            NumDescriptors: 6,
+            NumDescriptors: if paths { 7 } else { 6 },
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
@@ -194,7 +241,15 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 7, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
     ];
+    let parameters = &parameters[..if paths { 3 } else { 2 }];
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -216,9 +271,9 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
     }
 }
 
-fn make() -> Option<Pass> {
+fn make(source: &str, entry: &'static str, paths: bool) -> Option<Pass> {
     let device = super::card::get()?.device.clone();
-    let code = match hlsl::compile(SOURCE, ENTRY, TARGET) {
+    let code = match hlsl::compile(source, entry, TARGET) {
         Ok(code) => code,
         Err(why) => {
             tracing::warn!(why, "DLSS Ray Reconstruction: the guide decode shader did not compile");
@@ -226,7 +281,7 @@ fn make() -> Option<Pass> {
         }
     };
     let made = (|| -> Result<Pass, String> {
-        let root = root_signature(&device)?;
+        let root = root_signature(&device, paths)?;
         let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -240,7 +295,7 @@ fn make() -> Option<Pass> {
     })();
     match made {
         Ok(pass) => {
-            tracing::info!("DLSS Ray Reconstruction: the guide decode pass is made");
+            tracing::info!(entry, "DLSS Ray Reconstruction: the guide decode pass is made");
             Some(pass)
         }
         Err(why) => {
@@ -261,6 +316,8 @@ pub(crate) struct Outputs {
     pub(crate) hit_distance: ID3D12Resource,
     pub(crate) specular_mv: ID3D12Resource,
     pub(crate) colour: ID3D12Resource,
+    /// While the light is path traced: how quickly the denoiser is to follow it (R8).
+    pub(crate) quick: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -303,13 +360,14 @@ fn output(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<
     made.ok_or(RecordError::Transient("no texture for the decoded guides"))
 }
 
-/// The outputs for a scene of `size`, made if they are not kept yet. The
+/// The outputs for a scene of `size`, made if they are not kept yet (`paths`: with those of path traced light). The
 /// caller puts them in unordered access around [`record`] and in shader
 /// resource for the evaluation ([`super::dlss`]'s turns).
-pub(crate) fn outputs_for(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<Outputs>, RecordError> {
+pub(crate) fn outputs_for(device: &ID3D12Device, size: [u32; 2], paths: bool) -> Result<Arc<Outputs>, RecordError> {
+    let serves = |(s, outs): &&([u32; 2], Arc<Outputs>)| *s == size && outs.quick.is_some() == paths;
     {
         let kept = OUTPUTS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, outs)) = kept.iter().find(|(s, _)| *s == size) {
+        if let Some((_, outs)) = kept.iter().find(serves) {
             return Ok(outs.clone());
         }
     }
@@ -320,9 +378,10 @@ pub(crate) fn outputs_for(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<O
         hit_distance: output(device, size, DXGI_FORMAT_R16_FLOAT)?,
         specular_mv: output(device, size, DXGI_FORMAT_R16G16_FLOAT)?,
         colour: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+        quick: if paths { Some(output(device, size, DXGI_FORMAT_R8_UNORM)?) } else { None },
     });
     let mut kept = OUTPUTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, already)) = kept.iter().find(|(s, _)| *s == size) {
+    if let Some((_, already)) = kept.iter().find(serves) {
         return Ok(already.clone());
     }
     kept.insert(0, (size, outs.clone()));
@@ -401,7 +460,7 @@ pub(crate) struct Extra<'a> {
 /// (where the shader reads it as a float) bound or a null view, and what
 /// [`extra`] has of the reflections (see the module's), with `colour` the
 /// picture to sanitise and `spec_mv` the specular motion vectors' words
-/// ([`super::rrhit::spec_mv_words`]). The caller has the inputs in shader
+/// ([`super::rrhit::spec_mv_words`]). `paths`: the light is path traced, and `outputs` are of that kind. The caller has the inputs in shader
 /// resource and the outputs in unordered access, and puts the outputs in
 /// shader resource after ([`super::dlss::run`]'s turns); this leaves the
 /// list's heaps, root signature and pipeline changed, as the caller resets
@@ -419,8 +478,10 @@ pub(crate) fn record(
     planes: [f32; 2],
     depth_inverted: bool,
     camera: &[[[f32; 4]; 4]; 2],
+    paths: Option<&Guides>,
 ) -> Result<(), RecordError> {
-    let pass = pass().ok_or_else(|| {
+    let paths = paths.and_then(|p| Some((p, OF_PATHS[p.world.size as usize].get()?.as_ref()?, outputs.quick.as_ref()?)));
+    let pass = paths.as_ref().map(|p| p.1).or_else(pass).ok_or_else(|| {
         if failed() {
             RecordError::Permanent("the guide decode pass failed to compile")
         } else {
@@ -457,6 +518,10 @@ pub(crate) fn record(
         words[20..36].copy_from_slice(&spec_mv.map(f32::to_bits));
     }
     (words[36], words[37]) = (layers, extra.bias.to_bits());
+    if let Some((guides, ..)) = &paths {
+        let part = |v: f32| (v * 255.0).round() as u32 & 255;
+        words[7] = u32::from(super::paths::DROWNS) | part(guides.relief) << 8 | part(guides.quick) << 16;
+    }
     let srv = |format: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT(format as i32),
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -497,6 +562,7 @@ pub(crate) fn record(
                 None => device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(NONE[i])), at(i)),
             }
         }
+        let quick = paths.as_ref().map(|p| (p.2, DXGI_FORMAT_R8_UNORM));
         let outs = [
             (&outputs.albedo, DXGI_FORMAT_R16G16B16A16_FLOAT),
             (&outputs.normal_roughness, DXGI_FORMAT_R16G16B16A16_FLOAT),
@@ -505,7 +571,7 @@ pub(crate) fn record(
             (&outputs.specular_mv, DXGI_FORMAT_R16G16_FLOAT),
             (&outputs.colour, DXGI_FORMAT_R16G16B16A16_FLOAT),
         ];
-        for (i, (out, format)) in outs.iter().enumerate() {
+        for (i, (out, format)) in outs.iter().chain(&quick).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: *format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -520,6 +586,9 @@ pub(crate) fn record(
         list.SetPipelineState(&pass.pso);
         list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        if let Some((guides, ..)) = &paths {
+            list.SetComputeRootUnorderedAccessView(2, guides.world.va);
+        }
         list.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
     }
     Ok(())
@@ -569,8 +638,11 @@ mod tests {
     fn the_decode_shader_compiles_when_the_platform_compiler_is_there() {
         #[cfg(windows)]
         {
-            if let Err(why) = hlsl::compile(SOURCE, ENTRY, TARGET) {
-                assert!(why.contains("d3dcompiler_47"), "a compile failed for another reason: {why}");
+            let of_paths = [Size::Usual, Size::Large].map(|s| (paths_source(s), PATHS_ENTRIES[s as usize]));
+            for (source, entry) in [(SOURCE, ENTRY)].into_iter().chain(of_paths.iter().map(|(s, e)| (&**s, *e))) {
+                if let Err(why) = hlsl::compile(source, entry, TARGET) {
+                    assert!(why.contains("d3dcompiler_47"), "{entry} failed for another reason: {why}");
+                }
             }
         }
     }

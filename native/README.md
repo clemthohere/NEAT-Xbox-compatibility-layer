@@ -38,5 +38,8 @@ Hustler, made by CoinTosser: version d137, from the cleaned copy by skodar as co
 GPL-3.0-or-later). Hustler began as a fork of VODKA 0.7.0, by skuza and its contributors, itself a fork of `larp`. The notices in the source files are
 kept. Line endings were made uniform.
 
+The path traced light (`crates/hustler-pc/shaders/paths`, `src/render/paths`) is from [VIPT](https://github.com/noasden/VIPT) 0.3.4 by noasden, GPL-3.0-or-later:
+only that part of it, read through and compiled here from its sources.
+
 Left out on purpose: the patches that report a paid membership and an account reward as owned, and the list of paid add-ons unlocked by default.
 `LARP_OWNED` names the add-ons you bought, as in the rest of NEAT.
