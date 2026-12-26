@@ -839,7 +839,7 @@ as well as at the frames in a second.
   than that of the lights, where it was one frame newer. It moves slowly, and where the picture changes at once there is no end beside the next frame.
 * **Copies for the title's processor.** The last thing in a frame are copies of textures and buffers to where the processor reads them. A list that does nothing
   else, of things the end was not at, runs in front of the end, on the engine's queue: the next frame may write them early on.
-  The card's clock, read in such a list, stands in one of its own.
+  The card's clock, which the title asks behind the last draws of every frame, is read in a list of its own and runs in front of the end as well.
 * **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
 * **The next frame but one.** The engine's thread for the frames waits until the card is done with the one before the last (`+0x2474740`), and then has little more than
   half a frame's time to get the first lists out. If it waited for the end too, they would come too late and the card would run dry. So it goes
