@@ -53,6 +53,16 @@ fn larger(a: u8, b: u8) -> u8 {
     ((a | b) & PLUS) | low(a, b) | low(b, a) | (a & b & NAN)
 }
 
+/// How small a finite value can be.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Least {
+    Any,
+    /// Not below zero.
+    Zero,
+    /// Not below some constant of the program that is above zero.
+    Positive,
+}
+
 struct Values<'a> {
     m: &'a Module,
     /// What each instruction makes out of finite values.
@@ -105,7 +115,7 @@ impl Module {
         const DEPTH: u32 = 6;
         match op {
             Op::Bin(Bin::SDiv | Bin::URem, a, b) if matches!(self.type_def(*a), TypeDef::Float) => {
-                if self.is_provably_nonzero_float(*b, DEPTH) {
+                if self.is_provably_nonzero_float(*b, DEPTH) || self.least(*b, DEPTH) == Least::Positive {
                     0
                 } else if self.is_provably_nonzero_float(*a, DEPTH) {
                     INFINITE
@@ -116,8 +126,9 @@ impl Module {
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 let code = args.first().and_then(|&code| self.int_value(code));
-                let positive = |x: V| self.min_positive_bound(x, DEPTH).is_some();
-                let not_negative = |x: V| self.is_nonneg_not_nan(x, DEPTH);
+                let least = |x: V| self.least(x, DEPTH);
+                let positive = |x: V| least(x) == Least::Positive || self.min_positive_bound(x, DEPTH).is_some();
+                let not_negative = |x: V| least(x) == Least::Zero || self.is_nonneg_not_nan(x, DEPTH);
                 match (name, code, args.get(1)) {
                     ("dx.op.unary.f32", Some(15 | 16), Some(&x)) => {
                         if self.bounded(x, DEPTH).is_some_and(|b| b <= 0.0) { 0 } else { NAN }
@@ -153,6 +164,44 @@ impl Module {
                 }
             }
             _ => 0,
+        }
+    }
+
+    /// How small `v` can be where all it is made of is finite.
+    fn least(&self, v: V, depth: u32) -> Least {
+        use Least::{Any, Positive, Zero};
+        if let Some(k) = self.float_k(v) {
+            return if k > 0.0 { Positive } else if k == 0.0 { Zero } else { Any };
+        }
+        let (Some(op), Some(depth)) = (self.op_of(v), depth.checked_sub(1)) else { return Any };
+        let of = |v: V| self.least(v, depth);
+        // (Of two small numbers it can be zero.)
+        let product = |a: V, b: V| if a == b || (of(a) >= Zero && of(b) >= Zero) { Zero } else { Any };
+        let sum = |a: Least, b: Least| if a.min(b) == Any { Any } else { a.max(b) };
+        match op {
+            Op::Cast(Cast::UiToFp, _) => Zero,
+            Op::Bin(Bin::Mul | Bin::ExactMul, a, b) if matches!(self.type_def(*a), TypeDef::Float) => product(*a, *b),
+            Op::Bin(Bin::Add | Bin::ExactAdd, a, b) if matches!(self.type_def(*a), TypeDef::Float) => sum(of(*a), of(*b)),
+            Op::Bin(Bin::SDiv, a, b) if matches!(self.type_def(*a), TypeDef::Float) => of(*a).min(of(*b)).min(Zero),
+            Op::Select(_, a, b) => of(*a).min(of(*b)),
+            Op::Phi(arms) if arms.len() <= 4 => arms.iter().map(|arm| of(arm.0)).min().unwrap_or(Any),
+            Op::Call(f, args) => {
+                let code = args.first().and_then(|&code| self.int_value(code));
+                match (self.funcs[*f as usize].name.as_str(), code, args.get(1..).unwrap_or_default()) {
+                    // Absolute value, saturated, a power, a fraction, a reciprocal root.
+                    ("dx.op.unary.f32", Some(6 | 7 | 21 | 22 | 25), _) => Zero,
+                    ("dx.op.unary.f32", Some(24), &[x]) => of(x),
+                    ("dx.op.binary.f32", Some(35), &[a, b]) => of(a).max(of(b)),
+                    ("dx.op.binary.f32", Some(36), &[a, b]) => of(a).min(of(b)),
+                    ("dx.op.tertiary.f32", Some(46), &[a, b, c]) => sum(product(a, b), of(c)),
+                    ("dx.op.dot2.f32" | "dx.op.dot3.f32" | "dx.op.dot4.f32", _, all) => {
+                        let (a, b) = all.split_at(all.len() / 2);
+                        if a == b { Zero } else { Any }
+                    }
+                    _ => Any,
+                }
+            }
+            _ => Any,
         }
     }
 
@@ -490,6 +539,51 @@ mod tests {
             }),
             1
         );
+    }
+
+    /// `v / |v|`, as the title writes it.
+    fn normalised(p: &mut Program, v: [V; 3]) -> [V; 3] {
+        let at = p.s.entry;
+        let squares = v.map(|x| p.legacy(x, x));
+        let xy = p.s.m.bin(at, Bin::Add, squares[0], squares[1]);
+        let dot = p.s.m.bin(at, Bin::Add, xy, squares[2]);
+        let r = p.unary(25, dot);
+        v.map(|x| p.legacy(x, r))
+    }
+
+    #[test]
+    fn a_direction_is_made_as_long_as_one_without_a_test() {
+        // Nor does what is made of it need one.
+        let mut p = Program::new();
+        let v = [p.read(), p.read(), p.read()];
+        let n = normalised(&mut p, v);
+        let other = p.read();
+        let r = p.legacy(n[0], other);
+        [n[1], n[2], r].into_iter().for_each(|v| p.write(v));
+        assert_eq!(p.tests(), 0);
+        // Of numbers that can be infinite it keeps them: one for each, and the one of the root that they share.
+        let mut p = Program::new();
+        let v = [p.read(), p.read(), p.read()].map(|x| p.one_over(x));
+        normalised(&mut p, v).into_iter().for_each(|v| p.write(v));
+        assert_eq!(p.tests(), 4);
+    }
+
+    #[test]
+    fn what_a_square_a_magnitude_and_a_constant_leave_out_is_not_looked_for() {
+        // 1 / (x * x + k), log2(max(x, k)), sqrt(|x|).
+        let k = |p: &mut Program| p.s.m.f32(1e-4f32.to_bits());
+        assert_eq!(
+            left(|p| {
+                let (a, x, k) = (p.read(), p.read(), k(p));
+                let square = p.legacy(x, x);
+                let below = p.s.m.bin(p.s.entry, Bin::Add, square, k);
+                (a, p.one_over(below))
+            }),
+            0
+        );
+        assert_eq!(left(|p| { let (a, x, k) = (p.read(), p.read(), k(p)); let x = p.binary(35, x, k); (a, p.unary(23, x)) }), 0);
+        assert_eq!(left(|p| { let (a, x) = (p.read(), p.read()); let x = p.unary(6, x); (a, p.unary(24, x)) }), 0);
+        assert_eq!(left(|p| { let (a, x) = (p.read(), p.read()); (a, p.unary(24, x)) }), 1);
     }
 
     #[test]
