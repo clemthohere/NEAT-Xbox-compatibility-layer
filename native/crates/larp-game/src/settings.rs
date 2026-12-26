@@ -127,7 +127,9 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction | Target::BeerRr | Target::RrRaw | Target::RrRtBlend | Target::RtUltra => Some("off"),
+            Target::RayReconstruction => Some("on with DLSS"),
+            Target::RrRaw => Some("on"),
+            Target::BeerRr | Target::RrRtBlend | Target::RtUltra => Some("off"),
             Target::ReflectionRays => Some("full"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
@@ -830,7 +832,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "rr_raw",
         page: Page::Picture,
         label: "Raw reflections",
-        about: "Raw (unblended) ray-traced reflections under Ray Reconstruction, as Beer RR uses them. Needs Ray Reconstruction.",
+        about: "Reflections traced at the size that is drawn and given to Ray Reconstruction as they are. Sharpest; off traces a quarter of the rays. Needs Ray Reconstruction.",
         target: Target::RrRaw,
         choices: SWITCH,
         when: When::Now,
@@ -1429,7 +1431,7 @@ mod tests {
             assert_eq!(def.label, label, "{key}");
             assert_eq!(def.env, Some(env), "{key}");
             assert_eq!(def.choices, SWITCH, "{key}");
-            assert_eq!(def.target.layer_default(), Some("off"), "{key}");
+            assert_eq!(def.target.layer_default(), Some(if key == "rr_raw" { "on" } else { "off" }), "{key}");
             assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
             assert_eq!(def.when, When::Now, "{key}");
             assert!(lines(def.about, 74) <= 3, "{key}: {}", def.about);
