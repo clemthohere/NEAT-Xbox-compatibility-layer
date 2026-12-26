@@ -2,7 +2,7 @@
 //!
 //! The engine's target and depth views are descriptors of its own heaps; a recorder has two small heaps of ours and makes a view the first
 //! time it binds one. A command list takes a target's descriptor in when it is bound, so a slot is free for another as soon as the
-//! heap is full: nothing reads it later.
+//! heap is full and the lists are told of all that was bound so far ([`tape`]): nothing reads it later.
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::fast::Map;
 use super::layouts::{Bound, Layout, Range};
 use super::resources::{Name, What};
+use super::tape::{self, List};
 use super::textures::{Tex, Textures, as_desc};
 use crate::d3d::err;
 use crate::title::get;
@@ -130,10 +131,12 @@ impl Targets {
         })
     }
 
-    /// Makes sure that the targets of one draw find slots without going round: what was bound before may be written over.
-    pub(crate) fn room(&mut self) {
+    /// Makes sure that the targets of one draw in `list` find slots without going round: what was bound before may be written over.
+    pub(crate) fn room(&mut self, list: &List) {
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
             if heap.next + 8 > heap.count {
+                list.settle();
+                tape::caught_up();
                 heap.next = 0;
                 known.clear();
             }
@@ -178,5 +181,11 @@ impl Targets {
             known.insert(handle, Target { shows, of: tex.id, at, bound });
         }
         Ok((tex, &known[&handle]))
+    }
+}
+
+impl Drop for Targets {
+    fn drop(&mut self) {
+        tape::caught_up();
     }
 }

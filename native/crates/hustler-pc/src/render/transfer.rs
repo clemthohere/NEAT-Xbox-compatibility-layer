@@ -252,7 +252,7 @@ impl Recorder {
             };
             for view in targets {
                 match self.targets.get(&r.textures, view, false) {
-                    Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None),
+                    Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view))),
                     Err(why) => r.why(&format!("a clear: {why}")),
                 }
             }
@@ -269,7 +269,7 @@ impl Recorder {
                         }
                         if what.0 != 0 {
                             let at = value(of_depth);
-                            list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4), None::<&[RECT]>);
+                            list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4));
                         }
                     }
                     Err(why) => r.why(&format!("a clear: {why}")),
@@ -353,7 +353,7 @@ impl Recorder {
 
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
     /// (`shown`: whether it is.)
-    fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
+    fn rows_to(&self, list: &List, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
         let (r, Rows { address, bytes, footprint }) = (self.shared(), rows);
         match shown {
             Ok(true) => {}
@@ -367,7 +367,7 @@ impl Recorder {
         let to = Spot { resource: buffer.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
         let from = Spot { resource: t.resource.clone(), rows: None, part };
         // SAFETY: a texture at home, rows inside a live buffer over the title's memory.
-        unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), None) };
+        unsafe { list.CopyTextureRegion(&to.api(), [0; 3], &from.api(), None) };
         r.textures.counts.rows.fetch_add(1, Relaxed);
         r.textures.counts.row_bytes.fetch_add(bytes, Relaxed);
         Ok(())
@@ -401,7 +401,7 @@ impl Recorder {
     }
 
     /// One of those, in a list that has it at home.
-    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Tex) {
+    pub(super) fn put_in_place(&self, list: &List, t: &Tex) {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
         if let Err(why) = self.rows_to(list, t, 0, p.rows, p.show(&self.r.space)) {
@@ -557,7 +557,7 @@ impl Recorder {
             self.fits(&to_side, part[2][0], &from_spot)?;
             let to_spot = self.spot(&to_side, part.map(|p| p[0]))?;
             let list = self.visit(&[(&to_side, part)]);
-            list.CopyTextureRegion(&to_spot.api(), left, top, front, &from_spot.api(), None);
+            list.CopyTextureRegion(&to_spot.api(), [left, top, front], &from_spot.api(), None);
             self.wrote(&to_side);
             self.leave(&[(&to_side, part)]);
             Ok(())
@@ -626,7 +626,7 @@ impl Recorder {
             };
             let list = self.visit(&sides);
             for (a, b) in &spots {
-                list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
+                list.CopyTextureRegion(&a.api(), [x, y, 0], &b.api(), cut);
             }
             self.wrote(&to_side);
             self.leave(&sides);
@@ -736,7 +736,7 @@ impl Recorder {
     }
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
-    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> ID3D12GraphicsCommandList7 {
+    fn visit<'a>(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> List<'a> {
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
@@ -896,7 +896,7 @@ impl Recorder {
     }
 
     /// Ends the queries that are open: the list is about to.
-    pub(super) fn end_queries(&mut self, list: &ID3D12GraphicsCommandList7) {
+    pub(super) fn end_queries(&mut self, list: &List) {
         for a in self.asking.drain(..) {
             self.r.why("a list that ended with a query open");
             // SAFETY: begun in this list.

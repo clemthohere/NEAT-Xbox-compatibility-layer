@@ -184,6 +184,8 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
+        // (With `LARP_PC_RENDER_TAPE=2` every list of these tests goes over a tape.)
+        tape::start().expect("the players");
         let gpu = Arc::new(Gpu::get()?);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)

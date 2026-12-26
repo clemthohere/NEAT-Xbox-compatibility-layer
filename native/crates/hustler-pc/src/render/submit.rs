@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::Interface;
 
-use super::apart::Later;
+use super::tape::Later;
 use super::{clock, copies};
 use super::files::word;
 use super::labels;
