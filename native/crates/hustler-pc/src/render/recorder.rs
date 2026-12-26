@@ -889,26 +889,17 @@ impl Recorder {
     /// into it.
     pub(crate) unsafe fn begin(&mut self) -> bool {
         let r = self.shared();
-        let list = self.block + block::LIST;
-        let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
-        // SAFETY: the caller's; the engine's own functions for a block of a context of its.
-        unsafe {
-            let token = get::<usize>(list);
-            if self.open.is_some() {
-                if token == self.token {
-                    return true;
-                }
-                // (The engine closed its list without telling us: a way out we do not know.)
-                r.why("a list of the engine's went before ours was ended");
-                self.end();
+        if self.open.is_some() {
+            // SAFETY: the caller's.
+            if unsafe { get::<usize>(self.block + block::LIST) } == self.token {
+                return true;
             }
-            if get::<usize>(list) == 0 {
-                take(self.block);
-            }
-            self.token = get::<usize>(list);
+            // (The engine closed its list without telling us: a way out we do not know.)
+            r.why("a list of the engine's went before ours was ended");
+            self.end();
         }
-        if self.token == 0 {
-            r.why("no list of the engine's to run ours in front of");
+        // SAFETY: the caller's.
+        if !unsafe { self.finds_its_list() } {
             return false;
         }
         match r.lists.open(self.compute_queue) {
@@ -956,6 +947,27 @@ impl Recorder {
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter(!self.compute_queue && lean());
         true
+    }
+
+    /// The engine's list that what comes runs in front of; the engine begins one if it has none. `false`: there is none to be had.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn finds_its_list(&mut self) -> bool {
+        let r = self.shared();
+        let list = self.block + block::LIST;
+        let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
+        // SAFETY: the caller's; the engine's own functions for a block of a context of its.
+        unsafe {
+            if get::<usize>(list) == 0 {
+                take(self.block);
+            }
+            self.token = get::<usize>(list);
+        }
+        if self.token == 0 {
+            r.why("no list of the engine's to run ours in front of");
+        }
+        self.token != 0
     }
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for. Every texture is at home behind it.
@@ -1097,8 +1109,36 @@ impl Recorder {
     /// See [`Self::begin`].
     pub(super) unsafe fn alone(&mut self, reads: &[u32], writes: &[u32], copied: Vec<Arc<overlap::Twin>>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
+        let mut touch = Box::<Touch>::default();
+        reads.iter().for_each(|&t| touch.reads(t, By::View(overlap::RAYS)));
+        touch.writes.extend(writes);
+        touch.copied = copied;
+        // SAFETY: the caller's.
+        unsafe { self.by_itself(true, touch, f, |lists, open, token| lists.send_alone(open, token)) }
+    }
+
+    /// The card writes what its clock says to `to` in the title's memory, in a list that does nothing else. While the end of a frame runs beside the next
+    /// one that list may run in front of it ([`overlap::End::leaves_alone`]). In a list of the end the engine's thread for the frames would wait for the
+    /// whole end ([`overlap::End::is_apart`]), and the title asks the clock at the end of every frame. `false`: there is no list to be had.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn time_by_itself(&mut self, to: u64, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        self.end();
+        let mut touch = Box::new(Touch { asks: true, ..Default::default() });
+        touch.bytes(self.r.space.va(to), 8, true);
+        // SAFETY: the caller's.
+        unsafe { self.finds_its_list() && self.by_itself(false, touch, f, |lists, open, token| lists.send(open, token)) }
+    }
+
+    /// `f` records into a list of our own that touches what `touch` says, and `send` gives it away. No other list is open. `false`: there is none to be
+    /// had, and nothing was recorded.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn by_itself(&mut self, compute: bool, touch: Box<Touch>, f: impl FnOnce(&ID3D12GraphicsCommandList7), send: impl FnOnce(&dyn Lists, Open, usize)) -> bool {
         let r = self.shared();
-        let mut open = match r.lists.open(true) {
+        let mut open = match r.lists.open(compute) {
             Ok(open) => open,
             Err(why) => {
                 r.why(&why);
@@ -1106,10 +1146,6 @@ impl Recorder {
             }
         };
         open.name = listing::number();
-        let mut touch = Box::<Touch>::default();
-        reads.iter().for_each(|&t| touch.reads(t, By::View(overlap::RAYS)));
-        touch.writes.extend(writes);
-        touch.copied = copied;
         open.touch = Some(touch);
         let api = open.list.clone();
         let list = List::from(&api);
@@ -1127,7 +1163,7 @@ impl Recorder {
             return true;
         }
         crash::sent(&mut open);
-        r.lists.send_alone(open, self.token);
+        send(&*r.lists, open, self.token);
         true
     }
 
@@ -1681,13 +1717,13 @@ impl Recorder {
         self.open.as_ref().and_then(|o| o.touch.as_deref()).is_some_and(|t| t.is_all(asks))
     }
 
-    /// While the end of a frame runs beside the next one copies and the card's clock (`asks`) do not come into one list, and one of copies goes on from
-    /// no other: [`overlap::Touch::is_all`].
+    /// [`Self::begin`] for copies. While the end of a frame runs beside the next one they do not come into a list with the card's answers, nor into one that
+    /// goes on from another: [`overlap::Touch::is_all`].
     ///
     /// # Safety
     /// See [`Self::begin`].
-    pub(super) unsafe fn begin_apart(&mut self, asks: bool) -> bool {
-        if overlap::live() && (self.is_all(!asks) || !asks && self.open.is_none() && self.tracker.carried()) {
+    pub(super) unsafe fn begin_apart(&mut self) -> bool {
+        if overlap::live() && (self.is_all(true) || self.open.is_none() && self.tracker.carried()) {
             self.end();
         }
         // SAFETY: the caller's.
