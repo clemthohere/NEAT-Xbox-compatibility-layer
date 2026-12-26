@@ -183,6 +183,8 @@ six frames after the last one went (frames that count, see below). It is card me
 * A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`). From 256 KiB on a thread of ours (`pc-copies`) copies
   what was unlocked while the engine's goes on, and whoever hands lists to the card, or gives such memory back, first sees to it that it is done (`copies.rs`).
   An unlock all but never says which part was written: 36 MiB a frame in the city. `LARP_PC_RENDER_COPIES=0` copies on the engine's threads.
+* Most of that were the buffers of the rays' scene, each as large as a scene may get, with a few hundred entries in it. Where the engine unlocks one of these it has
+  just counted what it wrote, so the call goes over a function of ours that looks at the count (`written.rs`). `LARP_PC_RENDER_WRITTEN=0` copies them whole.
 * Memory both read and write at any time is shown to the card where it lies (a placed cross-adapter buffer over it). That takes whole granules of
   64 KiB that Windows gave in one piece. The title commits its heap for both processors page by page, so for this mode it is laid out larger and
   committed in granules, and those the card sees are not given back (`system/memory.rs`).
@@ -750,6 +752,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_MICROMAPS=0` | the card is not told where leaves and fences have holes: rays ask the program at each |
 | `LARP_MIRROR_LEAVES=0` | a reflected ray goes through as few holes in leaves as on a console, takes the next leaf whole, and reads the pictures as coarse |
 | `LARP_PC_RENDER_COPIES=0` | whoever unlocks a big buffer copies it to the card |
+| `LARP_PC_RENDER_WRITTEN=0` | the buffers of the rays' scene are copied whole, not only what the engine wrote of them (`written.rs`) |
 | `LARP_PC_RAY_SCENE_AHEAD=0`, `=turns` | the engine's step that goes through what rays can hit waits for each thing's memory (`engine/ray_scene.rs`); in every second frame only, and the log tells both apart |
 | `LARP_PC_JOB_WORKERS=8x8` | how many workers the engine's two pools have, 8 and 5 of its own (`engine/jobs.rs`) |
 | `LARP_PC_TURNS=[<seconds>[+<after>]:]<way>/<way>` | ways to spread the engine's threads over the processor, by turns: `usual`, `workers=8x8`, `chips=one`, `two`, `swapped`, `barriers=draws`, `dispatches`, `every` (each of these waits on the card for all before it); the log tells what the frames of each took (`engine/turns.rs`) |
