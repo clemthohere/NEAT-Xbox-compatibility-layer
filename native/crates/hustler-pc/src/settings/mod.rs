@@ -1263,6 +1263,7 @@ mod tests {
         assert_eq!(opt(&mut only_vignette, "vignette").value(), Some(0.0));
     }
 
+    #[test]
     fn graphics_preset_bundles_name_only_known_choices() {
         for name in ["ps5-pro", "series-x", "series-s"] {
             let sets = preset_sets(name).unwrap();

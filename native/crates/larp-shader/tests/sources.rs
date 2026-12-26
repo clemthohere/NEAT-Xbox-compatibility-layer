@@ -97,9 +97,10 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         "add to `larp_shader::sources`: {}",
         missing.join(", ")
     );
+    // (And the text of the function the HDR join replays, which is no Rust source.)
     assert_eq!(
         sources.len(),
-        code,
+        code + 1,
         "`larp_shader::sources` holds an entry twice"
     );
 }

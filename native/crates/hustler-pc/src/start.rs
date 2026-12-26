@@ -112,7 +112,7 @@ fn game(at: &Folders) -> Result<Game, String> {
     // The add-ons the player has, as they name them.
     let owned = variable("LARP_OWNED").or_else(|| variable("LARP_XSTORE_LOCAL_DURABLE_IDS")).unwrap_or_default();
     // Textures are kept as they are once unpacked, up to so many bytes.
-    let gigabytes = variable("LARP_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(20);
+    let gigabytes = variable("LARP_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(8);
     Ok(Game {
         id: title::ID,
         folder: at.game.clone(),

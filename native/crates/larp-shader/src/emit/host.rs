@@ -206,6 +206,9 @@ impl Host {
         views.dedup();
         let mut table_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         for (slot, kind) in views {
+            // Match `larp-gpu/src/pipeline/host.rs` and `root_dwords_of`:
+            // `SLOT_TABLES` (`t252`) and title root UAVs (`u<64>`) are 1-DWORD
+            // one-view descriptor tables, not 2-DWORD root descriptors.
             let tabled = (kind == 1 && slot == super::SLOT_TABLES) || (kind == 2 && slot < 64);
             if tabled {
                 table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {

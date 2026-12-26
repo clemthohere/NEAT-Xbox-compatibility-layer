@@ -84,6 +84,7 @@ pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 pub(crate) mod reflex;
+mod raw_shadows;
 mod rectangles;
 pub(crate) mod records;
 pub(crate) mod resources;

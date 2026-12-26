@@ -37,6 +37,7 @@ use super::listing;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
+use super::raw_shadows::Does;
 use super::rays::Rays;
 use super::records::Says;
 use super::resources::{self, Name, What};
@@ -614,6 +615,10 @@ pub(crate) struct Recorder {
     /// A word of ours for the program that is about to run, in the place of the engine's
     /// ([`super::rrhit::word`]).
     word: Option<(u32, u32)>,
+    /// More of them, for the shadows of the sun, whose programs want nothing of the engine's in their place ([`super::raw_shadows::word`]).
+    sun: [(u32, u32); 2],
+    /// How the shadows go that the list in progress makes.
+    chains: super::raw_shadows::Chains,
     program: Option<(usize, Arc<Program>)>,
     /// Runs of views put together in this list, with their raw views' shifts: by run and the tables' stamps.
     runs: Map<(usize, [u64; 4]), (u32, u32)>,
@@ -719,6 +724,8 @@ impl Recorder {
             bound: Vec::new(),
             object: 0,
             word: None,
+            sun: [super::raw_shadows::NO_WORD; 2],
+            chains: Default::default(),
             program: None,
             runs: Map::default(),
             copies: Map::default(),
@@ -839,6 +846,7 @@ impl Recorder {
         self.worked = false;
         self.calls = 0;
         self.sets = Default::default();
+        self.chains = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
         self.state = 0;
@@ -1123,7 +1131,16 @@ impl Recorder {
             let program: usize = ctx!(self, at::PROGRAM);
             // (A program whose pipeline the engine has not made yet has another number there.)
             let object = if program == 0 || get::<u64>(program + 0x50) & 0x300_0000_0000_0000 == 0x200_0000_0000_0000 { 0 } else { get::<usize>(program + 0x120) };
-            let made = self.program_of(object).and_then(|p| r.programs.ready(p, false));
+            let program = self.program_of(object);
+            let hash = program.and_then(Program::compute).unwrap_or(0);
+            let shadow = super::raw_shadows::of(hash);
+            let does = shadow.map_or(Does::AsBefore, |of| self.chains.next(hash, of, &r.programs.raw, &r.programs.pipelines));
+            if let Does::Nothing = does {
+                self.write_down(pipe, "left out (Ray Reconstruction smooths)", None, None, None);
+                return;
+            }
+            let raw = matches!(does, Does::Raw(_));
+            let made = if let Does::Raw(made) = does { Some(made) } else { program.and_then(|p| r.programs.ready(p, false)) };
             let Some(made) = made else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
@@ -1134,10 +1151,15 @@ impl Recorder {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
             }
-            let hash = self.program.as_ref().and_then(|(_, p)| p.compute()).unwrap_or(0);
             self.word = super::rrhit::word(hash);
+            if let Some(of) = shadow {
+                self.sun = super::raw_shadows::word(hash, of, raw, super::frames::now());
+            }
             let there = self.arguments(&list, pipe, made, 0);
             self.word = None;
+            if shadow.is_some() {
+                self.sun = [super::raw_shadows::NO_WORD; 2];
+            }
             if !there {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
@@ -2112,6 +2134,11 @@ impl Recorder {
                         0
                     }
                 };
+                if let Some(to) = words.get_mut(i as usize) {
+                    *to = word;
+                }
+            }
+            for (i, word) in self.sun {
                 if let Some(to) = words.get_mut(i as usize) {
                     *to = word;
                 }

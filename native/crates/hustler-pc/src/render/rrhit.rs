@@ -66,8 +66,14 @@ static DRAWN: AtomicU32 = AtomicU32::new(0);
 #[inline]
 pub(crate) fn word(program: u64) -> Option<(u32, u32)> {
     let (_, number, always) = PROGRAMS[PROGRAMS.binary_search_by_key(&program, |p| p.0).ok()?];
-    let raw = TAKES.load(Relaxed) && super::dlss::watching() && (always || OWN_RAYS.load(Relaxed));
+    let raw = raw() && (always || OWN_RAYS.load(Relaxed));
     Some((number, if raw { RAW } else { 0 }))
+}
+
+/// Ray Reconstruction makes the picture: it did the last one, and still is to.
+#[inline]
+pub(crate) fn raw() -> bool {
+    TAKES.load(Relaxed) && super::dlss::watching()
 }
 
 /// The last upscaling was Ray Reconstruction's, or it was Super Resolution's.

@@ -13,6 +13,7 @@ use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
 use super::pipelines::{Made, Pipelines};
+use super::raw_shadows::Raw;
 use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
@@ -56,6 +57,7 @@ type Known = (Arc<[u8]>, Option<Arc<Program>>);
 
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
+    pub(crate) raw: Raw,
     describe: Describe,
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
@@ -104,7 +106,7 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { raw: Raw::of(&pipelines), pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
     /// Writes down from now on what is drawn with.
@@ -244,7 +246,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good, {} whole meanwhile; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good, {} whole meanwhile; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -262,7 +264,8 @@ impl Programs {
             n(&c.waited_us) / 1000,
             s.signatures,
             self.pipelines.kept(),
-            self.drawn.as_ref().map_or(0, Drawn::len)
+            self.drawn.as_ref().map_or(0, Drawn::len),
+            self.raw.line()
         )
     }
 }

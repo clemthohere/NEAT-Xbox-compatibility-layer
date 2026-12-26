@@ -5,14 +5,19 @@ use crate::native::ComputeIo;
 
 const OPAQUE: u64 = 0x425f_4f8e_ab8c_7578; // 71883e40620a567a
 const ALPHA: u64 = 0x4a91_3b36_d8c4_f41d; // 34992f2b65a789a5
+const TR1_OPAQUE_STATS: u64 = 0x7e3c_ed6b_269c_dc97; // 0ffd3b911e35e7d0
+const TR1_OPAQUE: u64 = 0x1b47_fc62_14f0_1eab; // 6547aeeef562cc81
+const TR1_WATER: u64 = 0x9182_a516_b505_e2ab; // cdaa46da629ca631
 const STD: u64 = 0x5760_82ff_a6c8_171c; // 63381c3250b287fa
 const FULL: u64 = 0x0af3_8db4_05c5_9ec3; // ff6fdf23ce0b9048
 const WATER: u64 = 0x50dd_1599_dd20_8467; // 9a33a94e28209a2f
 
 fn length(fnv: u64) -> usize {
     match fnv {
-        OPAQUE => 8512,
+        OPAQUE | TR1_OPAQUE_STATS => 8512,
         ALPHA => 9728,
+        TR1_OPAQUE => 7168,
+        TR1_WATER => 6272,
         STD => 5504,
         FULL => 14336,
         WATER => 78528,
@@ -69,8 +74,11 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
     for (fnv, count, allocation) in [
         (OPAQUE, 10, Some(4608)),
         (ALPHA, 15, Some(4608)),
-        (STD, 10, None),
-        (FULL, 10, None),
+        (TR1_OPAQUE_STATS, 10, Some(4608)),
+        (TR1_OPAQUE, 10, Some(4608)),
+        (TR1_WATER, 12, Some(4608)),
+        (STD, 11, None),
+        (FULL, 11, None),
         (WATER, if super::water_taps_enabled() { 7 } else { 5 }, None),
     ] {
         let len = length(fnv);
@@ -78,14 +86,14 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
         let mut occupied = vec![false; len];
         let mut expected = Feed(blake3::Hasher::new());
         assert_eq!(own_rules(len, fnv).count(), count);
-        // The head and the loop have unused words padded with s_nop. Every
-        // other replacement must fit exactly, without erasing the next instruction.
+        // The head and the UV-bias / water-setup blocks have unused words padded with s_nop.
+        // Every other replacement must fit exactly, without erasing the next instruction.
         for r in code_rules_for(len, fnv) {
             assert!(r.every_host);
             assert_eq!((r.from % 4, r.to % 4), (0, 0));
             let padding = match (fnv, r.from) {
                 (STD | FULL, 0) => 3,
-                (STD | FULL, 0x64) => 10,
+                (STD | FULL, 0x98) => 3,
                 (WATER, 0x88) => 16,
                 (WATER, 0x11e8c) => 1,
                 _ => 0,
@@ -151,6 +159,25 @@ fn the_cache_has_sixteen_entries_a_column() {
                 0x1008, 0x1020, 0x12b8, 0x12d0,
             ][..],
         ),
+        (
+            TR1_OPAQUE_STATS,
+            &[
+                0x230, 0x330, 0x400, 0x5a0, 0x710, 0x770, 0x840, 0x910, 0x9e0, 0xab0,
+            ][..],
+        ),
+        (
+            TR1_OPAQUE,
+            &[
+                0x220, 0x320, 0x3f0, 0x594, 0x700, 0x760, 0x830, 0x900, 0x9d0, 0xaa0,
+            ][..],
+        ),
+        (
+            TR1_WATER,
+            &[
+                0x210, 0x2b4, 0x388, 0x688, 0x838, 0x8a0, 0x978, 0xa50, 0xad0, 0xb38, 0xc10,
+                0xce8,
+            ][..],
+        ),
     ] {
         assert!(
             own_rules(length(fnv), fnv)
@@ -202,13 +229,75 @@ fn the_cache_has_sixteen_entries_a_column() {
             "ds_read_b32 v27, v27 offset:3332",
         ]
     );
+    // 0ffd3b911e35e7d0: CS_TemporalResolve1_Opaque_FrameStatistics.
+    assert_eq!(
+        text(&resolve_words(TR1_OPAQUE_STATS)),
+        [
+            "v_and_b32 v11, 15, v1",
+            "v_lshrrev_b32 v12, 4, v1",
+            "v_lshl_add_u32 v11, v11, 4, v12",
+            "ds_write_b32 v19, v12 offset:3332",
+            "v_cmpx_le_u32 exec, lit(0x00000080), v1",
+            "v_lshl_add_u32 v1, v12, 4, v13",
+            "v_add_lshl_u32 v25, s7, v12, 4",
+            "ds_read_b32 v30, v30 offset:3332",
+            "ds_read_b32 v30, v30 offset:3332",
+            "ds_read_b32 v30, v30 offset:3332",
+            "ds_read_b32 v30, v30 offset:3332",
+            "ds_read_b32 v32, v32 offset:3332",
+        ]
+    );
+    // 6547aeeef562cc81: CS_TemporalResolve1_Opaque.
+    assert_eq!(
+        text(&resolve_words(TR1_OPAQUE)),
+        [
+            "v_and_b32 v11, 15, v8",
+            "v_lshrrev_b32 v12, 4, v8",
+            "v_lshl_add_u32 v11, v11, 4, v12",
+            "ds_write_b32 v19, v12 offset:3332",
+            "v_cmpx_le_u32 exec, lit(0x00000080), v8",
+            "v_lshl_add_u32 v8, v6, 4, v7",
+            "v_add_lshl_u32 v29, s7, v6, 4",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v32, v32 offset:3332",
+        ]
+    );
+    // cdaa46da629ca631: CS_TemporalResolve1_Water (2x unrolled X column loop, 6 position reads).
+    assert_eq!(
+        text(&resolve_words(TR1_WATER)),
+        [
+            "v_and_b32 v12, 15, v9",
+            "v_lshrrev_b32 v13, 4, v9",
+            "v_lshl_add_u32 v12, v12, 4, v13",
+            "ds_write_b32 v19, v13 offset:3332",
+            "v_cmpx_le_u32 exec, lit(0x00000080), v9",
+            "v_lshl_add_u32 v6, v8, 4, v9",
+            "v_add_lshl_u32 v29, s7, v8, 4",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v32, v32 offset:3332",
+            "v_add_lshl_u32 v29, s7, v8, 4",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v33, v33 offset:3332",
+            "ds_read_b32 v32, v32 offset:3332",
+        ]
+    );
 }
 
 /// The positions start behind the colours of entries 0..255 (three dwords each from
 /// byte 260, which the rules leave where they are) and end inside the program's LDS.
 #[test]
 fn the_cache_fits_its_lds() {
-    for fnv in [OPAQUE, ALPHA] {
+    for (fnv, expected_count) in [
+        (OPAQUE, 6),
+        (ALPHA, 6),
+        (TR1_OPAQUE_STATS, 6),
+        (TR1_OPAQUE, 6),
+        (TR1_WATER, 7),
+    ] {
         let offsets: Vec<u32> = text(&resolve_words(fnv))
             .iter()
             .filter(|t| t.starts_with("ds_"))
@@ -217,8 +306,8 @@ fn the_cache_fits_its_lds() {
         let positions = offsets[0];
         assert_eq!(
             offsets.len(),
-            6,
-            "{fnv}: one store and five reads of a position"
+            expected_count,
+            "{fnv}: position store + reads count"
         );
         assert!(
             offsets.iter().all(|&o| o == positions),
@@ -236,25 +325,19 @@ fn the_cache_fits_its_lds() {
     }
 }
 
-/// Whether a rule is one of the stores': it names `s90`.
-fn of_the_stores(words: &[u32]) -> bool {
-    text(words).iter().any(|t| t.contains("s90"))
-}
-
-/// The words of the rules of the stores (`s90`), in table order.
-fn rule_words(fnv: u64) -> Vec<u32> {
-    own_rules(length(fnv), fnv)
-        .filter(|r| of_the_stores(r.words))
-        .flat_map(|r| r.words.iter().copied())
-        .collect()
-}
-
 /// The rules of the tiles: where each starts, and its instructions ([`text_at`]).
 fn tile_rules(fnv: u64) -> Vec<(usize, Vec<String>)> {
     own_rules(length(fnv), fnv)
-        .filter(|r| !of_the_stores(r.words))
+        .filter(|r| matches!(r.from, 0x0 | 0x64 | 0xf0 | 0x29c | 0x2a8 | 0x14dc | 0x376c))
         .map(|r| (r.from, text_at(r.from, r.words)))
         .collect()
+}
+
+/// The rules of a spatial filter's full-res gather4 UV bias and store gating.
+fn filter_rule(fnv: u64, from: usize) -> &'static super::Code {
+    code_rules_for(length(fnv), fnv)
+        .find(|r| r.from == from)
+        .unwrap()
 }
 
 /// `words` in SP3 syntax (both programs are of 64-lane waves).
@@ -304,116 +387,112 @@ fn text_at(at: usize, words: &[u32]) -> Vec<String> {
     out
 }
 
-/// What the rules' coordinate instructions give a texel `(v0, v1)` when `s90` is
-/// `s`: the destination register and its value, in the rules' order. (The only
-/// instructions of the rules besides the one that makes `s90`.)
-fn coordinates(rule: &[String], s: u32, v0: u32, v1: u32) -> Vec<(String, u32)> {
-    let value = |op: &str| match op {
-        "v0" => v0,
-        "v1" => v1,
-        "s90" => s,
-        _ => panic!("operand {op}"),
-    };
-    rule.iter()
-        .filter(|t| !t.starts_with("s_sub_i32"))
-        .map(|t| {
-            let (name, ops) = t.split_once(' ').unwrap();
-            let ops: Vec<&str> = ops.split(", ").collect();
-            let r = match name {
-                // dst = (a << b) | c
-                "v_lshl_or_b32" => (value(ops[1]) << value(ops[2])) | value(ops[3]),
-                // dst = b << a
-                "v_lshlrev_b32" => value(ops[2]) << value(ops[1]),
-                _ => panic!("instruction {t}"),
-            };
-            (ops[0].to_owned(), r)
-        })
-        .collect()
-}
-
 #[test]
 fn the_stores_shift_by_s90() {
-    for (fnv, at) in [
-        (STD, [0xcc, 0x13dc, 0x1410, 0x145c, 0x14a4]),
-        (FULL, [0xcc, 0x366c, 0x36a0, 0x36ec, 0x3734]),
+    for (fnv, inv_x, inv_y, gather_at, v15_at, skip_at, store4_at, store4_lbl, v15_src, v8_reg, v23_reg) in [
+        (STD, "s58", "s59", 0x254, 0x13ac, 0x13bc, 0x14a4, "0x1488", "v7", "v8", "v23"),
+        (FULL, "s70", "s71", 0x260, 0x363c, 0x364c, 0x3734, "0x3718", "v10", "v11", "v19"),
     ] {
-        assert!(
-            own_rules(length(fnv), fnv)
-                .filter(|r| of_the_stores(r.words))
-                .map(|r| r.from)
-                .eq(at)
+        assert_eq!(text(filter_rule(fnv, 0xcc).words), ["s_sub_i32 s90, 2, s6"]);
+        assert_eq!(
+            text(filter_rule(fnv, 0x98).words),
+            [
+                format!("s_sub_i32 s97, {inv_x}, lit(0x00800000)"),
+                format!("s_sub_i32 s98, {inv_y}, lit(0x00800000)"),
+                "s_cmp_eq_u32 s6, 2".to_owned(),
+                "s_cselect_b32 s97, s97, 0".to_owned(),
+                "s_cselect_b32 s98, s98, 0".to_owned(),
+            ]
+        );
+        assert_eq!(
+            text(filter_rule(fnv, gather_at).words),
+            [
+                format!("v_fma_f32 v2, {inv_x}, v7, s97"),
+                format!("v_fma_f32 v3, {inv_y}, v8, s98"),
+                "s_mov_b32 s3, 0".to_owned(),
+                "image_gather4_lz v[2:5], v[2:3], s[8:15], s[0:3] dmask:0x2 dim:SQ_RSRC_IMG_2D"
+                    .to_owned(),
+            ]
+        );
+        assert_eq!(
+            text(filter_rule(fnv, v15_at).words),
+            [
+                format!("v_cmp_ne_u32 vcc, 0, {v15_src}"),
+                "v_cndmask_b32 v10, 1.0, -1.0, vcc".to_owned(),
+                format!("v_mul_legacy_f32 v15, {v23_reg}, v10"),
+            ]
+        );
+        assert_eq!(
+            text_at(skip_at, filter_rule(fnv, skip_at).words),
+            [
+                "s_cmp_eq_u32 s90, 0".to_owned(),
+                format!("s_cbranch_scc1 {store4_lbl}"),
+                format!("v_and_b32 {v8_reg}, 4, v2"),
+                "s_mov_b64 s[0:1], exec".to_owned(),
+                "v_cmpx_ne_u32 exec, 0, v2".to_owned(),
+                format!("v_cmpx_eq_u32 exec, 0, {v8_reg}"),
+            ]
+        );
+        assert_eq!(
+            text(filter_rule(fnv, store4_at).words),
+            ["v_lshlrev_b32 v3, s90, v1", "v_lshlrev_b32 v2, s90, v0"]
         );
     }
-    // 63381c3250b287fa: `s90`, then the coordinates of the four stores, each y then
-    // x: the pixels (0, 1), (1, 1), (1, 0) and (0, 0) of the texel.
-    assert_eq!(
-        text(&rule_words(STD)),
-        [
-            "s_sub_i32 s90, 2, s6",
-            "v_lshl_or_b32 v8, v1, s90, s90",
-            "v_lshlrev_b32 v7, s90, v0",
-            "v_lshl_or_b32 v3, v1, s90, s90",
-            "v_lshl_or_b32 v2, v0, s90, s90",
-            "v_lshlrev_b32 v3, s90, v1",
-            "v_lshl_or_b32 v2, v0, s90, s90",
-            "v_lshlrev_b32 v3, s90, v1",
-            "v_lshlrev_b32 v2, s90, v0",
-        ]
-    );
-    // ff6fdf23ce0b9048: the same, with its first store's registers.
-    assert_eq!(
-        text(&rule_words(FULL)),
-        [
-            "s_sub_i32 s90, 2, s6",
-            "v_lshl_or_b32 v12, v1, s90, s90",
-            "v_lshlrev_b32 v11, s90, v0",
-            "v_lshl_or_b32 v3, v1, s90, s90",
-            "v_lshl_or_b32 v2, v0, s90, s90",
-            "v_lshlrev_b32 v3, s90, v1",
-            "v_lshl_or_b32 v2, v0, s90, s90",
-            "v_lshlrev_b32 v3, s90, v1",
-            "v_lshlrev_b32 v2, s90, v0",
-        ]
-    );
 }
 
-/// With `s90` = 1 (half resolution: `s6` is 1) the four stores are at the texel's four
-/// pixels, as in the title's code; with `s90` = 0 (full: `s6` is 2) all four are at the
-/// texel.
+/// With `s90` = 1 (half resolution: `s6` is 1) `s97`/`s98` are 0, the branch falls through to
+/// all four stores at `(2*x + i, 2*y + j)`. With `s90` = 0 (full resolution: `s6` is 2),
+/// `s97`/`s98` bias the gather4 UV by `+0.5 / size` (placing `w` = `v5` cleanly on `(x, y)`),
+/// the branch skips the three neighbour stores, and Store 4 writes strictly to `(x, y)`.
 #[test]
 fn a_texel_is_stored_at_its_pixels() {
-    for fnv in [STD, FULL] {
-        let rule = text(&rule_words(fnv));
-        for (x, y) in [(0, 0), (1, 0), (257, 129), (1327, 551), (2655, 1103)] {
-            let pairs = |s| -> Vec<(u32, u32)> {
-                let c = coordinates(&rule, s, x, y);
-                assert_eq!(c.len(), 8, "{fnv}: four stores' coordinates");
-                // A store's y, then its x: (x, y).
-                c.chunks(2)
-                    .map(|p| {
-                        assert!(
-                            ["v8", "v12", "v3"].contains(&p[0].0.as_str()),
-                            "{fnv}: y in {p:?}"
-                        );
-                        assert!(
-                            ["v7", "v11", "v2"].contains(&p[1].0.as_str()),
-                            "{fnv}: x in {p:?}"
-                        );
-                        (p[1].1, p[0].1)
-                    })
-                    .collect()
-            };
-            assert_eq!(
-                pairs(1),
-                [
-                    (2 * x, 2 * y + 1),
-                    (2 * x + 1, 2 * y + 1),
-                    (2 * x + 1, 2 * y),
-                    (2 * x, 2 * y)
-                ],
-                "{fnv}: half resolution"
-            );
-            assert_eq!(pairs(0), [(x, y); 4], "{fnv}: full resolution");
+    for (fnv, inv_x, inv_y, skip_at, store4_at) in [
+        (STD, "s58", "s59", 0x13bc, 0x14a4),
+        (FULL, "s70", "s71", 0x364c, 0x3734),
+    ] {
+        let bias = text(filter_rule(fnv, 0x98).words);
+        let mk_s90 = text(filter_rule(fnv, 0xcc).words);
+        let skip = text_at(skip_at, filter_rule(fnv, skip_at).words);
+        let store4 = text(filter_rule(fnv, store4_at).words);
+        for (w, h) in [(1920u32, 1080u32), (2656, 1104), (3840, 2160)] {
+            for s6 in [1u32, 2] {
+                let mut lane = Lane::default();
+                let inv_w = 1.0f32 / (w as f32 / (3 - s6) as f32);
+                let inv_h = 1.0f32 / (h as f32 / (3 - s6) as f32);
+                lane.r.insert("s6".to_owned(), s6);
+                lane.r.insert(inv_x.to_owned(), inv_w.to_bits());
+                lane.r.insert(inv_y.to_owned(), inv_h.to_bits());
+                for inst in bias.iter().chain(&mk_s90) {
+                    lane.run(inst);
+                }
+                let s90 = lane.get("s90");
+                assert_eq!(s90, 2 - s6);
+                let bx = f32::from_bits(lane.get("s97"));
+                let by = f32::from_bits(lane.get("s98"));
+                if s6 == 1 {
+                    assert_eq!((bx, by), (0.0, 0.0));
+                } else {
+                    assert_eq!((bx, by), (0.5 * inv_w, 0.5 * inv_h));
+                    // Verify gather4 texel coord lands at x + 0.5 for corner and edge pixels.
+                    for x in [0u32, 1, w / 2, w - 1] {
+                        let u = inv_w.mul_add(x as f32 + 0.5, bx);
+                        let t = (u as f64) * (w as f64) - 0.5;
+                        assert_eq!(t.floor() as u32, x, "w={w} x={x} t={t}");
+                    }
+                }
+                lane.run(&skip[0]); // s_cmp_eq_u32 s90, 0
+                assert_eq!(lane.scc, s6 == 2, "full-res must skip neighbour stores 1..3");
+                for (x, y) in [(0u32, 0u32), (1, 0), (257, 129), (1327, 551), (w - 1, h - 1)] {
+                    lane.r.insert("v0".to_owned(), x);
+                    lane.r.insert("v1".to_owned(), y);
+                    for inst in &store4 {
+                        lane.run(inst);
+                    }
+                    let got = (lane.get("v2"), lane.get("v3"));
+                    let want = if s6 == 1 { (2 * x, 2 * y) } else { (x, y) };
+                    assert_eq!(got, want, "{fnv}: s6={s6} ({x}, {y})");
+                }
+            }
         }
     }
 }
@@ -445,7 +524,7 @@ fn a_group_is_a_tile_and_four_passes() {
             [
                 "s_mul_i32 s93, s6, s6",
                 "s_mov_b32 s9, s92",
-                "s_branch 0xc0",
+                "s_branch 0x98",
                 "s_add_i32 s91, s91, 1",
                 "s_cmp_lt_u32 s91, s93",
                 "s_cbranch_scc0 0x94",
@@ -487,6 +566,9 @@ struct Lane {
 
 impl Lane {
     fn get(&self, op: &str) -> u32 {
+        if let Some(hex) = op.strip_prefix("lit(0x").and_then(|s| s.strip_suffix(')')) {
+            return u32::from_str_radix(hex, 16).unwrap();
+        }
         match op.parse::<i64>() {
             Ok(n) => n as u32,
             Err(_) => *self
@@ -516,6 +598,7 @@ impl Lane {
             "s_lshr_b32" => a.unwrap() >> b.unwrap(),
             "s_lshl_b32" => a.unwrap() << b.unwrap(),
             "s_and_b32" | "v_and_b32" => a.unwrap() & b.unwrap(),
+            "s_cselect_b32" => if self.scc { a.unwrap() } else { b.unwrap() },
             // dst = b << a, dst = b >> a
             "v_lshlrev_b32" => b.unwrap() << a.unwrap(),
             "v_lshrrev_b32" => b.unwrap() >> a.unwrap(),
@@ -829,7 +912,7 @@ fn a_group_filters_its_tile() {
                     lane.r.insert("s6".to_owned(), s6);
                     lane.run(&tile[0]);
                     lane.run(&tile[1]);
-                    assert_eq!(tile[2], "s_branch 0xc0");
+                    assert_eq!(tile[2], "s_branch 0x98");
                     // 0xc0-0xec, the title's: the list's entry at `s9`, and `v3`.
                     assert_eq!(
                         lane.get("s9"),

@@ -18,44 +18,27 @@
     // Keep paired lanes for their 64-lane ballots without block-wide rendezvous.
     // Preserve the guarded stripped fallback if pairing is ever refused. The six
     // previously changed by #432 deliberately retain their separate policy.
-    // 12-19 (native port): CS_ShadowRenderTiledCascadesAlpha, MiscAlpha, MiscHairAlpha, Misc
-    // and MiscHair taken out of this list. Their plain form (the translator's first, no skips
-    // left out: one console lane to a thread, 256 threads, the two host waves exchanging
-    // through group memory) carries a third of the live values (CascadesAlpha 382 -> 124 at
-    // the peak; 245 registers measured paired on an RTX 5070), passes the formal check and the
-    // deep exam with nothing different and keeps its binding fingerprint (the native pack
-    // carries that form from native-9k). The PPPC/CBPPPC ones reach no write in aimed worlds
-    // and change their fingerprint in that form: they stay paired.
-    // Misc and MiscHair went back to pairs the same day: Misc measured 0.055 -> 0.132 ms a
-    // frame in the city in the plain form (its 64-lane ballots each cost a group barrier).
-    // CascadesAlpha, MiscAlpha and MiscHairAlpha went back to pairs later, with the
-    // Sandwich port below (and plain Cascades joined them).
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
     (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
-    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
     (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
     (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
     (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
-    // From LarpSandwich_Native (MochaMishu/LarpSandwich_Native) at 8f9599c,
-    // `crates/larp-shader/src/emit/by_hash/tiled_shadow_pairs.rs` (their commits
-    // 78d455d v0.1.4, "191ecaed blocky sun shadows (pack v6)", and b6d1064
-    // v0.1.5, "RTX 40 shadow & pack v7 fixes"): the rest of that list. The three
-    // Alpha writers above the PPPC group went back to pairs here (against the
-    // 12-19 note above), and plain Cascades takes pairs for the first time.
-    // In Sandwich the list is gated at runtime (`LARP_TILED_SHADOWS`); here, as
-    // with the entries above, it is an unconditional `LanePairs` rule.
-    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
-    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
-    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
-    (0x191ecaed66eea3b1, Rule::LanePairs), // CS_ShadowRenderTiledCascades
-
-    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
     // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
-    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows. The
-    // stripped form meets at 144 group barriers a pass (128 threads); paired lanes at 1
-    // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
+    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows, the
+    // heaviest translated program at 4K on NVIDIA. The stripped form meets at 144 group
+    // barriers a pass (128 threads); paired lanes at 1 (64 threads, two console lanes each).
+    // The interface is the same. Measured on an RTX 5080 (driver 621.47, 4K, DLSS Quality + RR,
+    // frame generation 2x, v0.6.3 with both translations as replacement files, the same save
+    // and view, three 2-minute runs A / B / A again): the two programs' card time 0.80 / <=0.33
+    // / 0.79 ms a frame, graphics queue 27.41 / 26.61 / 27.06 ms, no dark blocks standing or
+    // in a city drive. The other four #432 routes (the PPPC ones) keep the stripped form:
+    // not measured.
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
 
@@ -79,6 +62,11 @@
     // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace and
+    // CS_GenerateShadowMasks_SampleHairScreenSpace: the same 8 x 8 tile reductions and
+    // first-lane atomic epilogue as CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b).
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -250,6 +238,12 @@
     // bounded by its code, whatever the data: four rounds (s8 from 0 at 0x194, `s_cmp_gt_i32
     // s8, 3` at 0x4c8). The program's only end is at 0x960, after the last exchange.
     (0x2cc4_c197_ee29_e291, Rule::ConsoleBranches),
+    // CS_Tiling_Generate_Alpha, CS_Tiling_Generate_Water, and CS_VolumePortalTiling_Generate:
+    // sibling 64-lane tile generators sharing CS_Tiling_Generate_Opaque's wave-wide LDS/append
+    // control flow.
+    (0xa14c_1da4_be7b_9837, Rule::ConsoleBranches),
+    (0x5e7c_d6d3_557a_6c35, Rule::ConsoleBranches),
+    (0xac11_be2c_8599_804e, Rule::ConsoleBranches),
     // TV_Tiled_LocalLights (8 x 8 x 1: one console wave, one 8 x 8-pixel tile). Wave-wide
     // values: the tile's sums over all 64 lanes (0x580-0x700 and 0x4c80-0x4d14: DPP rows of
     // `v_add_f32`, `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0). The skip at
@@ -275,8 +269,7 @@
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
 
-    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88; paired-lane route
-    // adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), reversible via LARP_PAIRED_SHADOWS=0.
+    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88.
     // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
     // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
     // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
@@ -289,11 +282,44 @@
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 
     // VGLALALA/vodka-rdna #39 (c72843e4).
-    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
-    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
-    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
-    // every skip kept and the two host waves exchanging, the squares were gone (frontier
-    // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
-    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
-    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // All six CS_RayPrePass_* reflection ray pre-passes (Opaque, Opaque_SSR, Alpha, Alpha_SSR,
+    // Water, Water_SSR: car paint, storefront glass, water) share the exact same post-loop
+    // 8x8 Wave64 bitmask reduction (dpp + v_permlanex16_b32 + v_readlane_b32 x2 + s_ff1_i32_b64)
+    // and 3 LDS ops. Run stripped on a host of 32-lane waves, their masks came out in stair-step
+    // square blocks in reflections (e.g. storefront glass on reflection_quality=medium using
+    // CS_RayPrePass_Alpha_SSR). Run as the console runs them, every skip kept and the two host
+    // waves exchanging, the squares are gone (frontier 96e6ddc, larp PR #4059).
+    (0xfd83_93c7_f4e0_e3da, Rule::WaveWide), // CS_RayPrePass_Opaque
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide), // CS_RayPrePass_Opaque_SSR
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide), // CS_RayPrePass_Alpha
+    (0xedb8_e662_37fc_38e6, Rule::WaveWide), // CS_RayPrePass_Alpha_SSR
+    (0x0494_59e0_c78e_0d50, Rule::WaveWide), // CS_RayPrePass_Water
+    (0x1127_6d0c_8bbe_180a, Rule::WaveWide), // CS_RayPrePass_Water_SSR
+
+    // CS_ResolveVolumetrics and CS_MaterialTilesInitial: 64-lane tile-wide reductions and
+    // classification that split across host half-waves without WaveWide.
+    (0x89ed_0b98_1f99_573c, Rule::WaveWide), // CS_ResolveVolumetrics
+    (0xbad0_1f53_f532_48e5, Rule::WaveWide), // CS_MaterialTilesInitial
+
+    // larp-more-better (GPL-3.0-or-later), #67 and #88. Preserve whole-wave
+    // allocation, visibility and rank calculations on 32-lane hosts.
+    // (0x2889_c213_28c6_9e58 and 0xbad0_1f53_f532_48e5 already use Rule::WaveWide above.)
+    (0x0c02_8454_b585_43f0, Rule::LanePairs),
+    (0x2809_db6c_31de_483d, Rule::LanePairs),
+    (0x369c_be90_6ea7_2764, Rule::LanePairs),
+    (0x5567_9a05_4764_9d0b, Rule::LanePairs),
+    (0x5dc3_b259_8662_2949, Rule::LanePairs),
+    (0x89d0_8e56_1897_d4e5, Rule::LanePairs),
+    (0x9d1d_228b_02e5_6a96, Rule::LanePairs),
+    (0xa64f_464c_720e_baed, Rule::LanePairs),
+    (0xa929_1095_52ce_1e84, Rule::LanePairs),
+    // CSVegetationPtFxOBBGpuSpawn
+    (0xe75a_b410_050a_e3e0, Rule::LanePairs),
+    (0xfd46_5200_3220_8bed, Rule::LanePairs),
+    // Submerged volume transmission with one console wave per 8x8 group
+    (0x926c_46ba_b3b8_6bd6, Rule::WaveWideMade),
+    // ptfx_CS_PreRenderSprite
+    (0xc9da_71da_40af_2e28, Rule::WaveWideMade),
+    // CS_Emit_Static_Cylinder
+    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade),
 ]

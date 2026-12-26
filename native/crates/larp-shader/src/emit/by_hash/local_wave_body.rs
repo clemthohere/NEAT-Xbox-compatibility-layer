@@ -27,6 +27,7 @@
     // causing severe NVIDIA ptxas register spilling (~65.9 ms on RTX 3080 Ti in close-up hair
     // scenes). Keeping `[from, to)` wave-local drops the shader to ~1.1 ms (~58x faster) with
     // zero body barriers while preserving exact 64-lane `WaveWide` execution for the epilogue.
+    //
     // Both bounds sit on exact basic-block start offsets: `[from, to)` starts at the block
     // entering the light loop (`0x10b0` after `0x10ac: s_cbranch_scc1`, `0x1080` after `0x107c`,
     // `0x1250` after `0x124c: s_cbranch_scc0`) and ends at the epilogue reconvergence block

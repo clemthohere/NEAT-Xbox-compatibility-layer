@@ -52,17 +52,8 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
         mesh_stride: 0,
     };
     take_needs();
-    let first = lower(&parts);
+    let first = crate::emit::with_promote_cbvs_disabled(|| lower(&parts));
     let needs = take_needs();
-    let uav_promoted = crate::emit::promote_bindings_enabled()
-        && crate::emit::abi::promote_table_uavs();
-    let expected = |nonuniform: bool| -> Vec<(bool, bool)> {
-        if uav_promoted {
-            vec![(false, nonuniform)]
-        } else {
-            vec![(false, nonuniform), (false, false)]
-        }
-    };
     if retry {
         assert!(matches!(
             first,
@@ -75,7 +66,7 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
     } else {
         first.unwrap();
         assert!(needs.is_empty());
-        assert_eq!(HEAP_HANDLES.take(), expected(true));
+        assert_eq!(HEAP_HANDLES.take(), [(false, true), (false, false)]);
     }
 
     // Check the form actually accepted by the emitter, including its retry.
@@ -87,14 +78,14 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
         raw: &[],
     };
     WIDENED.set(0);
-    emit(&c, &native, &p, &st, &io, &res).unwrap();
+    crate::emit::with_promote_cbvs_disabled(|| emit(&c, &native, &p, &st, &io, &res)).unwrap();
     assert_eq!(WIDENED.get(), usize::from(retry));
-    assert_eq!(HEAP_HANDLES.take(), expected(!retry));
+    assert_eq!(HEAP_HANDLES.take(), [(false, !retry), (false, false)]);
 
     // The fallback must never requeue itself, even on an eligible host.
-    with_split_joins(|| lower(&parts)).unwrap();
+    crate::emit::with_promote_cbvs_disabled(|| with_split_joins(|| lower(&parts))).unwrap();
     assert!(take_needs().is_empty());
-    assert_eq!(HEAP_HANDLES.take(), expected(true));
+    assert_eq!(HEAP_HANDLES.take(), [(false, true), (false, false)]);
     TEST_HOST_WAVE32.set(previous);
 }
 

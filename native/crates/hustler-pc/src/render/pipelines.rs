@@ -421,7 +421,7 @@ impl Pipelines {
     }
 
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
-    /// the quad mask (of no account for compute). Keep what it returns: each search writes the whole description down as its key.
+    /// the quad mask; of a compute program its raw version, if it has one ([`super::raw_shadows`]). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, NOW)
     }
@@ -429,6 +429,11 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD)
+    }
+
+    /// Whether compute program `hash` has a raw version.
+    pub(crate) fn has_raw(&self, hash: u64) -> bool {
+        self.shared.pack.raw(hash).is_some()
     }
 
     pub fn stats(&self) -> Stats {
@@ -594,7 +599,7 @@ impl Drop for Made {
 
 impl Shared {
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
-        let quad = quad && of.compute.is_none();
+        let quad = quad && of.compute.is_none_or(|h| self.pack.raw(h).is_some());
         let key = key(of, quad);
         let known = lock(&self.all).get(&key).cloned();
         let made = known.unwrap_or_else(|| {
@@ -858,7 +863,11 @@ impl Programs {
             None if quad => Pixel::MaskAlone,
             None => Pixel::None,
         };
-        Ok(Self { first: shader(stage, hash)?, pixel })
+        let mut first = shader(stage, hash)?;
+        if quad && stage == Stage::Compute {
+            first.code = pack.raw(hash).ok_or("a compute program without a raw version")?;
+        }
+        Ok(Self { first, pixel })
     }
 
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
