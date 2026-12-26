@@ -54,6 +54,15 @@ Uv either(bool first, Uv a, Uv b)
     return u;
 }
 Uv moved(Uv u, float2 scale, float2 shift) { u.at = u.at * scale + shift; u.e *= scale; u.f *= scale; return u; }
+// Which level of a picture shows what a ray sees that is so wide there. By how close the
+// texels lie on this very triangle; where its size is not known by what the title takes for
+// all its rays: 256 texels a metre, and never less than a picture of 16 across. (Taken as
+// coarse as that at once, roads and pavements ran into one colour in mirrors.)
+float levelOf(float density, float foot, float mips)
+{
+    if (density > 0.0) return clamp(log2(max(density * foot, 1.0)), 0.0, max(mips - 1.0, 0.0));
+    return clamp(log2(max(256.0 * foot, 1.0)), 0.0, max(mips - 5.0, 0.0));
+}
 float4 tap(uint handle, Uv u, float4 none)
 {
     uint slot = handle & 0x7ffffffu;
@@ -63,9 +72,8 @@ float4 tap(uint handle, Uv u, float4 none)
     t.GetDimensions(0, size.x, size.y, mips);
     if (size.x < 1.0) return none;
     float2 e = u.e * size, f = u.f * size;
-    float density = sqrt(abs(e.x * f.y - e.y * f.x) / max(gArea, 1e-6));
-    float lod = gShaped ? log2(max(density * gFoot, 1.0)) : mips - 5.0;
-    float4 v = t.SampleLevel(wrapLinear, u.at, clamp(lod, 0.0, max(mips - 1.0, 0.0)));
+    float density = gShaped ? sqrt(abs(e.x * f.y - e.y * f.x) / max(gArea, 1e-6)) : 0.0;
+    float4 v = t.SampleLevel(wrapLinear, u.at, levelOf(density, gFoot, mips));
     return all(isfinite(v)) ? v : none;
 }
 float3 paletteTint(uint handle, uint row, uint3 index)
