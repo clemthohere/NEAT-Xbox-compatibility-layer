@@ -77,6 +77,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/heap_root.rs"),
         include_str!("emit/bitcode/loops.rs"),
+        include_str!("emit/bitcode/non_finite.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
@@ -169,6 +170,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_F16_NATIVE",
     "LARP_F16_RTZ_NATIVE",
     "LARP_FENCE_PATHS",
+    // Multiplies are tested against zero only where a factor can be infinite (`by_hash::finite_memory`).
+    "LARP_FEWER_GUARDS",
     "LARP_FG_COMPACT",
     "LARP_FOG_TILE_BOUNDS",
     "LARP_FORWARD_RAW_LANES",

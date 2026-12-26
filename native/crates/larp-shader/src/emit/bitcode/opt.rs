@@ -7119,7 +7119,7 @@ impl Module {
         Some(Key::BufferRead(region, f, args.to_vec()))
     }
 
-    fn op_of(&self, v: V) -> Option<&Op> {
+    pub(super) fn op_of(&self, v: V) -> Option<&Op> {
         let V::Inst(i) = v else { return None };
         Some(&self.insts[i as usize].op)
     }
@@ -11504,6 +11504,7 @@ impl Module {
             }
         };
 
+        let non_finite = self.finite_memory.then(|| self.non_finite(&reached));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         let mut any_repl = false;
@@ -11529,8 +11530,19 @@ impl Module {
                 // Sound finiteness proof: only `bounded(...)` proves a value cannot be ±Inf/NaN.
                 // `may_be_non_finite` is a heuristic for `strict_fp_insts` that returns false for
                 // texture/buffer/LDS loads and must NOT strip `v_mul_legacy_f32` (`0 * Inf = 0`) guards.
-                let a_fin = self.bounded(a, bdepth).is_some();
-                let b_fin = self.bounded(b_op, bdepth).is_some();
+                // `non_finite` does too, but for what memory holds, where the program's memory is
+                // known to be finite (`by_hash::SOUND_GUARDS`). Without its test a product of zero
+                // and a negative number is -0, so nothing that tells the two zeros apart may read it.
+                let (mut a_fin, mut b_fin) =
+                    (self.bounded(a, bdepth).is_some(), self.bounded(b_op, bdepth).is_some());
+                if let Some(non_finite) = &non_finite
+                    && !(a_fin && b_fin)
+                    && !self.sign_of_zero_shows(i, users_of.get(i as usize))
+                {
+                    let finite = |v: V| matches!(v, V::Inst(v) if non_finite[v as usize] == 0);
+                    a_fin |= finite(a);
+                    b_fin |= finite(b_op);
+                }
 
                 // Case 1: 2-compare `select(or(oeq a, 0.0, oeq b, 0.0), 0.0, fmul(a, b))`
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
@@ -11596,6 +11608,19 @@ impl Module {
             self.rewrite_values(&repl);
         }
         changed || rsqrt_changed
+    }
+
+    /// Whether one of `users` of value `i` gives something else for -0 than for +0: a division by
+    /// it, its reciprocal square root, or a look at its bits.
+    fn sign_of_zero_shows(&self, i: u32, users: Option<&Vec<u32>>) -> bool {
+        let v = V::Inst(i);
+        let looks = |user: u32| match &self.insts[user as usize].op {
+            Op::Bin(Bin::SDiv, _, below) => *below == v,
+            Op::Cast(Cast::Bitcast, _) => true,
+            Op::Call(..) => self.unary_arg(V::Inst(user), "dx.op.unary.f32", 25).is_some(),
+            _ => false,
+        };
+        users.is_none_or(|users| users.iter().any(|&user| looks(user)))
     }
 
     /// Next-gen exact & bounded algebraic strength reductions (`LARP_NEXTGEN_CODEGEN`):

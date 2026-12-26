@@ -1085,6 +1085,85 @@ const WHOLE_PLACES: &[u64] = &[
     0xfd83_93c7_f4e0_e3da,
 ];
 
+/// Programs that read light from textures and buffers that can be infinite there: bloom, coronas,
+/// ray traced and bounced light, shadow masks, scene resolves and decals. A factor of zero gives
+/// zero whatever the other is on the console, and NaN here, which their filters spread over the
+/// night sky and dark interiors. The list is larp-more-better's (v0.6.1, GPL-3.0-or-later, the 57
+/// programs it audited), with the two programs of the final picture.
+const SOUND_GUARDS: &[u64] = &[
+    0x0354_6d9c_50d8_2518,
+    0x0a5e_cfee_6b79_e13b,
+    0x0b92_2bb7_5dab_88ed,
+    0x0ea6_fac3_8d09_6770,
+    0x1069_ceb5_74bc_92ca,
+    0x16a2_99aa_a23d_8bfb,
+    0x17e7_3620_4a05_a105,
+    0x24da_8a76_ee9d_2bda,
+    0x27ed_a70a_9b51_b1b7,
+    0x2c35_92e9_bbad_543f,
+    0x2d16_a9b3_0ad8_b6bb,
+    0x2da4_beb3_8650_9b77,
+    0x2dc3_64df_5d32_78b8,
+    0x2f01_0181_4913_d7df,
+    0x2fc5_d11e_ce80_c884,
+    0x3499_2f2b_65a7_89a5,
+    0x349b_3692_41a4_a2c0,
+    0x34fb_51b8_a031_2e82,
+    0x3e55_d5ea_47db_cfb1,
+    0x4031_c6c0_5fa7_ec48,
+    0x441c_0b39_40dd_fa2d,
+    0x488b_12f5_81b3_7bfc,
+    0x5053_352a_c437_0ca1,
+    0x51b2_cf55_e244_b3f5,
+    0x53f2_42cb_8226_00f4,
+    0x559f_b027_c6d5_b1db,
+    0x58ea_f4a1_7110_2e0a,
+    0x5964_b734_c70b_91eb,
+    0x5cf0_0dc3_9042_edaf,
+    0x6318_f669_e4f1_7d65,
+    0x6338_1c32_50b2_87fa,
+    0x6547_aeee_f562_cc81,
+    0x6fad_2980_c277_4c90,
+    0x7188_3e40_620a_567a,
+    0x773e_5dd5_d74e_ba77,
+    0x78f5_4f95_839e_3adf,
+    0x7c64_9c42_2f62_08e4,
+    0x81c5_35cf_85fd_9fd5,
+    0x84ca_b312_955c_0693,
+    0x8cb2_7ccf_2d50_c606,
+    0x93cb_d0fb_e56c_13e3,
+    0x940c_2635_dc13_12f4,
+    0x9a33_a94e_2820_9a2f,
+    0xa1f0_8b8b_7d51_4a39,
+    0xaa23_4683_ca38_0edb,
+    0xac0a_990d_1e41_00f9,
+    0xb8b8_48e6_fed7_f700,
+    0xb927_05a8_d54e_0bdc,
+    0xb968_8048_2a17_f632,
+    0xc256_ba4a_5ae0_7ebe,
+    0xc418_3d3c_bee2_8e8e,
+    0xc89f_7bd3_8af4_f529,
+    0xca51_795a_f843_817e,
+    0xd101_b707_15db_f2ce,
+    0xdce0_85c0_7b94_14b6,
+    0xdf58_31eb_7400_953d,
+    0xe57c_a014_4ecd_8f70,
+    0xefb3_e6d8_8a34_7c60,
+    0xff6f_df23_ce0b_9048,
+];
+
+/// [`rules_for`]'s tag of [`SOUND_GUARDS`].
+const SOUND_GUARDS_TAG: u64 = u64::from_le_bytes(*b"soundgrd");
+
+/// Whether what the current program reads from memory is taken for finite, and with it most of its
+/// multiplies need no test against zero (`bitcode::non_finite`). `LARP_FEWER_GUARDS=0` keeps every
+/// test that only memory's contents could make useless.
+pub(super) fn finite_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("LARP_FEWER_GUARDS"))
+        && !SOUND_GUARDS.contains(&current_hash())
+}
+
 /// [`rules_for`]'s tag of [`whole_places_of`].
 const WHOLE_PLACES_TAG: u64 = u64::from_le_bytes(*b"wholeplc");
 
@@ -1120,6 +1199,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     if whole_places_of(h) {
         f.u64(WHOLE_PLACES_TAG);
+        any = true;
+    }
+    if SOUND_GUARDS.contains(&h) {
+        f.u64(SOUND_GUARDS_TAG);
         any = true;
     }
     // [`TABLE`], by the code's key

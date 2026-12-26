@@ -11,6 +11,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod loops;
 pub mod opt;
 pub(crate) mod heap_root;
+mod non_finite;
 mod pairs;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
@@ -329,6 +330,8 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// What the program reads from memory is finite ([`non_finite`]).
+    finite_memory: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -559,6 +562,12 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// Takes what the program reads from memory for finite: legacy multiplies are tested against
+    /// zero only where the program itself can make an infinity or NaN ([`non_finite`]).
+    pub fn set_finite_memory(&mut self, on: bool) {
+        self.finite_memory = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay
