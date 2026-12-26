@@ -1,0 +1,37 @@
+# Leaves and rays, in the motel's yard with its palms (17:00). The grammar is at the top of test-spot.txt.
+#
+# Run it twice, both times with
+#   LARP_PC_RENDER_LOOK=scene  LARP_PC_RENDER_TIMES=2  LARP_SCENE_END=quit  LARP_WEATHER_FIX=1
+#   run 1: this file, micromaps on (LARP_PC_RENDER_MICROMAPS unset)
+#   run 2: motel-leaves-off.txt, LARP_PC_RENDER_MICROMAPS=0
+#
+# Seconds to measure, from the log's "scene:" lines: the last 25 before each shot. Nothing else counts.
+#   asis against run 2's asis         what micromaps save
+#   ultra against asis                what bvh_quality costs at once
+#   ultra-again against ultra         whether it only reaches models loaded after it was set
+#
+# The - after the place keeps the title's own direction of view. If the palms and the motel's windows are not both in the
+# picture, put the heading (degrees) in its place, in all three `go motel` lines of the two files.
+go motel -5362.524 3485.619 66.743 -
+clock 17:00
+weather sunny
+empty on
+player hide
+freeze on
+ready 60
+wait 35
+shot asis
+set bvh_quality ultra
+wait 45
+shot ultra
+# Away and back, so that the models are loaded anew.
+freeze off
+go away -652.87 -182.82 2.39 -
+wait 10
+go motel -5362.524 3485.619 66.743 -
+clock 17:00
+weather sunny
+freeze on
+ready 60
+wait 35
+shot ultra-again
