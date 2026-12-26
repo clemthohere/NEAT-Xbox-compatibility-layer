@@ -1,17 +1,17 @@
 # The rainy weathers by day, from the drizzle to the hurricane, in the street of the test route, and the rain once more at night. What to look for:
-# - The sky is closed and dark, without a white opening, and nothing has a sharp shadow from the sun.
+# - The sky is closed and dark, without a white opening, but not an even grey: clouds can be told apart. Nothing has a sharp shadow from the sun.
 # - The ground is wet everywhere under the open sky and dry under roofs, with puddles and reflections; the drizzle only darkens it.
-# - The drops can be seen, and get heavier from the drizzle to the hurricane.
+# - The drops can be seen as they fall, best in front of something dark, and get larger from the drizzle to the hurricane. They are no white threads.
+# Time runs in all of these pictures: where it stands still, the engine draws the drops as dots, and the eye does not get used to another light.
+#
 # The least rain comes first, because the ground dries slowly. It takes 50 seconds of rain in all to get wet, the puddles 100. For as long as it
 # rains, the log says every 20 seconds how wet everything is ("the engine: the wet ground").
 #
-# In the rain, time stands still for four more pictures of the same moment, for choosing: how far the sky is closed over the weather's own clouds
-#   rain                 as it is (rain.rs: LAYS_ON)
-#   rain-sky-own         not at all
-#   rain-sky-quarter     a quarter of it
-#   rain-sky-threshold   not at all, but the game's own clouds fill where they are thin (the cover from which two kinds of them begin)
-# and then once with people whom the rain does not wet: is it that which makes their hair grey?
-#   rain-people-dry
+# In the rain there are four more, for choosing:
+#   rain-drops-own       drops as large as the game has them (rain.rs: LARGER)
+#   rain-drops-bright    larger as in "rain", and they give back more of the light around them
+#   rain-drops-quality   as in "rain", but drawn in 1440 lines, not 1088: what the upscaler takes away of them
+#   rain-sky-threshold   no more clouds for the gaps (rain.rs: LAYS_ON), only the thin ones closed
 #
 # At the end, a setting is changed at night that has the engine make its pictures anew. Its map of what is wet was one of them and began dry; now it
 # stays (engine/wet_ground.rs), and the log says so twice ("the map of what is wet stays"):
@@ -24,65 +24,54 @@ clock 11:00
 weather drizzle
 camera -652.87 -185.7 3.9 -6 0
 wait 60
-freeze on
 ready 60
-wait 8
 shot drizzle
-freeze off
 weather shower
-wait 40
-freeze on
+wait 45
 ready 60
-wait 8
 shot shower
-freeze off
 weather rain
-wait 40
-freeze on
+wait 45
 ready 60
-wait 8
 shot rain
+set timecycle 0xAB4A02C 1
+set timecycle 0xAB4A030 1
+wait 10
+shot rain-drops-own
+set timecycle off
+set timecycle 0xAB4A070 1
+set timecycle 0xAB4A074 1
+set timecycle 0xAB4A078 1
+set timecycle 0xAB4A07C 8
+set timecycle 0xAB4A080 8
+set timecycle 0xAB4A084 8
+wait 10
+shot rain-drops-bright
+set timecycle off
+set upscaler_mode quality
+wait 12
+ready 60
+shot rain-drops-quality
+set upscaler_mode performance   # the player's own mode here
 set timecycle 0xAB495F4 0
-wait 10
-shot rain-sky-own
-set timecycle 0xAB495F4 -0.005
-wait 10
-shot rain-sky-quarter
-set timecycle 0xAB495F4 0
-set timecycle 0x849AE10 -0.1
-set timecycle 0x849AEC0 0.1
-wait 10
+wait 15
+ready 60
 shot rain-sky-threshold
 set timecycle off
-set timecycle 0xAB49F74 0
-freeze off
-wait 25
-freeze on
-wait 8
-shot rain-people-dry
-set timecycle off
-freeze off
 weather thunderstorm
-wait 30
-freeze on
+wait 45
 ready 60
-wait 8
 shot thunderstorm
-freeze off
 weather hurricane
-wait 30
-freeze on
+wait 45
 ready 60
-wait 8
 shot hurricane
-freeze off
 weather rain
 clock 22:00
-wait 30
-freeze on
+wait 45
 ready 60
-wait 8
 shot rain-night
+freeze on
 set rain_fix off
 wait 10
 shot rain-night-map

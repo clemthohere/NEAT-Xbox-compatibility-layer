@@ -7,6 +7,9 @@
 //! half as wet as it can be looks almost dry. So a quarter of that count is wet here: after 50 seconds, and the puddles after 100. When the rain is
 //! over, the ground stays wet for a while and then dries. Under a roof it is always dry: the programs take away what the rain does not reach.
 //!
+//! What draws the puddles goes by the engine's count itself, not by the leasts, so it gets the more of the two ([`puddles`]). The count stays as it is,
+//! because cars slip by it.
+//!
 //! The map is one of the pictures that the engine makes anew when path tracing or the size of the picture changes. It began dry then: it takes 5
 //! seconds of rain to fill, nothing fills it after the rain or while the world stands still, and the street was dry in between. But the map has the
 //! same size whatever the settings are, so the one that is there stays ([`keeps`]).
@@ -28,6 +31,9 @@ const SOONER: f32 = 4.0;
 /// The part of a wet world that the ground and the puddles get everywhere (the bits of floats): strong rain gives all of it, a drizzle some.
 static SHARES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+/// The least for the puddles in this frame, 0 if it is not raised (the bits of a float).
+static PUDDLES: AtomicU32 = AtomicU32::new(0);
+
 /// What the rain that falls now makes of the ground and its puddles, 0 to 1 each. It holds after the rain, until the ground is dry.
 pub(super) fn share(of: [f32; 2]) {
     for (share, of) in SHARES.iter().zip(of) {
@@ -45,7 +51,8 @@ fn least(own: f32, most: f32, share: f32, world: f32) -> f32 {
 /// # Safety
 /// The program is mapped at `base`, and the timecycle's numbers belong to the calling thread.
 pub(super) unsafe fn raise(base: usize) {
-    for ((share, world), at) in SHARES.iter().zip(WORLD).zip(LEAST) {
+    let mut leasts = [0.0; 2];
+    for (((share, world), at), least_now) in SHARES.iter().zip(WORLD).zip(LEAST).zip(&mut leasts) {
         let ours = f32::from_bits(share.load(Relaxed));
         if ours <= 0.0 {
             continue;
@@ -58,6 +65,7 @@ pub(super) unsafe fn raise(base: usize) {
             let raised = least(own, at.add(1).read_volatile(), ours, world);
             if raised > own {
                 at.write_volatile(raised);
+                *least_now = raised;
             }
             if world <= 0.0 {
                 // (Dry again. While it rains the share is set anew every frame.)
@@ -65,6 +73,7 @@ pub(super) unsafe fn raise(base: usize) {
             }
         }
     }
+    PUDDLES.store(leasts[1].to_bits(), Relaxed);
 }
 
 /// Says in the log every 20 seconds how wet everything is: while a scene holds the weather, for whoever looks at its pictures.
@@ -127,13 +136,27 @@ extern "system" fn keeps(name: u32, names: usize, old: usize, wanted: *const u64
     }
 }
 
+/// The engine's function that says how full the puddles of the world are, and its call by what draws them.
+const COUNT: usize = 0x0521_55B0;
+const DRAWS: (usize, [u8; 5]) = (0x050E_DB72, [0xE8, 0x39, 0x7A, 0x12, 0x00]);
+static COUNTS: AtomicUsize = AtomicUsize::new(0);
+
+/// In its place there.
+extern "system" fn puddles(a: usize) -> f32 {
+    // SAFETY: the engine's function, with its own argument if it has one.
+    let count = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> f32>(COUNTS.load(Relaxed)) }(a);
+    count.max(f32::from_bits(PUDDLES.load(Relaxed)))
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     MAKER.store(base + MAKES, Relaxed);
-    for (at, is) in CALLS {
-        // SAFETY: by contract; the call is compared with what it should be, and `keeps` has its function's signature.
-        unsafe { larp_loader::call_site(base + at, &is, keeps as *const () as usize) }.map_err(|e| format!("the engine: the map of what is wet at +{at:#x}: {e}"))?;
+    COUNTS.store(base + COUNT, Relaxed);
+    let keeps = keeps as *const () as usize;
+    for ((at, is), ours) in CALLS.map(|call| (call, keeps)).into_iter().chain([(DRAWS, puddles as *const () as usize)]) {
+        // SAFETY: by contract; the call is compared with what it should be, and ours has the signature of the function it names.
+        unsafe { larp_loader::call_site(base + at, &is, ours) }.map_err(|e| format!("the engine: the wet ground at +{at:#x}: {e}"))?;
     }
     Ok(())
 }
@@ -170,6 +193,12 @@ mod tests {
         // SAFETY: the numbers above stand in for the program's.
         unsafe { raise(base) };
         assert_eq!(LEAST.map(|rva| numbers[at(rva)]), [1.0, 0.25]);
+        // What draws the puddles gets the least as long as the engine's count is less.
+        extern "system" fn count(a: usize) -> f32 {
+            a as f32 / 8.0
+        }
+        COUNTS.store(count as *const () as usize, Relaxed);
+        assert_eq!([puddles(1), puddles(4)], [0.25, 0.5]);
         // The timecycle writes its own again; the rain is over and only the puddles are still there.
         for rva in LEAST {
             numbers[at(rva)] = 0.0;
@@ -182,10 +211,11 @@ mod tests {
     }
 
     #[test]
-    fn the_calls_make_a_texture() {
+    fn the_calls_go_where_they_say() {
         for (at, is) in CALLS {
             assert!(larp_loader::callhook::is_call_to(&is, at, MAKES));
         }
+        assert!(larp_loader::callhook::is_call_to(&DRAWS.1, DRAWS.0, COUNT));
     }
 
     #[test]

@@ -93,7 +93,7 @@ pub(crate) fn try_out(value: &str) -> Result<(), String> {
 fn worked_out(_: usize, base: usize) {
     // SAFETY: the engine's numbers in the program at `base`, on the thread that has just written them.
     unsafe {
-        super::rain::close_the_sky(base);
+        super::rain::rains(base);
         if TRYING.load(Acquire) {
             for one in TRIED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 let at = (base + one.at) as *mut f32;
