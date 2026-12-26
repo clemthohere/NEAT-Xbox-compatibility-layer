@@ -115,6 +115,7 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 
 pub(crate) use files::Landing;
+pub use driver_profile::{Room, room_for};
 pub use prepare::{compile_everything, only_compiles};
 pub use start::{Places, install};
 

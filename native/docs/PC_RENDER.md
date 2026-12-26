@@ -564,7 +564,9 @@ came from, and a cache of light by place.
   its light, its mirrors, its glass or its water another writes ours over its picture.
 - **What they hit**: the near structures the engine's probes are traced through, each triangle's side from our list of triangles, the sizes for the
   levels of textures from the vertices themselves.
-- **What is left out**: the engine's probes and its reflections.
+- **What is left out**: the engine's probes, its reflections, its gather of the light and the filter behind it (`LARP_PATH_CUT` takes the sum of 1, 2, 16
+  and 4 for these, to compare). The shadow maps stay: the haze reads them, and hair and folds are finer in them than in the structures. The sun's own
+  traces run with the engine's filter instead of raw, as ours lays a ray of its own over them.
 - **What it needs**: an NVIDIA RTX card, DLSS and Ray Reconstruction, which it turns on. What the denoiser is told of comes from the paths: how far
   mirrored things are, the surfaces' relief, how quickly the light changes (`rr_decode.hlsl` with `PATHS`). While something is missing the engine's own
   light stays and the menu says why (`hindered`).

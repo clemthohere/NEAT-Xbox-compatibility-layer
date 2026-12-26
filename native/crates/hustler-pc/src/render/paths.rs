@@ -13,6 +13,7 @@
 //! Everything of the frame lies in one buffer of ours, [`World`], whose layout is `shaders/paths/shared.hlsli`'s. While the setting is off there is no
 //! such buffer, nothing is dispatched and nothing of the engine's is left out.
 pub(super) mod passes;
+mod sorted;
 pub(super) mod tables;
 pub(super) mod told;
 
@@ -105,7 +106,7 @@ impl World {
             Ok::<_, String>((buffer, va))
         };
         let (buffer, va) = made(size.areas().end)?;
-        Ok(World { size, _buffer: buffer, va, orders: [made(256)?, made(256)?, made(256)?] })
+        Ok(World { size, _buffer: buffer, va, orders: [made(sorted::ORDERS)?, made(256)?, made(256)?] })
     }
 }
 
@@ -149,10 +150,20 @@ static REFUSED: OnceLock<&'static str> = OnceLock::new();
 static WHOLE: AtomicU32 = AtomicU32::new(0);
 const ALL: u32 = 15;
 const MIRRORS: u32 = 4;
-/// What is left out of the engine's own while ours stands in its place: 1 its probes, 2 its mirrors.
+/// What is left out of the engine's own while ours stands in its place: 1 its probes, 2 its mirrors, 4 the filter of its light, 16 its gather of the
+/// probes and what smooths the narrow places for that filter (`cut` of `shaders/paths/instead.hlsl`).
 static CUT: AtomicU32 = AtomicU32::new(0);
 const PROBES: u32 = 1;
 const REFLECTIONS: u32 = 2;
+const FILTER: u32 = 4;
+const GATHERS: u32 = 16;
+
+/// All of it, or what `LARP_PATH_CUT` says, to compare.
+fn leaves_out() -> u32 {
+    static GIVEN: OnceLock<u32> = OnceLock::new();
+    const ALL: u32 = PROBES | REFLECTIONS | FILTER | GATHERS;
+    *GIVEN.get_or_init(|| std::env::var("LARP_PATH_CUT").ok().and_then(|v| v.trim().parse().ok()).map_or(ALL, |v: u32| v & ALL))
+}
 
 /// Whether the player wants it. Nothing here is asked for while they do not.
 #[inline]
@@ -195,12 +206,18 @@ pub(crate) fn there() -> Option<(Arc<World>, &'static passes::Own)> {
 /// The light of a frame is gathered next. Whether ours is made for it, and what is left out of the engine's then.
 pub(super) fn begins() -> bool {
     let whole = if hindered().is_some() || !on() { 0 } else { ALL };
-    let cut = if whole == 0 { 0 } else { PROBES | REFLECTIONS };
+    let cut = if whole == 0 { 0 } else { leaves_out() };
     if WHOLE.swap(whole, Relaxed) != whole {
         tracing::info!(whole, why = hindered(), "path tracing: whose light it is");
     }
     CUT.store(cut, Relaxed);
     whole != 0
+}
+
+/// Ours cannot be made for this frame: all of it is the engine's.
+pub(super) fn rests() {
+    WHOLE.store(0, Relaxed);
+    CUT.store(0, Relaxed);
 }
 
 /// Why the light cannot be ours although it is asked for, for the menu.
@@ -240,8 +257,7 @@ pub(super) fn frame(device: &ID3D12Device, rays: bool) {
         return;
     }
     if let Some(old) = world.take() {
-        WHOLE.store(0, Relaxed);
-        CUT.store(0, Relaxed);
+        rests();
         LEAVING.lock().unwrap_or_else(PoisonError::into_inner).push((now, old));
         return;
     }
@@ -329,9 +345,10 @@ pub(crate) enum Role {
     /// The last pass over what glass and water mirror.
     Glass,
     Water,
-    /// Only to be left out, of its probes or of its mirrors.
+    /// Only to be left out, of its probes, of its mirrors or of the gather.
     OfProbes,
     OfMirrors,
+    OfGather,
 }
 
 impl Role {
@@ -345,7 +362,8 @@ impl Role {
             0x008f_3e09_ac72_b1e0 => Series,
             0xa1b2_0bc4_7e3c_9597 => SunRecords,
             0x191e_caed_66ee_a3b1 => SunFirst,
-            0xf133_e35e_fed2_a48a => SunLast,
+            // (The last of its eighteen kinds of tiles. Each writes tiles of its own: ours would be lost in those of a kind behind it.)
+            0xabd7_a221_0689_8c66 => SunLast,
             0x559d_9f01_84e1_5fe3 => LampShadows,
             0x2dc3_64df_5d32_78b8 => GatherA,
             0x940c_2635_dc13_12f4 => GatherB,
@@ -370,6 +388,7 @@ impl Role {
             | 0x51b2_cf55_e244_b3f5
             | 0x17e7_3620_4a05_a105 => OfProbes,
             0x7168_dd78_1ca7_efb9 => OfMirrors,
+            0x3811_b073_4e38_9cd6 => OfGather,
             _ => return None,
         })
     }
@@ -380,6 +399,10 @@ impl Role {
         match self {
             Role::Probes | Role::OfProbes => cut & PROBES != 0,
             Role::OfMirrors => cut & REFLECTIONS != 0,
+            Role::Light => cut & FILTER != 0,
+            Role::GatherA | Role::GatherB => cut & GATHERS != 0,
+            // (Only the filter reads it.)
+            Role::OfGather => cut & (FILTER | GATHERS) == FILTER | GATHERS,
             _ => false,
         }
     }

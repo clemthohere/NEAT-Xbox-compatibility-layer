@@ -79,6 +79,10 @@ Start startOfRay(uint2 ray)
 }
 uint2 packFound(float3 light, float far, float3 face) { return uint2(pack9(light * gCam.exposure), f32tof16(min(far, 65000.0)) | (packEnd(face) << 16)); }
 
+// How many threads the sorted kinds of "shade" and "shadeHeavy" start: the last words of the two
+// descriptions of rays in the same buffer (`paths/sorted.rs` writes the rest of them).
+#define SORTED_SHADE (128u + 88u)
+#define SORTED_HEAVY (256u + 88u)
 // How many groups each of the next programs needs: "shoot" and "shade".
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -86,6 +90,7 @@ void tally()
 {
     dump.Store3(0, groupsFor(inPart()));
     dump.Store3(48, packsFor(inPart()));
+    dump.Store3(SORTED_SHADE, uint3(inPart(), 1u, 1u));
     world.Store2(OFF_RAYS + 16u, 0u);
     world.Store(OFF_RAYS + 32u, 0u);
 }
@@ -97,6 +102,7 @@ void tallyMore()
     dump.Store3(16, groupsFor(world.Load(OFF_RAYS + 16u)));
     dump.Store3(32, groupsFor(world.Load(OFF_RAYS + 20u)));
     dump.Store3(64, packsFor(world.Load(OFF_RAYS + 32u)));
+    dump.Store3(SORTED_HEAVY, uint3(min(world.Load(OFF_RAYS + 32u), PIXELS), 1u, 1u));
 }
 
 // The row empty again, for the next to fill it.
@@ -476,6 +482,67 @@ uint listed(uint counter, bool mine)
     if (n && WaveIsFirstLane()) world.InterlockedAdd(counter, n, at);
     return WaveReadLaneFirst(at) + before;
 }
+// What ray i of this part met: its colour, and what is still to do for it.
+void colour(uint i, uint side, out bool leaf, out bool goes, out bool missed)
+{
+    leaf = false; goes = false; missed = false;
+    uint2 ray = world.Load2(rayAt(PART + i));
+    Start s = startOfRay(ray);
+    Hit h = loadHit(i, s, true);
+    seedFor(ray, 0x5ade0000u);
+    float3 light = 0.0, through = 1.0, behind = 0.0, face = -s.way;
+    float far = 10000.0;
+    gCoarse = (ray.x & OF_CELL) != 0u;
+#ifndef HEAVY
+    if (!h.kind && h.prim) far = 5000.0;
+    else if (!h.kind) { light = s.spread < 0.1 ? skyFine(s.way) : skyLight(s.way); missed = true; }
+    else
+#endif
+    {
+        goes = !meet(h, s.way, 0u, s.spread, through, light, behind);
+        leaf = any(behind > 0.0);
+        far = h.t; face = h.normal;
+        if (leaf || goes) world.Store2(heldAt(i, side), uint2(pack9(behind * gCam.exposure), pack9(through)));
+    }
+    world.Store2(foundAt(PART + i), packFound(light, far, face));
+}
+void toDo(uint i, bool leaf, bool goes, bool missed)
+{
+    uint a = listed(OFF_RAYS + 16u, leaf), b = listed(OFF_RAYS + 20u, goes), sky = WaveActiveCountBits(missed), unused;
+    if (leaf) world.Store(OFF_LEAVES + a * 4u, i);
+    if (goes) world.Store(OFF_GOING + b * 4u, i);
+    if (sky && WaveIsFirstLane()) world.InterlockedAdd(OFF_CNT + 4u, sky, unused);
+}
+uint headOf(uint record) { return recordWord((record & 0xffffffu) * 116u, 0); }
+#ifdef SORTED
+// The same on cards that put threads in order by themselves, over many more rays at once than a
+// group has. Nothing of a ray is worked out before its thread has its place, so that none of it
+// has to be carried there.
+[shader("raygeneration")]
+void shadeSorted()
+{
+    header();
+    uint i = DispatchRaysIndex().x, side = gTick & 1u;
+#ifdef HEAVY
+    i = world.Load(OFF_HEAVY - i * 4u);
+    dx::MaybeReorderThread(headOf(world.Load(pathAt(i, side) + 8u)) >> 22, 10u);
+#else
+    // By material, the sky apart. What is heavy goes to the list of the next pass.
+    bool there = !(world.Load(rayAt(PART + i)) & KNOWN);
+    uint4 met = there ? world.Load4(pathAt(i, side)) : 0u;
+    uint head = met.x ? headOf(met.z) : 0u;
+    bool later = met.x && heavy(head);
+    uint c = listed(OFF_RAYS + 32u, later);
+    if (later) world.Store(OFF_HEAVY - c * 4u, i);
+    if (later || !there) return;
+    dx::MaybeReorderThread(met.x ? head >> 22 : 0x400u, 11u);
+#endif
+    header();
+    bool leaf, goes, missed;
+    colour(i, gTick & 1u, leaf, goes, missed);
+    toDo(i, leaf, goes, missed);
+}
+#else
 // A pack of the row in the order of a key below 64, so that what is alike runs side
 // by side: each material finds its colour its own way, and a card that has to take
 // them all by turns is slow. "gsOrder" says which of the pack each lane takes; the
@@ -513,13 +580,13 @@ void shade(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     // By material; those that met nothing come after them all.
 #ifdef HEAVY
     uint many = world.Load(OFF_RAYS + 32u);
-    if (i < many) key = (recordWord((world.Load(pathAt(world.Load(OFF_HEAVY - i * 4u), side) + 8u) & 0xffffffu) * 116u, 0) >> 22) % 62u;
+    if (i < many) key = (headOf(world.Load(pathAt(world.Load(OFF_HEAVY - i * 4u), side) + 8u)) >> 22) % 62u;
 #else
     bool later = false;
     if (i < inPart() && !(world.Load(rayAt(PART + i)) & KNOWN))
     {
         uint4 met = world.Load4(pathAt(i, side));
-        uint head = met.x ? recordWord((met.z & 0xffffffu) * 116u, 0) : 0u;
+        uint head = met.x ? headOf(met.z) : 0u;
         later = met.x && heavy(head);
         key = later ? NOT_HERE : met.x ? (head >> 22) % 62u : 62u;
     }
@@ -532,33 +599,10 @@ void shade(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 #ifdef HEAVY
     if (here) i = world.Load(OFF_HEAVY - i * 4u);
 #endif
-    if (here)
-    {
-        uint2 ray = world.Load2(rayAt(PART + i));
-        Start s = startOfRay(ray);
-        Hit h = loadHit(i, s, true);
-        seedFor(ray, 0x5ade0000u);
-        float3 light = 0.0, through = 1.0, behind = 0.0, face = -s.way;
-        float far = 10000.0;
-        gCoarse = (ray.x & OF_CELL) != 0u;
-#ifndef HEAVY
-        if (!h.kind && h.prim) far = 5000.0;
-        else if (!h.kind) { light = s.spread < 0.1 ? skyFine(s.way) : skyLight(s.way); missed = true; }
-        else
-#endif
-        {
-            goes = !meet(h, s.way, 0u, s.spread, through, light, behind);
-            leaf = any(behind > 0.0);
-            far = h.t; face = h.normal;
-            if (leaf || goes) world.Store2(heldAt(i, side), uint2(pack9(behind * gCam.exposure), pack9(through)));
-        }
-        world.Store2(foundAt(PART + i), packFound(light, far, face));
-    }
-    uint a = listed(OFF_RAYS + 16u, leaf), b = listed(OFF_RAYS + 20u, goes), sky = WaveActiveCountBits(missed), unused;
-    if (leaf) world.Store(OFF_LEAVES + a * 4u, i);
-    if (goes) world.Store(OFF_GOING + b * 4u, i);
-    if (sky && WaveIsFirstLane()) world.InterlockedAdd(OFF_CNT + 4u, sky, unused);
+    if (here) colour(i, side, leaf, goes, missed);
+    toDo(i, leaf, goes, missed);
 }
+#endif
 void addTo(uint i, float3 light)
 {
     uint at = foundAt(PART + i);

@@ -10,8 +10,10 @@
 //! down here ([`Finished`]). The two processes share a [`Sheet`].
 //!
 //! Whether something is missing takes two seconds to find out. So once nothing is, that is written down with all it depends on ([`Ready`]).
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 use std::ops::Deref;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -61,6 +63,8 @@ const REST: u32 = 6;
 /// How often each process looks at what the other says, and how often the log says how far it is.
 const LOOK: Duration = Duration::from_millis(50);
 const SAID: Duration = Duration::from_secs(10);
+/// Without a game that waits for it, a line on the standard output says how far it is, behind so many pipelines.
+const PART: u32 = 250;
 /// How long the other process has to end what it has begun when the player has quit. (A few pipelines take the driver seconds.)
 const PATIENCE: Duration = Duration::from_secs(12);
 /// How long the driver's own threads are waited for at the end.
@@ -477,7 +481,18 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
 }
 
 fn work(pipelines: Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>) -> Result<(), String> {
-    let (said, whole) = all(&pipelines, lists, drawn, threads, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+    let last = Cell::new(Far::default());
+    let (said, whole) = all(&pipelines, lists, drawn, threads, &|far| match &game {
+        Some(game) => game.goes_on(far),
+        // Started by hand or by the launcher, which reads these lines. (Nobody may be there to read them any more.)
+        None => {
+            if far.missing > 0 && (far.made >= last.get().made + PART || (far.made == far.missing && far != last.get())) {
+                last.set(far);
+                let _ = writeln!(std::io::stdout(), "PROGRESS {}/{} pipelines", far.made, far.missing);
+            }
+            true
+        }
+    })?;
     // (While they are open.)
     let files = driver::files();
     // Behind this all of it is on disk.

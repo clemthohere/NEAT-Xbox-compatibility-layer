@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::sorted::Sorted;
 use super::tables::Kit;
 use super::{CACHE, CELLS, CELLS_LIT, GRID, HAZE, HINTED, HINTS, RAYS, Size, World};
 use crate::d3d::err;
@@ -135,6 +136,8 @@ pub(crate) struct Own {
     root: ID3D12RootSignature,
     kits: Vec<Given>,
     states: Vec<ID3D12PipelineState>,
+    /// The shading once more, where the card puts threads in order.
+    sorted: Option<Sorted>,
 }
 
 static OWN: [OnceLock<Own>; 2] = [OnceLock::new(), OnceLock::new()];
@@ -196,7 +199,9 @@ impl Own {
             }
         });
         let states = made.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err("a program nobody made".into()))).collect::<Result<_, _>>()?;
-        Ok(Own { root, kits, states })
+        let sorted = Sorted::new(device, &root, size);
+        tracing::info!(by_the_card = sorted.is_some(), "path tracing: how its hits are sorted");
+        Ok(Own { root, kits, states, sorted })
     }
 
     pub(crate) fn state(&self, program: Program) -> &ID3D12PipelineState {
@@ -210,11 +215,14 @@ impl Own {
 }
 
 fn state(device: &ID3D12Device, root: &ID3D12RootSignature, program: Program, size: Size) -> Result<ID3D12PipelineState, String> {
+    /// `D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS`: the structures may have opacity micromaps.
+    const MICROMAPS: D3D12_PIPELINE_STATE_FLAGS = D3D12_PIPELINE_STATE_FLAGS(0x80);
     let code = program.code(size);
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: the same pointer without another count of it, for the time of the call.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+        Flags: if program.kit().is_none() { MICROMAPS } else { D3D12_PIPELINE_STATE_FLAG_NONE },
         ..Default::default()
     };
     // SAFETY: a description on our stack; the code is the program's own.
@@ -329,6 +337,21 @@ impl<'a> Run<'a> {
         done(self.list);
     }
 
+    /// The colour of what the rays met, or of the heavy materials among it.
+    unsafe fn shade(&self, heavy: bool) {
+        // SAFETY: as in `go`; the widths were written with the numbers of groups.
+        unsafe {
+            match &self.own.sorted {
+                Some(sorted) => {
+                    sorted.run(self.list, self.world, heavy);
+                    done(self.list);
+                }
+                None if heavy => self.as_counted(Program::ShadeHeavy, Orders::Rays, 64),
+                None => self.as_counted(Program::Shade, Orders::Rays, 48),
+            }
+        }
+    }
+
     /// Everything that waits in the row of rays goes its way: what each meets, its colour, the sun behind leaves, and on from there.
     unsafe fn rays(&mut self, names: [&'static str; 4]) {
         // SAFETY: as in `go`.
@@ -337,10 +360,10 @@ impl<'a> Run<'a> {
             self.count(Program::Tally);
             self.as_counted(Program::Shoot, Orders::Rays, 0);
             (self.mark)(names[1]);
-            self.as_counted(Program::Shade, Orders::Rays, 48);
+            self.shade(false);
             counted(self.list, false);
             self.count(Program::TallyMore);
-            self.as_counted(Program::ShadeHeavy, Orders::Rays, 64);
+            self.shade(true);
             counted(self.list, false);
             (self.mark)(names[2]);
             self.count(Program::TallyMore);
@@ -360,6 +383,9 @@ impl<'a> Run<'a> {
         // SAFETY: the caller's.
         unsafe {
             (self.mark)("paths: what is set");
+            if let Some(sorted) = &self.own.sorted {
+                sorted.describe(self.list, self.world);
+            }
             self.go(Program::Settings, [1; 3]);
             self.go(Program::Ready, [1; 3]);
             if words[14] & HINTED != 0 {
@@ -466,9 +492,12 @@ impl<'a> Run<'a> {
 /// The lamps near each place: 48 x 48 x 12 of them (`GRID_N` of `shaders/paths/shared.hlsli`), a layer below the other.
 const GRID_GROUPS: [u32; 3] = [48 / 8, 48 * 12 / 8, 1];
 
+/// Where programs of ours run.
+pub(super) const OURS: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_RAYTRACING.0);
+
 const WRITES: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
-    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncBefore: OURS,
+    SyncAfter: OURS,
     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
     AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
 };
@@ -490,7 +519,7 @@ fn counted(list: &List, now: bool) {
     if now { put(list, &[WRITES, read]) } else { put(list, &[write]) }
 }
 
-fn put(list: &List, all: &[D3D12_GLOBAL_BARRIER]) {
+pub(super) fn put(list: &List, all: &[D3D12_GLOBAL_BARRIER]) {
     // SAFETY: a list of the caller's.
     unsafe { list.barriers(all, &[]) };
 }

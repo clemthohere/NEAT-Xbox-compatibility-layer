@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{
     config::{self, Config, GAME_EXE},
+    native::{self, Native},
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -83,13 +84,50 @@ fn ps_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// What has NVIDIA's driver keep enough room for the game's shaders: exits with 0 if that is so, 2 if only an administrator may say it, 3 where there is
+/// nothing to say. (The driver knows programs by their files, so it is asked about the one that plays.)
+pub(crate) struct Profile {
+    exe: PathBuf,
+    args: Vec<String>,
+}
+
+impl Profile {
+    pub(crate) fn new(exe: &Path, root: &Path) -> Profile {
+        match native::driver_room(root) {
+            Some((tool, args)) => Profile { exe: tool, args },
+            None => Profile { exe: exe.to_owned(), args: vec!["nvprofile".into()] },
+        }
+    }
+
+    pub(crate) fn command(&self, root: &Path) -> Command {
+        let mut child = command(&self.exe);
+        child.current_dir(root).args(&self.args);
+        child
+    }
+
+    /// To be read along by the launcher.
+    fn shown(&self, root: &Path) -> Command {
+        let mut child = self.command(root);
+        child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        child
+    }
+
+    /// For `Start-Process`, which puts the arguments together as they are.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn script(&self, root: &Path) -> String {
+        let args: Vec<_> = self.args.iter().map(|arg| ps_single_quote(&if arg.contains(' ') { format!("\"{arg}\"") } else { arg.clone() })).collect();
+        format!(
+            "$p = Start-Process -FilePath {} -ArgumentList {} -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            ps_single_quote(&self.exe.to_string_lossy()),
+            args.join(","),
+            ps_single_quote(&root.to_string_lossy()),
+        )
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        ps_single_quote(&exe.to_string_lossy()),
-        ps_single_quote(&root.to_string_lossy()),
-    );
+    let script = Profile::new(exe, root).script(root);
     command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
@@ -124,7 +162,7 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `whiskey.exe` before launching Play; prompts UAC once only when exit code 2
+/// the game's program before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let is_nvidia = crate::hardware::detect()
@@ -133,7 +171,7 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     if !is_nvidia || !exe.is_file() {
         return;
     }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
+    let Ok(status) = Profile::new(exe, root).command(root).status() else {
         return;
     };
     if status.code() == Some(2) {
@@ -345,13 +383,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .into_iter()
             .find(|path| path.is_dir())
     };
-    let Some(dir) = shader_replace else {
+    if let Some(dir) = shader_replace {
+        child.env("LARP_SHADER_REPLACE", dir);
+    } else if !native::present(root) {
         anyhow::bail!(
             "Missing 'shader-replace' folder next to neat.exe ({}). Extract the full neat-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
             root.join("shader-replace").display()
         );
-    };
-    child.env("LARP_SHADER_REPLACE", dir);
+    }
     if let Some(cap) = config.launch.cache_max_gb {
         child.env("LARP_CACHE_MAX_GB", cap.to_string());
     }
@@ -719,6 +758,10 @@ struct RunReport {
     fault: Vec<String>,
     /// Terminal host D3D12 device-removal HRESULT from this process, if any.
     removal_reason: Option<u32>,
+    /// Why the native program did not start, in its own words.
+    refusal: Option<String>,
+    /// The last line on the standard error: where the tools of the native program say what is wrong.
+    last_error: Option<String>,
 }
 
 enum RunOutcome {
@@ -730,7 +773,7 @@ enum RunOutcome {
 /// Spawns `command` detached from the launcher, routing stdout and stderr
 /// directly to `log` (never pipes, so exiting the launcher cannot trigger
 /// `ERROR_BROKEN_PIPE` panics in `whiskey.exe`).
-fn spawn_detached_to_log(command: &mut Command, log: &File) -> Result<()> {
+fn spawn_detached_to_log(command: &mut Command, log: &File) -> Result<Child> {
     let stdout = log.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
     let stderr = log.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
     command
@@ -738,13 +781,16 @@ fn spawn_detached_to_log(command: &mut Command, log: &File) -> Result<()> {
         .stdout(stdout)
         .stderr(stderr)
         .spawn()
-        .context("Starting neat.exe")?;
-    Ok(())
+        .context("Starting the game")
 }
+
+/// The native program says within this time why it cannot start; until then the launcher stays to show it.
+const STARTS_WITHIN: Duration = Duration::from_secs(8);
 
 struct Output {
     app: AppHandle,
     log: File,
+    log_path: PathBuf,
     status: Status,
 }
 
@@ -815,14 +861,13 @@ impl Runner {
         let first = prepare_command(&config, &root, kind)?;
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("launcher.log"))?;
+        let log_path = logs.join("launcher.log");
+        let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
         let initial_workers = (kind == Kind::Shaders).then(default_shader_workers);
         let mut output = Output {
             app,
             log,
+            log_path,
             status: Status {
                 kind,
                 active: true,
@@ -861,6 +906,7 @@ impl Runner {
             }
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
+            output.status.kind = kind;
             let message = if active.cancelled {
                 if kind == Kind::Play {
                     "Game stopped".into()
@@ -906,6 +952,14 @@ impl Runner {
         output: &mut Output,
     ) -> Result<RunOutcome> {
         let kind = output.status.kind;
+        if kind != Kind::Profile
+            && let Some(native) = Native::find(config, root)
+        {
+            if kind == Kind::Play {
+                ensure_nvprofile(&config.paths.larp_exe, root, output);
+            }
+            return self.run_native(&native, &first, config, output);
+        }
         match kind {
             Kind::Play => {
                 warn_foreign_shaders(config, root, output);
@@ -935,7 +989,7 @@ impl Runner {
                     .arg(&config.paths.game_dir);
             }
             Kind::Profile => {
-                first.arg("nvprofile");
+                first = Profile::new(&config.paths.larp_exe, root).shown(root);
             }
         };
         let report = self.execute(first, output)?;
@@ -945,9 +999,7 @@ impl Runner {
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let mut recheck = prepare_command(config, root, kind)?;
-                recheck.arg("nvprofile");
-                return self.execute(recheck, output).map(RunOutcome::Finished);
+                return self.execute(Profile::new(&config.paths.larp_exe, root).shown(root), output).map(RunOutcome::Finished);
             }
         }
         if kind == Kind::Shaders
@@ -978,10 +1030,82 @@ impl Runner {
         Ok(RunOutcome::Finished(report))
     }
 
+    /// The same with the native program: what is missing of it is made first.
+    fn run_native(&self, native: &Native, base: &Command, config: &Config, output: &mut Output) -> Result<RunOutcome> {
+        let kind = output.status.kind;
+        let mut steps = native.missing();
+        if kind == Kind::Shaders && !steps.contains(&native::Step::Shaders) {
+            // (Asked for: with the pipelines met since.)
+            steps.push(native::Step::Shaders);
+        }
+        let mut last = None;
+        for step in steps {
+            // (The launcher shows it as what it is, also before the game starts.)
+            output.status.kind = Kind::Shaders;
+            output.status.done = None;
+            output.status.total = None;
+            output.message(step.says());
+            let report = self.execute(native.make(step, base)?, output)?;
+            ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
+            if !report.exit.success() {
+                let why = report.last_error.unwrap_or_else(|| format!("exit code {}", report.exit.code().unwrap_or(-1)));
+                anyhow::bail!("{} failed: {why}", step.says());
+            }
+            native.made(step)?;
+            last = Some(report);
+        }
+        output.status.kind = kind;
+        output.status.done = None;
+        output.status.total = None;
+        if kind == Kind::Shaders {
+            return Ok(RunOutcome::Finished(last.context("Nothing was prepared")?));
+        }
+        let mut title = native.title(base)?;
+        if kind == Kind::Pipelines {
+            title.env("LARP_PC_RENDER_COMPILE", "1");
+            return self.execute(title, output).map(RunOutcome::Finished);
+        }
+        let launch = &config.launch;
+        title.env("LARP_CONSOLE", &launch.console);
+        if launch.subrender_workers == 0 {
+            // (Unset, the program fits them to the processor.)
+            title.env_remove("LARP_SUBRENDER_WORKERS");
+        }
+        if let Some(megabytes) = launch.stream_budget {
+            title.env("LARP_STREAM_BUDGET_MB", megabytes.to_string());
+        }
+        if launch.skip_intro {
+            title.arg("-skipToIIS");
+        }
+        if !launch.close_on_launch {
+            return self.execute(title, output).map(RunOutcome::Finished);
+        }
+        ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
+        output.message("Starting the game");
+        let before = output.log.metadata().map_or(0, |log| log.len());
+        let mut child = spawn_detached_to_log(&mut title, &output.log)?;
+        let began = Instant::now();
+        while began.elapsed() < STARTS_WITHIN {
+            thread::sleep(Duration::from_millis(100));
+            if self.active.lock().unwrap().cancelled {
+                let _ = child.kill();
+                anyhow::bail!("Operation canceled");
+            }
+            if let Some(exit) = child.try_wait()? {
+                let said = read_from(&output.log_path, before);
+                ensure!(exit.success(), "{}", native::why(&said).unwrap_or_else(|| diagnose_exit_code(kind, exit.code(), &said)));
+                break;
+            }
+        }
+        output.note("Game started; closing launcher to free memory.");
+        Ok(RunOutcome::Detached)
+    }
+
     fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
-        let mut child = command.spawn().context("Starting neat.exe")?;
+        let program = Path::new(command.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut child = command.spawn().with_context(|| format!("Starting {program}"))?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
@@ -993,7 +1117,7 @@ impl Runner {
             output.message("Applying NVIDIA shader profile");
         } else if output.status.kind == Kind::Pipelines {
             output.message("Compiling pipelines");
-        } else if !output.status.message.starts_with("Translating") {
+        } else if !["Translating", "Preparing"].iter().any(|begins| output.status.message.starts_with(begins)) {
             output.message("Preparing shaders");
         }
         let (send, receive) = mpsc::channel();
@@ -1004,6 +1128,8 @@ impl Runner {
         let mut panic: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
         let mut removal_reason: Option<u32> = None;
+        let mut refusal = None;
+        let mut last_error = None;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -1028,6 +1154,12 @@ impl Runner {
             let mut workers_changed = false;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                if line.source == "stderr" && !line.text.trim().is_empty() {
+                    last_error = Some(line.text.trim().to_owned());
+                }
+                if let Some(why) = native::why(&line.text) {
+                    refusal = Some(why);
+                }
                 if removal_reason.is_none() && lower.contains("dxgi_removal_reason=") {
                     removal_reason = host_removal_reason(&lower);
                 }
@@ -1095,8 +1227,21 @@ impl Runner {
             panic,
             fault,
             removal_reason,
+            refusal,
+            last_error,
         })
     }
+}
+
+/// What was written to `log` behind its first `from` bytes.
+fn read_from(log: &Path, from: u64) -> String {
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = File::open(log)
+        && file.seek(SeekFrom::Start(from)).is_ok()
+    {
+        let _ = file.take(1 << 20).read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
@@ -1127,6 +1272,9 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 }
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+    if let Some(why) = &report.refusal {
+        return why.clone();
+    }
     if let Some(reason) = report.removal_reason {
         return removal_message(reason, report.exit.code());
     }
@@ -1293,6 +1441,15 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_administrator_is_asked_about_the_program_that_plays() {
+        let root = Path::new(r"C:\Games\NEAT O'Neil");
+        let old = Profile { exe: root.join("neat.exe"), args: vec!["nvprofile".into()] };
+        assert!(old.script(root).contains("-ArgumentList 'nvprofile' -WorkingDirectory 'C:\\Games\\NEAT O''Neil'"), "{}", old.script(root));
+        let native = Profile { exe: "hustler.exe".into(), args: vec!["driver-room".into(), r"C:\NEAT O'Neil\larp.exe".into()] };
+        assert!(native.script(root).contains("-ArgumentList 'driver-room','\"C:\\NEAT O''Neil\\larp.exe\"'"), "{}", native.script(root));
+    }
 
     #[test]
     fn removal_reasons_survive_wrapper_exits_and_stale_crash_text() {

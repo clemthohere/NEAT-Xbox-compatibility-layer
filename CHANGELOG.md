@@ -33,7 +33,7 @@ Major smoothness, correctness, shader, and launcher update for **NEAT** (`neat.e
 
 ## 0.1.6
 
-First public release of **NEAT** (`neat.exe` + `neat-launcher.exe`), built on [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6) and [Whiskey](https://github.com/nerofrizzy/Whiskey).
+First public release of **NEAT** (`neat.exe` + `neat-launcher.exe`), built on VODKA v0.7.6 and Whiskey.
 
 ### RTX ray tracing reimplementation, raw shadows & visual fixes
 
