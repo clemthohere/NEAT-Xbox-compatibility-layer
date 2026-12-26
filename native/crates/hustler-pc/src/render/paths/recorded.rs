@@ -184,8 +184,11 @@ impl Recorder {
         rays::barrier(list);
         // SAFETY: the caller's; the buffers of a frame outlive it ([`paths::frame`]), and what the programs read was taken over just before.
         unsafe {
-            let mut mark = |name: &'static str| self.mark(kind_of(name), || name.to_owned());
-            let run = passes::Run::new(list, own, world, &r.signatures[2], scenes, r.views.shifts_at(), &words, picture, &mut mark);
+            let unsorted = matches!(what, Frame::Light) && paths::others_turn();
+            let mut mark = |name: &'static str| {
+                self.mark(kind_of(name) | u64::from(unsorted) << 61, || if unsorted { format!("{name} (unsorted)") } else { name.to_owned() });
+            };
+            let run = passes::Run::new(list, own, world, &r.signatures[2], scenes, r.views.shifts_at(), &words, picture, unsorted, &mut mark);
             match what {
                 Frame::Light => {
                     let run = run.light(&words);

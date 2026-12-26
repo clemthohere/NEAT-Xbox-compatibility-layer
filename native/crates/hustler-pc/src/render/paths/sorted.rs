@@ -2,14 +2,17 @@
 //!
 //! What rays meet is of many materials, and a card that has to run them all by turns is slow. The compute programs put 256 rays at a time in order;
 //! here the card does it over all it has at once, as ray generation programs (`shadeSorted` of `shaders/paths/stages.hlsl`). Everything else is the
-//! same: the same lists before and behind them. `LARP_PATH_SORT=0` leaves it to the compute programs, to compare.
+//! same: the same lists before and behind them. `LARP_PATH_SORT=0` leaves it to the compute programs, `=turns` in every other frame: then the card's
+//! clock has the light's passes twice, those of such frames with `(unsorted)` behind their names, and both ways can be compared in one run.
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{BOOL, Interface, w};
 
 use super::{Size, World};
 use crate::d3d::err;
+use crate::render::frames;
 use crate::render::tape::List;
 
 /// Where the descriptions of the two runs lie in the numbers of groups, and where their widths, which `tally` and `tallyMore` write
@@ -27,6 +30,16 @@ pub(super) struct Sorted {
     command: ID3D12CommandSignature,
 }
 
+fn asked() -> &'static str {
+    static ASKED: OnceLock<String> = OnceLock::new();
+    ASKED.get_or_init(|| std::env::var("LARP_PATH_SORT").map_or_else(|_| String::new(), |v| v.trim().to_ascii_lowercase()))
+}
+
+/// The compute programs have their turn in this frame, though the card can sort.
+pub(crate) fn others_turn() -> bool {
+    asked() == "turns" && frames::now() & 1 != 0
+}
+
 /// Whether this card really does it, and its driver takes such programs.
 pub(super) fn sorts(device: &ID3D12Device) -> bool {
     /// `D3D12_FEATURE_D3D12_OPTIONS22`
@@ -39,7 +52,7 @@ pub(super) fn sorts(device: &ID3D12Device) -> bool {
         most_mesh_groups: u32,
     }
     const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
-    if std::env::var("LARP_PATH_SORT").is_ok_and(|v| v.trim() == "0") {
+    if asked() == "0" {
         return false;
     }
     let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_9 };

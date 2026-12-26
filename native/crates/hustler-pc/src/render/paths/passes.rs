@@ -252,6 +252,8 @@ pub(crate) struct Scenes {
 pub(crate) struct Run<'a> {
     list: &'a List<'a>,
     own: &'a Own,
+    /// The shading by programs the card puts in order.
+    sorted: Option<&'a Sorted>,
     world: &'a World,
     /// The arguments of so many groups, 12 bytes: the card's own dispatch.
     indirect: &'a ID3D12CommandSignature,
@@ -279,6 +281,7 @@ impl<'a> Run<'a> {
     ///
     /// # Safety
     /// `list` is open and everything named here outlives its execution; `shifts` is the address of the views' shifts ([`crate::render::views`]).
+    /// `unsorted`: the card's own order is not made use of.
     #[expect(clippy::too_many_arguments, reason = "all of it is the frame's")]
     pub(crate) unsafe fn new(
         list: &'a List<'a>,
@@ -289,6 +292,7 @@ impl<'a> Run<'a> {
         shifts: u64,
         words: &[u32; 16],
         picture: [u32; 2],
+        unsorted: bool,
         mark: &'a mut dyn FnMut(&'static str),
     ) -> Run<'a> {
         // SAFETY: the caller's; the parameters are `RS`'s of `shaders/paths/trace.hlsl`.
@@ -304,7 +308,7 @@ impl<'a> Run<'a> {
             list.SetComputeRootShaderResourceView(7, scenes.scenes[1]);
             list.SetComputeRootUnorderedAccessView(8, scenes.places[1]);
         }
-        Run { list, own, world, indirect, mark, full: groups(picture, 8) }
+        Run { list, own, sorted: own.sorted.as_ref().filter(|_| !unsorted), world, indirect, mark, full: groups(picture, 8) }
     }
 
     unsafe fn word(&self, at: u32, word: u32) {
@@ -357,7 +361,7 @@ impl<'a> Run<'a> {
     unsafe fn shade(&self, heavy: bool) {
         // SAFETY: as in `go`; the widths were written with the numbers of groups.
         unsafe {
-            match &self.own.sorted {
+            match self.sorted {
                 Some(sorted) => {
                     sorted.run(self.list, self.world, heavy);
                     done(self.list);
@@ -399,7 +403,7 @@ impl<'a> Run<'a> {
         // SAFETY: the caller's.
         unsafe {
             (self.mark)("paths: what is set");
-            if let Some(sorted) = &self.own.sorted {
+            if let Some(sorted) = self.sorted {
                 sorted.describe(self.list, self.world);
             }
             self.go(Program::Settings, [1; 3]);
