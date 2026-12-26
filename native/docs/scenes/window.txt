@@ -2,8 +2,8 @@
 # The place is that of motel-leaves.txt; the window is at 3340,792 of a 3840 x 2160 picture, 500 x 500.
 #
 # The tree there was a simplified one, flat pieces of 20 to 60 pixels (build 8): the title gives rays those past some 60 m, whatever the player's settings.
-#   trees-1, -2, -4, -8        the title's own, twice as far (what holds in play), four times, eight times. Is the tree a real one from trees-2 on, and is none
-#                              there twice or missing? What does it cost: the frame's time and the passes that trace in the last 5 s before each
+#   trees-1, -2, -4, -8        the title's own, twice as far (what holds in play), four times, and all of them real (8). Is the tree a real one from trees-2 on, and is none
+#                              there twice or missing, small ones beside large ones above all? What does it cost: the frame's time and the passes that trace in the last 5 s before each
 #                              shot, and the line "what rays can hit, gathered"
 # And letters on what drives or stands in the street, 6 to 8 pixels from dark to light where edges take 2 (build 8). In play the pictures on things in
 # mirrors are as fine as the finished picture shows them, some two levels finer than the title's. The street has traffic for that, so what is in the

@@ -11,6 +11,10 @@
 //! So in a mirror a tree some 60 m away is a heap of flat pieces, though the picture itself may still have a real one there. Both tests read a constant.
 //! Here they read two numbers of ours in its place, and a tree stays real so many times as far ([`TIMES`]).
 //!
+//! Nothing is in the scene past 38 times its size (`bvh_quality` medium and up), stand-in or not, so from 6.7 times on there are no stand-ins any more.
+//! Real trees within some 150 m go through a grid of the engine's that keeps the largest of each 5 m by 5 m, and stand-ins do not: where trees stand
+//! close, a small one can be gone that had a stand-in. Grass and bushes have none and are listed by the size alone, as before.
+//!
 //! `LARP_MIRROR_TREES=<times>`: 1 is the title's own. A scene's `set mirror_trees <times>` tries others while the game runs.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
