@@ -1,0 +1,217 @@
+//! Ways to spread the engine's threads over the processor, told apart in one run.
+//!
+//! `LARP_PC_TURNS=[<seconds>:]<way>/<way>/...` lets the ways take turns of so many seconds (10), again and again, once the world is drawn. A way is
+//! `usual`, or some of these with commas between them:
+//!
+//! * `workers=<first>x<second>`: so many workers in the engine's two pools ([`super::jobs`]).
+//! * `chips=one`: all of the game's threads on the first of the processor's chips. The cores of a chip share a cache; what lies in the other chip's
+//!   takes four times as long to come. `chips=two`: the update thread and the workers on the first, and all others (the ones that record, what gives
+//!   the lists to the card, the driver's) on the second. `chips=swapped`: the other way round. On a processor of one chip these are `usual`.
+//!
+//! With one way there are no turns: the whole run is so. What the frames of each took is in the log; the first second of a turn doesn't count.
+//!
+//! Windows is asked, not told: a thread may still run elsewhere when its own chip is full.
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering::*};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
+
+use super::jobs::{Frames, WORKERS_USUAL, workers};
+
+const MOST: usize = 8;
+const TURN: u64 = 10;
+/// So long after a change its frames are still partly the last way's.
+const SETTLES: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Chips {
+    Any,
+    One,
+    Two,
+    Swapped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Way {
+    name: String,
+    workers: [u32; 2],
+    chips: Chips,
+}
+
+fn way(text: &str) -> Option<Way> {
+    let mut way = Way { name: text.trim().to_string(), workers: WORKERS_USUAL, chips: Chips::Any };
+    for part in text.split(',').map(str::trim) {
+        match part.split_once('=') {
+            None if part == "usual" => {}
+            Some(("workers", count)) => way.workers = workers(count)?,
+            Some(("chips", "one")) => way.chips = Chips::One,
+            Some(("chips", "two")) => way.chips = Chips::Two,
+            Some(("chips", "swapped")) => way.chips = Chips::Swapped,
+            _ => return None,
+        }
+    }
+    Some(way)
+}
+
+fn asked(text: &str) -> Option<(Duration, Vec<Way>)> {
+    let (seconds, ways) = text.split_once(':').map_or((Some(TURN), text), |(seconds, ways)| (seconds.trim().parse().ok().filter(|&s| s > 1), ways));
+    let ways: Vec<_> = ways.split('/').map(way).collect::<Option<_>>()?;
+    (ways.len() <= MOST).then_some((Duration::from_secs(seconds?), ways))
+}
+
+struct State {
+    turn: Duration,
+    ways: Vec<Way>,
+    /// The processors of each chip, by Windows' numbers for them.
+    chips: Vec<Vec<u32>>,
+    /// Since when the one that is on is on.
+    since: Mutex<Option<Instant>>,
+    frames: [Frames; MOST],
+}
+
+static STATE: OnceLock<State> = OnceLock::new();
+/// Which way is on, and from how many changes: 0 before the first.
+static NOW: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    /// The change this thread went along with last.
+    static WITH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The processors that share a cache of the third level, chip by chip.
+fn chips() -> Vec<Vec<u32>> {
+    let mut bytes = 0u32;
+    // SAFETY: asks how much there is, and then for it, into words that are aligned for it.
+    let (all, bytes) = unsafe {
+        GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0);
+        let mut all = vec![0u64; (bytes as usize).div_ceil(8)];
+        if GetSystemCpuSetInformation(all.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) == 0 {
+            return Vec::new();
+        }
+        (all, bytes as usize)
+    };
+    let (mut chips, mut at) = (std::collections::BTreeMap::<(u16, u8), Vec<u32>>::new(), 0);
+    while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes {
+        // SAFETY: within what Windows wrote; each begins with its size.
+        let (size, set) = unsafe {
+            let one = &*all.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>();
+            (one.Size as usize, one.Anonymous.CpuSet)
+        };
+        chips.entry((set.Group, set.LastLevelCacheIndex)).or_default().push(set.Id);
+        at += size.max(8);
+    }
+    chips.into_values().collect()
+}
+
+impl State {
+    /// Where the update thread and the workers go, and where all others.
+    fn places(&self, chips: Chips) -> [&[u32]; 2] {
+        match (chips, self.chips.as_slice()) {
+            (Chips::One, [first, _, ..]) => [first, first],
+            (Chips::Two, [first, second, ..]) => [first, second],
+            (Chips::Swapped, [first, second, ..]) => [second, first],
+            _ => [&[], &[]],
+        }
+    }
+
+    fn begin(&self, way: usize) {
+        let [_, others] = self.places(self.ways[way].chips);
+        let count = others.len() as u32;
+        // SAFETY: this process, and as many numbers as it says (none: anywhere again).
+        unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), if count == 0 { std::ptr::null() } else { others.as_ptr() }, count) };
+        super::jobs::have_workers(self.ways[way].workers);
+        let change = NOW.load(Relaxed) / MOST as u32 + 1;
+        NOW.store(change * MOST as u32 + way as u32, Relaxed);
+    }
+}
+
+/// The update thread or a worker comes by: it goes where the way that is on has it.
+pub(crate) fn along() {
+    let now = NOW.load(Relaxed);
+    if now == 0 || WITH.get() == now {
+        return;
+    }
+    WITH.set(now);
+    let Some(state) = STATE.get() else { return };
+    let [mine, _] = state.places(state.ways[now as usize % MOST].chips);
+    // SAFETY: this thread, and as many numbers as it says (none: wherever the process may).
+    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), if mine.is_empty() { std::ptr::null() } else { mine.as_ptr() }, mine.len() as u32) };
+}
+
+/// A frame of the world's was shown, so long after the one before it.
+pub(crate) fn frame(took: Duration) {
+    let Some(state) = STATE.get() else { return };
+    let mut since = state.since.lock().unwrap_or_else(PoisonError::into_inner);
+    let way = NOW.load(Relaxed) as usize % MOST;
+    let Some(begun) = *since else {
+        state.begin(0);
+        *since = Some(Instant::now());
+        return;
+    };
+    if begun.elapsed() >= SETTLES {
+        state.frames[way].one(took);
+    }
+    if state.ways.len() > 1 && begun.elapsed() >= state.turn {
+        state.begin((way + 1) % state.ways.len());
+        *since = Some(Instant::now());
+    }
+}
+
+/// What the frames of each took, for the log.
+pub(crate) fn lines() -> Vec<String> {
+    let Some(state) = STATE.get() else { return Vec::new() };
+    state.ways.iter().zip(&state.frames).filter(|(_, frames)| frames.count() > 0).map(|(way, frames)| format!("threads: {}: {}", way.name, frames.line())).collect()
+}
+
+/// The most workers any of the ways has (none: no way was asked for).
+pub(super) fn most_workers() -> Option<[u32; 2]> {
+    let ways = &STATE.get()?.ways;
+    Some([0, 1].map(|pool| ways.iter().map(|way| way.workers[pool]).max().unwrap_or(WORKERS_USUAL[pool])))
+}
+
+/// Before the workers are made.
+pub(super) fn install() {
+    let Ok(text) = std::env::var("LARP_PC_TURNS") else { return };
+    let Some((turn, ways)) = asked(&text) else {
+        tracing::warn!("the engine: LARP_PC_TURNS={text} says nothing: [seconds:]way/way, up to {MOST}, each `usual` or of workers=AxB and chips=one|two|swapped");
+        return;
+    };
+    let chips = chips();
+    tracing::info!("the engine: its threads go by {ways:?}, {} s each; the processor has {} chips of {:?} threads", turn.as_secs(), chips.len(), chips.iter().map(Vec::len).collect::<Vec<_>>());
+    let _ = STATE.set(State { turn, ways, chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_can_be_asked() {
+        let of = |name: &str, workers, chips| Way { name: name.into(), workers, chips };
+        assert_eq!(asked("usual"), Some((Duration::from_secs(10), vec![of("usual", [8, 5], Chips::Any)])));
+        let (turn, ways) = asked("8:usual/workers=8x8/chips=two, workers=8x7").unwrap();
+        assert_eq!((turn.as_secs(), ways), (8, vec![of("usual", [8, 5], Chips::Any), of("workers=8x8", [8, 8], Chips::Any), of("chips=two, workers=8x7", [8, 7], Chips::Two)]));
+        for not in ["", "chips=three", "workers=9x5", "0:usual", "x:usual", "usual//usual", "usual/usual/usual/usual/usual/usual/usual/usual/usual"] {
+            assert_eq!(asked(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn each_goes_to_its_chip() {
+        let state = |chips| State { turn: TURN_ONE, ways: Vec::new(), chips, since: Mutex::new(None), frames: [const { Frames::new() }; MOST] };
+        const TURN_ONE: Duration = Duration::from_secs(1);
+        let two = state(vec![vec![1, 2], vec![3, 4]]);
+        assert_eq!([Chips::Any, Chips::One, Chips::Two, Chips::Swapped].map(|c| two.places(c).map(<[u32]>::to_vec)),
+            [[vec![], vec![]], [vec![1, 2], vec![1, 2]], [vec![1, 2], vec![3, 4]], [vec![3, 4], vec![1, 2]]]);
+        assert_eq!(state(vec![vec![1, 2]]).places(Chips::Two), [&[] as &[u32]; 2]);
+    }
+
+    #[test]
+    fn windows_says_what_chips_there_are() {
+        let chips = chips();
+        let all: usize = chips.iter().map(Vec::len).sum();
+        assert!(!chips.is_empty() && all >= std::thread::available_parallelism().unwrap().get(), "{chips:?}");
+    }
+}

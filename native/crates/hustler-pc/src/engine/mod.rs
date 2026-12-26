@@ -30,6 +30,7 @@ mod tables;
 mod textures;
 pub mod threads;
 mod title_pools;
+pub(crate) mod turns;
 pub mod view_angle;
 mod water_order;
 pub(crate) mod weather;
@@ -104,6 +105,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         textures::install(base)?;
         small::install(base, hooks)?;
         reflections::install(base)?;
+        turns::install();
         jobs::install(base)?;
         job_trace::install(base)?;
         order::install(base, hooks)?;
