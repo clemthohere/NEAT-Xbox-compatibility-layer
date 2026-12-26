@@ -3,7 +3,7 @@
 //! It answers the first question about a picture that is not right: which pass is the first whose result is not. [`ask`] wants one; the next frame
 //! is written down ([`super::listing`]), its end records the pictures, and some frames later, when the card is through, a thread of its own writes the files.
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -32,13 +32,31 @@ const FRAMES: u32 = 8;
 const RANGES: &[u8] = include_bytes!("../../shaders/sheet_range.dxil");
 const TILES: &[u8] = include_bytes!("../../shaders/sheet_tile.dxil");
 
-static ASKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static ASKED: Mutex<Vec<Wanted>> = Mutex::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);
+
+/// The sheets asked for that are not on the disk yet, nor given up.
+static UNDER_WAY: AtomicU32 = AtomicU32::new(0);
+
+/// A sheet somebody asked for, by what its files' names begin with, until it is written or given up.
+pub(super) struct Wanted(PathBuf);
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        UNDER_WAY.fetch_sub(1, Relaxed);
+    }
+}
 
 /// Wants a contact sheet: files whose names begin with `path`.
 pub(super) fn ask(path: &Path) {
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_owned());
+    UNDER_WAY.fetch_add(1, Relaxed);
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(Wanted(path.to_owned()));
     ANY.store(true, Relaxed);
+}
+
+/// Whether one is still being made.
+pub(super) fn under_way() -> bool {
+    UNDER_WAY.load(Relaxed) != 0
 }
 
 /// How the shader loads a texture's texels, how many of their channels there are, and whether they are colours to show as they are.
@@ -64,7 +82,7 @@ fn how(format: u32, volume: bool, samples: u32) -> (u32, u32, bool) {
 
 /// A picture on its way.
 struct Job {
-    path: PathBuf,
+    path: Wanted,
     frames: u32,
     /// What the card writes into, and its copy the processor reads.
     _keep: (ID3D12Resource, ID3D12DescriptorHeap),
@@ -137,7 +155,7 @@ unsafe impl Send for Programs {}
 pub(super) struct Sheets {
     programs: Option<Programs>,
     /// A frame is being written down for the sheet of this name.
-    listed: Option<PathBuf>,
+    listed: Option<Wanted>,
     job: Option<Job>,
 }
 
@@ -301,7 +319,7 @@ impl Sheets {
             if job.frames >= FRAMES
                 && let Some(job) = self.job.take()
             {
-                let name = job.path.display().to_string();
+                let name = job.path.0.display().to_string();
                 let write = move || match job.write() {
                     Ok(n) => tracing::info!("PC renderer: contact sheet {name}: {n} textures"),
                     Err(why) => tracing::warn!("PC renderer: contact sheet {name}: {why}"),
@@ -343,7 +361,7 @@ impl Sheets {
         self.listed = Some(path);
     }
 
-    unsafe fn record(&mut self, r: &mut Recorder, path: PathBuf, listing: Option<&Listing>) -> Result<Job, String> {
+    unsafe fn record(&mut self, r: &mut Recorder, path: Wanted, listing: Option<&Listing>) -> Result<Job, String> {
         let renderer = r.renderer();
         let device = &renderer.device;
         if self.programs.is_none() {
@@ -462,9 +480,9 @@ impl Job {
         let tiled = count.min(TILED as usize);
         let sheets = tiled.div_ceil((GRID[0] * GRID[1]) as usize);
         let name = |end: &str| {
-            let mut name = self.path.file_name().unwrap_or_default().to_owned();
+            let mut name = self.path.0.file_name().unwrap_or_default().to_owned();
             name.push(end);
-            self.path.with_file_name(name)
+            self.path.0.with_file_name(name)
         };
         for sheet in 0..sheets {
             let from = sheet * PICTURE as usize;

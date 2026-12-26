@@ -848,19 +848,6 @@ The log says how many ends ran beside the next frame, how often a list had to wa
 list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch. `old=end` in `LARP_PC_TURNS` puts Ray Reconstruction back on
 the engine's queue for as long as the turn lasts; the window keeps the queue it has.
 
-### Shifts
-
-DLSS makes detail out of pictures that are each shifted by another part of a pixel: 32 shifts for twice the size, from the title's number of the picture.
-In some stretches of a run that number goes on by two at a time. The shifts to the side alternate between the left and the right half of a pixel, so all
-of them were in one half then: every second column of the 4K picture had no samples of its own, edges had steps, and fine texture was gone, with Super
-Resolution as with Ray Reconstruction. It came and went within a run and from run to run.
-
-`shifts.rs` reads how far the number went from the shifts that come back with the pictures, and gives each picture the next one, whatever the step is. With
-every `shot` of a scene the log says how many different shifts the last 64 pictures had and by how much the title's number goes on.
-
-To see it in a picture: the mean step in brightness between neighbours, by the column's place modulo 4. Even columns and odd ones differ by a few hundredths
-in a good picture, by a third and more in one with half the shifts.
-
 ### Sharpening
 
 What DLSS makes is sharpened before the engine goes on with it (`sharpen.rs`; the player's `upscaler_sharpening`, 0.2 where nothing is said, and
@@ -921,7 +908,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
   instruction.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
   written down.
-* The scene runner's `shot` also asks for a contact sheet (`sheet.rs`): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
+* The scene runner's `shot` also asks for a contact sheet, once its picture is written (`sheet.rs`; it holds the game up for a second or two, and after
+  more than a second DLSS begins anew: a picture of the first frames after that has every second column without samples of its own): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
   180 with its number, and `<shot>-targets.txt` with size, format, least, greatest and mean value and texels that are no numbers. The first
   tile that is wrong names the pass to look at.
 
