@@ -41,7 +41,7 @@ fn window_protected(compute: Option<u64>, pixel: Option<u64>) -> bool {
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
-    of: Pipeline,
+    pub(super) of: Pipeline,
     /// The engine's words for it.
     words: Arc<[u8]>,
     /// As drawn as a rule, and the form that leaves out pixels of each four ([`super::engine::quad_pixels`]).
