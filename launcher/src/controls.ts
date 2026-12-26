@@ -383,11 +383,9 @@ export const advancedEngineFields: string[] = [
   'mipBias',
   'streamBudget',
   'dstorageCacheGb',
-  'scaling_mode',
   'taa',
   'motion_blur_limit',
   'motion_blur_scale',
-  'sync_interval',
 ]
 
 export const advancedOverrideFields: string[] = ['ultimateEdition', 'viceCityPack']
@@ -401,7 +399,7 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr_peak_nits: 'The brightest your display can show. Display takes what Windows reports, so run Windows HDR Calibration once.',
   hdr_game_nits: 'How bright white is in the scene, in nits (203 is the reference).',
   hdr_paper_white: 'HUD, menu, and overlay brightness in HDR (80–500 nits).',
-  resolution: 'Output display resolution.',
+  resolution: 'Size of the finished picture. More than your screen has is smoother, but slower.',
   frame_rate: 'The most frames the game itself draws in a second. Generated frames come on top.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with NVIDIA DLSS or Intel XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
@@ -411,9 +409,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_sharpening: 'Post-upscale sharpening strength, from off to 1.0.',
   frame_generation: 'Adds AI frames between the drawn ones. DLSS 3× and more need an RTX 50 card; Auto picks the number that fits your display. XeSS runs at 2×.',
   frame_generator: 'DLSS for RTX 40 and 50 cards. XeSS for RTX 20 and 30 cards.',
-  scaling_mode: "The game's own render size as a part of the output size; while DLSS or XeSS upscales, its size is used instead.",
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
-  neural_rendering_scale: 'A smaller share is faster, with softer light and detail. The output resolution stays the same.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
   depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
@@ -540,9 +536,6 @@ export const qualityGroupShortLabels: Record<string, string> = {
   'LOD & Streaming': 'LOD & Streaming',
   'World, Vehicles & Peds': 'World & Misc',
 }
-
-/** Runtimes that the Hustler program does not load: not offered. */
-export const unusedRuntimes = new Set(['dlss-int8', 'mfg'])
 
 export const runtimeHighlights: Record<string, string> = {
   agility: 'Core D3D12',

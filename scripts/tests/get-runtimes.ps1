@@ -34,8 +34,8 @@ function Assert-Plan([string]$Output, [string[]]$Labels) {
 function Test-RuntimeArray {
     # Dot-source in this scope to check the parsed array and the real verifier.
     function Get-FileHash { throw 'Get-FileHash is unavailable' }
-    . $installer -Components @('DLSSRR', ' dlssrr,DLSSINT8 ', 'dlssint8') -WhatIf
-    if (($selected -join ',') -ne 'DLSSRR,DLSSINT8') { throw "Unexpected array selection: $selected" }
+    . $installer -Components @('DLSSRR', ' dlssrr,DLSS ', 'dlss') -WhatIf
+    if (($selected -join ',') -ne 'DLSSRR,DLSS') { throw "Unexpected array selection: $selected" }
 
     $file = Join-Path $fixture 'abc.dll'
     [IO.File]::WriteAllText($file, 'abc')
@@ -66,7 +66,7 @@ try {
     if (-not $plan.Contains($dest) -or (Test-Path -LiteralPath $dest)) { throw "Wrong preview destination:`n$plan" }
 
     Assert-Plan (Invoke-RuntimeFile) @('Microsoft Direct3D', 'NVIDIA DLSS', 'NVIDIA Streamline',
-        'Universal MFG', 'AMD FidelityFX', 'Intel XeSS', 'SDL3')
+        'AMD FidelityFX', 'Intel XeSS', 'SDL3')
     foreach ($bad in ',D3D12', 'D3D12,', 'D3D12,,SDL3', 'D3D12, ,SDL3') {
         $null = Invoke-RuntimeFile -Arguments @('-Components', $bad) -ExpectedError 'Empty component'
     }

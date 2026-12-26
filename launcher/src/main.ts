@@ -28,7 +28,6 @@ import {
   segmentedTitleControls,
   settingsTabs,
   sprintModeOptions,
-  unusedRuntimes,
   upscalingTabFields,
   type LaunchFieldMeta,
   type QualityPreset,
@@ -776,7 +775,7 @@ function getTopbarSubtitle(): string {
       const verified = packages.filter(p => p.status === 'Verified').length
       return runtimesChecked
         ? `${verified} / ${packages.length} verified · SHA-256`
-        : 'Signed runtimes & MFG-Unlocker'
+        : 'Signed runtimes from their makers'
     }
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
@@ -1058,12 +1057,15 @@ function formatSliderReadout(
   }
 }
 
+/** Without a size of the player's the game keeps the console's, whatever the screen has. */
+const consoleOutput = 'Console default (4K on Series X)'
+
 function renderResolutionSelectHtml(id: string): string {
   const resDef = definitions.get('resolution')
   const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
   const opts: [string, string][] = [
-    ['default', 'Desktop'],
+    ['default', consoleOutput],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -1352,7 +1354,7 @@ function renderQuickGraphicsInner(): string {
           { value: 'series-x', label: 'Series X' },
         ]),
       )}
-      ${row('Resolution', 'Game window size.', renderResolutionSelectHtml('quick-resolution'))}
+      ${row('Resolution', 'Size of the finished picture. More than your screen has is smoother, but slower.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
         'Upscaler',
         'Draws at a lower resolution and upscales the picture.',
@@ -1594,7 +1596,7 @@ function renderTitleSettingRow(def: Definition): string {
           [
             'default',
             isRes
-              ? 'Desktop'
+              ? consoleOutput
               : def.defaultDetail === 'game'
                 ? 'Game default'
                 : def.defaultDetail
@@ -2978,10 +2980,10 @@ function renderRuntimes(): string {
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
+            <span class="card-title">Verified Runtimes</span>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 8} Verified</span>
+              <span>${verifiedCount}/${packages.length || 6} Verified</span>
             </span>
           </div>
           <div class="runtimes-dir">
@@ -3540,7 +3542,7 @@ async function pickPath(key: keyof Paths): Promise<void> {
   const ext = field?.ext
   const current = config.paths[key]
   const chosen = await open({
-    title: 'Select ' + (field?.label ?? 'MFG-Unlocker DLL'),
+    title: 'Select ' + (field?.label ?? 'file'),
     directory: !ext,
     multiple: false,
     defaultPath: current || undefined,
@@ -3593,7 +3595,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   try {
     const next = await invoke<Package[]>('runtime_status', { larpExe: config.paths.larpExe })
     if (request === runtimeRequest) {
-      packages = next.filter(pkg => !unusedRuntimes.has(pkg.id))
+      packages = next
       runtimesChecked = true
     }
   } catch (error) {
@@ -3629,7 +3631,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       runtimeProgress = { id, message: `Installing ${id}…`, bytes: 0, total: null }
       updateChrome()
       drawRuntimeProgress()
-      packages = (await invoke<Package[]>('install_runtimes', { larpExe, id })).filter(pkg => !unusedRuntimes.has(pkg.id))
+      packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
     setNotice(`Installed and verified ${ids.length} runtime${ids.length === 1 ? '' : 's'}.`)
