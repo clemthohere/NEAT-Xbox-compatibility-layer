@@ -1191,6 +1191,27 @@ pub fn link_key(original: &[u8], pixel: &[u8]) -> Result<u64, ShaderError> {
     Ok(u64::from_le_bytes(read.finalize().as_bytes()[..8].try_into().expect("eight of 32 bytes")))
 }
 
+/// The translation of a mesh or pixel program whose 16-bit values go from one to the other two to a dword, as they do on the console: the host
+/// keeps room for every column a mesh program hands on, and with fewer it holds more of its groups at a time. A pair needs both so.
+/// `None`: no value between the two stages has 16 bits.
+pub fn translate_packed(original: &[u8], quad: bool, lean: bool) -> Result<Option<HostShader>, ShaderError> {
+    let c = Container::parse(original)?;
+    let halves = |name: FourCC| -> Result<bool, ShaderError> {
+        Ok(match c.part(name) {
+            Some(part) => signature(part.data)?.iter().any(|e| e.half && e.kind == 0 && e.comp == 9),
+            None => false,
+        })
+    };
+    if !(halves(FourCC::ISG1)? || halves(FourCC::OSG1)?) {
+        return Ok(None);
+    }
+    lower::with_packed_halves(|| {
+        let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
+        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    })
+    .map(Some)
+}
+
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
 /// link these against its actual pixel signature before PSO creation. Keep
 /// the same root ABI and never infer reachability from a shader hash.

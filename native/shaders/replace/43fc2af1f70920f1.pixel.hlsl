@@ -83,7 +83,11 @@ struct PSOutput
     float2 rt2 : SV_Target2;
 };
 
+#ifdef PACKED_HALVES
+PSOutput shaded(PSInput input)
+#else
 PSOutput main(PSInput input)
+#endif
 {
     const uint tabA   = ud[2].x;
     const uint tabB   = ud[2].y;
@@ -245,3 +249,38 @@ PSOutput main(PSInput input)
     output.rt2 = motionVec;
     return output;
 }
+
+#ifdef PACKED_HALVES
+#include "packed_halves.hlsli"
+
+struct PackedInput
+{
+    linear float           clipDist    : SV_ClipDistance0;
+    noperspective float4   pos         : SV_Position;
+    nointerpolation uint4  tc0         : TEXCOORD0;
+    nointerpolation uint2  tc1         : TEXCOORD1;
+    nointerpolation uint2  tc2         : TEXCOORD2;
+    linear float2          tc4         : TEXCOORD4;
+    linear float2          tc5         : TEXCOORD5;
+    linear float3          tc6         : TEXCOORD6;
+    linear float           tc7         : TEXCOORD7;
+    linear float3          bary        : SV_Barycentrics;
+    bool                   isFrontFace : SV_IsFrontFace;
+};
+
+PSOutput main(PackedInput p)
+{
+    PSInput input;
+    input.clipDist = p.clipDist;
+    input.pos = p.pos;
+    input.tc0 = p.tc0;
+    input.tc1 = WEIGHED(p, tc1);
+    input.tc2 = WEIGHED(p, tc2);
+    input.tc4 = p.tc4;
+    input.tc5 = p.tc5;
+    input.tc6 = p.tc6;
+    input.tc7 = p.tc7;
+    input.isFrontFace = p.isFrontFace;
+    return shaded(input);
+}
+#endif

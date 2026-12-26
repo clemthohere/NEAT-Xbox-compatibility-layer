@@ -550,6 +550,24 @@ instead, and writes how long each took into `trial.csv` there, and what it could
 `_LIBRARY=write` or a file: with a library of Direct3D's; `_WAITS=0`: ends without waiting for the driver's own threads. It says nothing true about a first
 time in a program at a path that was there before.
 
+### Outputs that nothing reads
+
+NVIDIA's cards keep room for all that a mesh program *declares*, for every vertex and primitive it may give out, from the start of a group until its triangles
+are set up. Tequila measured it on an RTX 4080: a pair of processors holds `49152 / (vertices × components × 4 + primitives × 3)` groups. The title's programs
+declare 128 of both, so with 25 components it is three groups, from 48 on it is one, and the processors stay nearly empty while those wait for their loads.
+A program of the title's writes what any of its pixel programs reads. `meshtrim.rs` (from Tequila) takes what this pixel program does not read out of the finished
+code of both, where the card then holds more groups and held fewer than eight. The other instructions stay as they are. Such a pipeline is kept
+under a name of its own. `LARP_MESH_TRIM=0`: none; `all`: also those that hold more. `LARP_PC_RENDER_MESH_VERTICES=1` is for measuring only: the programs say
+that they have as many triangles as vertices, so that a listing's counts tell how many vertices the groups have (the picture is nonsense).
+
+**Packed pairs.** Where that is not enough, a pair may stand in the pack a second time (form 4) with its 16-bit values two to a word, as the console hands them on. The usual
+translation makes a whole number of each, and asking for `half` in the signature does not help: a column takes the same room. In this form the mesh program hands on whole numbers with two
+halves in each, constant over the triangle, and the pixel program takes those of the three corners and weighs them itself, as the console's does (`emit::translate_packed`). Which
+values go so follows from the title's own signature, the same on both sides, so any two that the title compiled together fit. The renderer takes both
+programs of a pair in this form or neither, and only where the card then holds more groups; what is not read is left out of these as well.
+`LARP_MESH_PACK` has the values of `LARP_MESH_TRIM`. The pack has the form only for pairs of its list of pipelines that gain by it (`meshes.rs` of the pack builder, whose log
+says how many): for every program that could have one it would be half as large again.
+
 ### Samplers in programs
 
 Most of the game's programs have samplers of their own ("static" ones, in the root signature). NVIDIA's driver has a table of all different ones, in the
@@ -887,6 +905,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_RINGS=0` | the bounds of the particles stay in the title's memory, across the bus |
 | `LARP_PC_RENDER_OVERLAP=1` | Ray Reconstruction and what follows it in a frame run beside the next frame ("Present"); `says`: and the log has all that stands in the way; a folder: and files of what the lists touch |
 | `LARP_PC_RENDER_RUNS_ON=0` | with it: the engine begins a frame only when the card is done with all of the one before the last, its end too |
+| `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
+| `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |

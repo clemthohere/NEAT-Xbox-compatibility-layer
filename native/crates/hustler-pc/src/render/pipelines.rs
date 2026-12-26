@@ -42,7 +42,7 @@ use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::tape::List;
-use super::{joined, micromaps, rectangles, rootsig, sampler_places, slow, values};
+use super::{joined, meshtrim, micromaps, rectangles, rootsig, sampler_places, slow, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -934,8 +934,24 @@ impl Programs {
         Ok(Self { first, pixel })
     }
 
-    /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
+    /// The code of the first program and of the pixel program, in forms that fit each other: with their 16-bit values packed if the card then holds
+    /// more groups of the mesh program at a time ([`meshtrim`]).
     fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
+        let (first, pixel) = self.unpacked(pack)?;
+        let packed = || {
+            let (Pixel::Of(of), Some(Taken::Of(pixel))) = (&self.pixel, &pixel) else { return None };
+            if self.first.stage != Stage::Mesh || !meshtrim::packs(&first, pixel) {
+                return None;
+            }
+            let (mesh, taken) = (pack.packed(self.first.hash, Stage::Mesh)?, pack.packed(of.hash, of.stage)?);
+            let fits = values::misfit(&values::handed_on(&mesh).ok()?, &values::taken(&taken).ok()?, true).is_none();
+            (fits && meshtrim::room(&mesh, &taken) > meshtrim::room(&first, pixel)).then_some((mesh, Some(Taken::Of(taken))))
+        };
+        Ok(packed().unwrap_or((first, pixel)))
+    }
+
+    /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
+    fn unpacked(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
         let first = &self.first;
         let mesh = first.stage == Stage::Mesh;
         let pixel = match &self.pixel {
@@ -1059,9 +1075,16 @@ impl Recipe {
     fn name_with(&self, first: &[u8], pixel: Option<&[u8]>) -> Name {
         let name = compiled::name(self.name, mark(first));
         let name = pixel.map_or(name, |p| compiled::name(name, mark(p)));
+        // (What is left out of the two follows from them, and need not be worked out to know the name.)
+        let name = if self.trims(first, pixel) { compiled::name(name, meshtrim::version()) } else { name };
         // (The stage between them is ours, and may change from one version of this program to the next.)
         let between = if self.rectangles == Rectangles::GeometryStage { rectangles::stage(first).ok() } else { None };
         between.map_or(name, |stage| compiled::name(name, mark(stage)))
+    }
+
+    /// Whether the mesh program hands on so much that is not read that the card would hold more of its groups without ([`meshtrim`]).
+    fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
+        self.programs.first.stage == Stage::Mesh && pixel.is_some_and(|pixel| meshtrim::may(first, pixel))
     }
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
@@ -1075,6 +1098,8 @@ impl Recipe {
     where
         F: FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>,
     {
+        let trimmed = pixel.filter(|_| self.trims(first, pixel)).and_then(|pixel| meshtrim::trim(first, pixel));
+        let (first, pixel) = trimmed.as_ref().map_or((first, pixel), |[first, pixel]| (first, Some(pixel)));
         let mut stream = Stream::default();
         stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw());
         if self.traces {

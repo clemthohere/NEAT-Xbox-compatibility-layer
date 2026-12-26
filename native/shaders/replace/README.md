@@ -13,6 +13,11 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
+The folder `raw` is the PC renderer's alone (`native/tools/pack-builder`): versions of the shadow programs that hand Ray Reconstruction their rays as they are.
+
+A source that asks for `PACKED_HALVES` (`packed_halves.hlsli`) is compiled once more with it, for pairs of mesh and pixel programs that hand 16-bit values on two to
+a word (`native/docs/PC_RENDER.md`, "Outputs that nothing reads").
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
